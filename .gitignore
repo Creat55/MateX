@@ -22,3 +22,23 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+*.dSYM
+*.rlib
+*.rmeta
+
+
+# Tauri specific
+src-tauri/target/
+src-tauri/.cargo-ok
+src-tauri/.config/
+*.deb
+*.app
+*.exe
+*.dmg
+*.msi

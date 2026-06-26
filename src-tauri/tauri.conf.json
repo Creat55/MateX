@@ -1,20 +1,21 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "matex",
+  "productName": "MateX",
   "version": "0.1.0",
   "identifier": "com.creatwu.matex",
   "build": {
-    "beforeDevCommand": "pnpm dev",
+    "beforeBuildCommand": "cargo build -p nvml_plugin -p sysinfo_plugin --release && pnpm build",
+    "beforeDevCommand": "cargo build -p nvml_plugin -p sysinfo_plugin && pnpm dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "pnpm build",
     "frontendDist": "../dist"
   },
   "app": {
     "windows": [
       {
-        "title": "matex",
+        "title": "MateX配置",
         "width": 800,
-        "height": 600
+        "height": 600,
+        "label": "main"
       }
     ],
     "security": {
@@ -30,6 +31,10 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
+    ],
+    "resources": [
+      "../target/release/nvml_plugin.dll",
+      "../target/release/sysinfo_plugin.dll"
     ]
   }
 }
