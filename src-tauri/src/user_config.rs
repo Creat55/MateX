@@ -24,9 +24,6 @@ use windows::{core::w, Win32::UI::WindowsAndMessaging::MB_ICONWARNING};
 fn default_window_width() -> i32 {
     800
 }
-fn default_y_offset() -> i32 {
-    0
-}
 fn default_tray_gap() -> i32 {
     20
 }
@@ -88,7 +85,7 @@ pub struct WindowConfig {
     pub width: i32,
     #[serde(default)]
     pub height_offset: i32,
-    #[serde(default = "default_y_offset")]
+    #[serde(default)]
     pub y_offset: i32,
     #[serde(default = "default_tray_gap")]
     pub tray_gap: i32,
@@ -98,7 +95,13 @@ pub struct WindowConfig {
 
 impl Default for WindowConfig {
     fn default() -> Self {
-        Self { width: default_window_width(), height_offset: 0, y_offset: default_y_offset(), tray_gap: default_tray_gap(), tray_fallback_offset: default_tray_fallback_offset() }
+        Self {
+            width: default_window_width(),
+            height_offset: 0,
+            y_offset: 0,
+            tray_gap: default_tray_gap(),
+            tray_fallback_offset: default_tray_fallback_offset(),
+        }
     }
 }
 
@@ -245,6 +248,10 @@ impl Default for UserConfig {
 // =====================================================================
 impl UserConfig {
     pub fn get_config_path() -> PathBuf {
+        // app.path()
+        //     .app_config_dir()
+        //     .expect("failed to resolve config dir")
+        //     .join("monitor_config.json")
         let mut path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
         path.set_file_name("monitor_config.json");
         path

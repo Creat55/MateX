@@ -17,18 +17,17 @@
 //   plugin_shutdown()
 // =====================================================================
 
+use std::ffi::CStr;
 use std::path::PathBuf;
-use std::{ffi::CStr, process::exit};
 
 use libloading::{Library, Symbol};
-use windows::{
-    core::w,
-    Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK},
-};
+use tauri::App;
 
 use crate::error::AppError;
-use anyhow::Result;
-use monitor_plugin_abi::{HostApi, MetricInfo, MetricValue, PluginAbiVersionFn, PluginCollectFn, PluginGetInfoFn, PluginInfo, PluginInitFn, PluginShutdownFn, ABI_VERSION};
+use monitor_plugin_abi::{
+    HostApi, MetricInfo, MetricValue, PluginAbiVersionFn, PluginCollectFn, PluginGetInfoFn, PluginInfo, PluginInitFn,
+    PluginShutdownFn, ABI_VERSION,
+};
 
 /// 一个已加载的插件实例。
 pub struct PluginHandle {
@@ -48,19 +47,13 @@ impl PluginHandle {
     // =============================================================
     //  自动发现：扫描 exe 目录下所有 .dll，尝试加载每个。
     // =============================================================
-    pub fn discover_all() -> Result<Vec<Self>, AppError> {
-        let exe_dir = std::env::current_exe().ok().and_then(|p: PathBuf| p.parent().map(|p| p.to_path_buf()));
-
-        let dir = match exe_dir {
-            Some(d) => d,
-            None => {
-                return Err(AppError::StartupFailed { context: "无法加载插件，请确保插件在程序目录下并有足够权限".to_string() });
-            }
-        };
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(dir) => dir,
-            _ => return Err(AppError::StartupFailed { context: format!("无法读取插件目录 \"{}\"\n请检查权限设置", dir.display()).to_string() }),
-        };
+    pub fn discover_all() -> Result<(Vec<Self>, Vec<AppError>), AppError> {
+        let exe_dir = std::env::current_exe()
+            .map_err(|_| AppError::StartupFailed("无法获取当前程序路径，请检查程序权限".to_string()))?
+            .parent()
+            .map(|p| p.to_path_buf())
+            .ok_or_else(|| AppError::StartupFailed("无法加载插件，请确保插件在程序目录下并有足够权限".to_string()))?;
+        let entries = std::fs::read_dir(&exe_dir)?;
 
         let mut plugins = Vec::new();
         let mut errors: Vec<AppError> = Vec::new();
@@ -79,52 +72,39 @@ impl PluginHandle {
                 Some(n) => n,
                 None => continue,
             };
-
             match Self::load(file_name) {
-                Ok(handle) => plugins.push(handle),
-                Err(e) => match e {
-                    Some(e) => errors.push(e), // 这里后期可以对加载失败的dll进行错误展示
-                    _ => {}
-                },
+                Ok(Some(p)) => plugins.push(p),
+                Ok(None) => continue,
+                Err(e) => errors.push(e),
             }
         }
-        Ok(plugins)
+        Ok((plugins, errors))
     }
 
     // =============================================================
     //  加载单个 DLL
     // =============================================================
-    fn load(plugin_name: &str) -> Result<Self, Option<AppError>> {
+    fn load(plugin_name: &str) -> Result<Option<Self>, AppError> {
         let path = Self::plugin_path(plugin_name);
-        if !path.exists() {
-            return Err(None);
-        }
+        let library =
+            unsafe { Library::new(&path) }.map_err(|_| AppError::PluginError(format!("无法加载插件:{plugin_name}")))?;
 
-        let library = unsafe {
-            if let Ok(l) = Library::new(&path) {
-                l
-            } else {
-                return Err(Some(AppError::PluginError { context: "无法加载插件".to_string(), plugin_name: Some(plugin_name.to_string()) }));
-            }
-        };
         // get_info（必须存在）
         let get_info_fn: Symbol<PluginGetInfoFn> = match unsafe { library.get(b"plugin_get_info") } {
             Ok(f) => f,
-            Err(_) => return Err(None), // 不是 plugin DLL，跳过
+            Err(_) => return Ok(None), // 不是 plugin DLL，跳过
         };
 
         let info_ptr = unsafe { get_info_fn() };
         if info_ptr.is_null() {
-            return Err(None);
+            return Ok(None);
         }
         let info: &'static PluginInfo = unsafe { &*info_ptr };
 
-        // abi_version（可选校验）
-        if let Ok(abi_fn) = unsafe { library.get::<PluginAbiVersionFn>(b"plugin_abi_version") } {
-            let version = unsafe { abi_fn() };
-            if version != ABI_VERSION {
-                return Err(Some(AppError::PluginError { context: ("插件版本与主程序不匹配".to_string()), plugin_name: Some(plugin_name.to_string()) }));
-            }
+        let abi_fn = unsafe { library.get::<PluginAbiVersionFn>(b"plugin_abi_version") }?;
+        let version = unsafe { abi_fn() };
+        if version != ABI_VERSION {
+            return Err(AppError::PluginError(format!("插件版本与主程序不匹配:{plugin_name}")));
         }
 
         // init
@@ -132,23 +112,23 @@ impl PluginHandle {
             let host = HostApi { alert: None, log: None, get_config: None, get_timestamp: None };
             let init_ok = unsafe { init_fn(&host) };
             if !init_ok {
-                return Err(Some(AppError::PluginError { context: "初始化插件失败:".to_string(), plugin_name: Some(plugin_name.to_string()) }));
+                return Err(AppError::PluginError(format!("初始化插件失败:{plugin_name}")));
             }
         }
 
         // collect（必须存在）
         let collect_fn: Symbol<PluginCollectFn> = unsafe {
-            match library.get(b"plugin_collect") {
-                Ok(l) => l,
-                Err(_) => return Err(Some(AppError::PluginError { context: "插件格式不匹配".to_string(), plugin_name: Some(plugin_name.to_string()) })),
-            }
+            library
+                .get(b"plugin_collect")
+                .map_err(|_| AppError::PluginError(format!("插件格式不匹配:{plugin_name}")))?
         };
         let collect_fn: PluginCollectFn = *collect_fn;
 
         // shutdown（可选）
-        let _shutdown_fn: Option<PluginShutdownFn> = unsafe { library.get::<PluginShutdownFn>(b"plugin_shutdown") }.ok().and_then(|f| Some(*f));
+        let _shutdown_fn: Option<PluginShutdownFn> =
+            unsafe { library.get::<PluginShutdownFn>(b"plugin_shutdown") }.ok().and_then(|f| Some(*f));
 
-        Ok(Self { library, info, collect_fn, _shutdown_fn })
+        Ok(Some(Self { library, info, collect_fn, _shutdown_fn }))
     }
 
     // =============================================================

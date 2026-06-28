@@ -13,7 +13,6 @@
 
 pub mod plugin;
 
-use anyhow::Result;
 use monitor_plugin_abi::MetricInfo;
 use plugin::{metric_info_id, metric_label, metric_unit, PluginHandle};
 use std::collections::HashMap;
@@ -42,7 +41,7 @@ pub struct SystemMonitor {
 impl SystemMonitor {
     /// 自动扫描 exe 目录，加载所有合法插件 DLL。
     pub fn new() -> Result<Self, AppError> {
-        let plugins = PluginHandle::discover_all()?;
+        let (plugins, errors) = PluginHandle::discover_all()?;
         Ok(Self { plugins })
     }
 

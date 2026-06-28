@@ -231,7 +231,13 @@ pub unsafe fn create_taskbar_window(hinstance: HINSTANCE) -> Result<HWND, window
 ///   "任务栏上方"是用户视觉上的任务栏位置；rect.top 是任务栏的屏幕 y 坐标）
 /// ABE_TOP：贴在任务栏**下方**
 /// ABE_LEFT/ABE_RIGHT：任务栏在屏幕侧边
-fn compute_position(_taskbar_hwnd: HWND, taskbar_rect: &RECT, edge: u32, window_width: i32, window_height: i32) -> (i32, i32) {
+fn compute_position(
+    _taskbar_hwnd: HWND,
+    taskbar_rect: &RECT,
+    edge: u32,
+    window_width: i32,
+    window_height: i32,
+) -> (i32, i32) {
     let p = params();
     match edge {
         ABE_BOTTOM => {
@@ -301,7 +307,8 @@ fn near_tray_x(taskbar_rect: &RECT, window_width: i32) -> i32 {
 /// 返回 ABE_LEFT/TOP/RIGHT/BOTTOM。
 fn get_taskbar_edge(taskbar_hwnd: HWND) -> u32 {
     unsafe {
-        let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: taskbar_hwnd, ..Default::default() };
+        let mut abd =
+            APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: taskbar_hwnd, ..Default::default() };
         SHAppBarMessage(ABM_GETTASKBARPOS, &mut abd) as u32
     }
 }

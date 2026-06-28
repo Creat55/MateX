@@ -2000,7 +2000,6 @@ dependencies = [
 name = "matex"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "libloading 0.8.9",
  "monitor_plugin_abi",
  "png 0.17.16",

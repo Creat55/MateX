@@ -4,7 +4,6 @@
 //  被 Tauri setup 调用的任务栏监控核心。
 // =====================================================================
 
-use anyhow::Result;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,7 +21,7 @@ const WM_UPDATE_TIMER: usize = (WM_USER + 1) as usize;
 const WM_REPOSITION_TIMER: usize = (WM_USER + 2) as usize;
 const WM_ANIM_TIMER: usize = (WM_USER + 3) as usize;
 const REPOSITION_INTERVAL_MS: u32 = 500;
-const ANIM_INTERVAL_MS: u32 = 500; 
+const ANIM_INTERVAL_MS: u32 = 500;
 
 // =====================================================================
 //  AppState
@@ -70,7 +69,7 @@ pub fn init_taskbar_monitor() -> Result<(), AppError> {
     });
 
     let update_interval_ms = user_cfg.update_interval_ms;
-    let character_name = user_cfg.character.character; 
+    let character_name = user_cfg.character.character;
 
     let monitor_data: Arc<Mutex<Vec<monitor::MetricItem>>> = Arc::new(Mutex::new(Vec::new()));
     let running = Arc::new(AtomicBool::new(true));
@@ -79,7 +78,7 @@ pub fn init_taskbar_monitor() -> Result<(), AppError> {
     unsafe {
         let hmodule = GetModuleHandleW(None)?;
         let hinstance = HINSTANCE(hmodule.0);
-        
+
         let _atom = taskbar::create_window_class(hinstance);
         let hwnd = taskbar::create_taskbar_window(hinstance)?;
 
@@ -87,10 +86,10 @@ pub fn init_taskbar_monitor() -> Result<(), AppError> {
         let character = sprite::characters::CharacterManager::load(&character_name, ref_hdc)?;
         let _ = ReleaseDC(HWND::default(), ref_hdc);
 
-        let app_state = Box::new(AppState { 
-            monitor_data: monitor_data.clone(), 
-            renderer: render::GdiRenderer::new(user_cfg.display.clone(), character), 
-            running: running.clone() 
+        let app_state = Box::new(AppState {
+            monitor_data: monitor_data.clone(),
+            renderer: render::GdiRenderer::new(user_cfg.display.clone(), character),
+            running: running.clone(),
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(app_state) as isize);
 

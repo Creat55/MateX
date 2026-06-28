@@ -5,7 +5,7 @@
   "identifier": "com.creatwu.matex",
   "build": {
     "beforeBuildCommand": "cargo build -p nvml_plugin -p sysinfo_plugin --release && pnpm build",
-    "beforeDevCommand": "cargo build -p nvml_plugin -p sysinfo_plugin && pnpm dev",
+    "beforeDevCommand": "cargo build -p nvml_plugin -p sysinfo_plugin --release && pnpm dev",
     "devUrl": "http://localhost:1420",
     "frontendDist": "../dist"
   },

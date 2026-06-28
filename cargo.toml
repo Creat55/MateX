@@ -1,6 +1,6 @@
 [workspace]
 members = [
-    "src-tauri",            # 原先的 monitor_app 现在变成了 src-tauri
+    "src-tauri",
     "monitor_plugin_abi",
     "nvml_plugin",
     "sysinfo_plugin"
