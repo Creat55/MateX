@@ -1,15 +1,14 @@
 // =====================================================================
 //  render.rs
 //  ---------------------------------------------------------------------
-//  GDI 渲染器：把 MonitorData + 角色画到窗口上。
+//  GDI 渲染器：把 MonitorData 画到窗口上。
 //
 //  设计要点：
-//   1) 角色通过 SpriteSheet + 帧索引工作，Blit 代替逐像素绘制。
-//   2) 双缓冲：先在内存 DC 上画完，再 BitBlt 到屏幕。
-//   3) DPI 缩放：所有"逻辑像素"在用之前先 * dpi_scale。
-//   4) 字体按 DPI 重建。
+//   1) 双缓冲：先在内存 DC 上画完，再 BitBlt 到屏幕。
+//   2) DPI 缩放：所有"逻辑像素"在用之前先 * dpi_scale。
+//   3) 字体按 DPI 重建。
 //
-//  调用方：main.rs 的 WM_PAINT 中拿到 BeginPaint 的 HDC 后调 paint()。
+//  调用方：taskbar_monitor 的 WM_PAINT 中拿到 BeginPaint 的 HDC 后调 paint()。
 // =====================================================================
 
 mod layout;
@@ -26,10 +25,8 @@ use crate::monitor::plugin::SafeMetricValue;
 
 /// 背景色 / 透明色键
 const BG_COLOR: u32 = 0x00000000;
-/// 左侧角色区域宽度（逻辑像素）
-const SPRITE_AREA_W: i32 = 36;
-/// 文字区域起始 x
-const STATS_X: i32 = SPRITE_AREA_W + 2;
+/// 文字区域起始 x（左边距，逻辑像素）
+const STATS_X: i32 = 2;
 
 // =====================================================================
 //  GdiRenderer
@@ -45,14 +42,11 @@ pub struct GdiRenderer {
     back_buf: Option<HBITMAP>,
     buf_w: i32,
     buf_h: i32,
-
-    /// 精灵图用到的临时 DC（选中 sheet HBITMAP 后用于 StretchBlt）
-    sheet_dc: Option<HDC>,
 }
 
 impl GdiRenderer {
     pub fn new(display: DisplayState) -> Self {
-        Self { display, font: None, font_dpi: 0, back_buf: None, buf_w: 0, buf_h: 0, sheet_dc: None }
+        Self { display, font: None, font_dpi: 0, back_buf: None, buf_w: 0, buf_h: 0 }
     }
 
     // ---- 字体管理 ----
@@ -103,18 +97,6 @@ impl GdiRenderer {
             self.back_buf = Some(bmp);
             self.buf_w = w;
             self.buf_h = h;
-        }
-    }
-
-    /// 获取选取了 sheet bitmap 的临时 DC。
-    /// 每次调用都重新 SelectObject（因为可能在 DC 被释放后 bitmap 变了）。
-    fn sheet_dc_with_bitmap(&mut self, hdc: HDC) -> HDC {
-        unsafe {
-            if self.sheet_dc.is_none() {
-                self.sheet_dc = Some(CreateCompatibleDC(hdc));
-            }
-            let dc = self.sheet_dc.unwrap();
-            dc
         }
     }
 
@@ -173,10 +155,15 @@ impl GdiRenderer {
             let area_h = self.buf_h;
 
             let cell_w = (self.display.cell_width as f64 * dpi_scale) as i32;
-            let cell_h = (self.display.cell_height as f64 * dpi_scale) as i32;
             let gap_x = (self.display.cell_gap_x as f64 * dpi_scale) as i32;
             let gap_y = (self.display.cell_gap_y as f64 * dpi_scale) as i32;
             let label_gap = (self.display.cell_label_gap as f64 * dpi_scale) as i32;
+
+            // rows=2 固定：两行 + 一个 gap 必须塞进 area_h，否则按比例缩
+            // 下限：font_size + 2，保证文字至少能放下
+            let font_h = (self.display.font_size as f64 * dpi_scale) as i32;
+            let max_cell_h = (area_h - gap_y).max(1) / 2;
+            let cell_h = ((self.display.cell_height as f64 * dpi_scale) as i32).min(max_cell_h).max(font_h + 2);
 
             let layout =
                 layout::build_metrics_grid(metrics, 2, area_w, area_h, cell_w, cell_h, gap_x, gap_y, label_gap);
@@ -211,7 +198,7 @@ impl GdiRenderer {
             };
             let _ = SetTextColor(hdc, val_color);
 
-            let val_str = format!("{} {}", metric.value, metric.unit);
+            let val_str = format!("{:.*} {}", metric.decimals as usize, metric.value, metric.unit);
             let val_wide: Vec<u16> = val_str.encode_utf16().chain(std::iter::once(0)).collect();
             let _ = TextOutW(hdc, x + label_gap, text_y, &val_wide[..val_wide.len() - 1]);
         }
@@ -226,9 +213,6 @@ impl Drop for GdiRenderer {
             }
             if let Some(bmp) = self.back_buf.take() {
                 let _ = DeleteObject(bmp);
-            }
-            if let Some(dc) = self.sheet_dc.take() {
-                let _ = DeleteDC(dc);
             }
         }
     }

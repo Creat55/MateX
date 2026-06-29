@@ -64,6 +64,7 @@ pub struct SafeMetricValue {
     pub metric_id: String,
     pub label: String,
     pub value: f64,
+    pub decimals: u32, // 显示小数位 转换成Safe的时候会加入这个字段
     pub unit: String,
     pub level: u32,
 }
@@ -244,7 +245,8 @@ pub fn convert_metric_value(raw_value: &MetricValue) -> SafeMetricValue {
     SafeMetricValue {
         metric_id: unsafe { ffi_str(raw_value.metric_id) },
         label: unsafe { ffi_str(raw_value.label) },
-        unit: unsafe { ffi_str(raw_value.label) },
+        unit: unsafe { ffi_str(raw_value.unit) },
+        decimals: raw_value.decimals,
         value: raw_value.value,
         level: raw_value.level,
     }

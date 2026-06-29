@@ -41,28 +41,33 @@ unsafe fn get_state(hwnd: HWND) -> &'static mut AppState {
 //  暴露给 Tauri 调用的初始化函数
 // =====================================================================
 pub fn init_taskbar_monitor(app: &AppHandle) -> Result<(), AppError> {
-    // 1. 加载插件配置
-    let metric_state = app.state::<Mutex<MetricEnabledState>>();
-    let metric_state = &mut *metric_state.lock().unwrap();
-    // 2. 自动发现并加载所有插件
+    // 1. 自动发现并加载所有插件（不持有任何锁）
     let monitor = monitor::SystemMonitor::new(app)?;
 
-    // 3. 同步 config
-    for plugin in monitor.all_plugins() {
-        let plugin_id = &plugin.info.id;
-        for metric in plugin.metrics_info() {
-            let metric_id = &metric.id;
-            let key = MetricEnabledState::to_metric_key(plugin_id, metric_id);
-            metric_state.metrics.entry(key).or_insert(metric.enabled);
+    // 2. 同步 config：把插件声明的 metric 合并进 metric_state，并克隆一份快照
+    //    用独立作用域包住 MutexGuard，离开作用域时立即 drop，
+    //    否则下面 save_settings_to_disk 会再次 lock 同一把锁 → 死锁。
+    let metric_enable = {
+        let metric_state = app.state::<Mutex<MetricEnabledState>>();
+        let mut metric_state = metric_state.lock().unwrap();
+        for plugin in monitor.all_plugins() {
+            let plugin_id = &plugin.info.id;
+            for metric in plugin.metrics_info() {
+                let metric_id = &metric.id;
+                let key = MetricEnabledState::to_metric_key(plugin_id, metric_id);
+                metric_state.metrics.entry(key).or_insert(metric.enabled);
+            }
         }
-    }
-    // 4. 保存配置
+        metric_state.metrics.clone() // 拿到快照后释放锁
+    };
+
+    // 3. 保存配置（此时 metric_state 锁已释放，可安全重入）
     save_settings_to_disk(app)?;
 
     // 4.加载taskbar位置的配置
     let taskbar_state = app.state::<Mutex<DisplayState>>();
     let taskbar_state = &*taskbar_state.lock().unwrap();
-    let update_interval_ms = 500;
+    let update_interval_ms = 1000;
 
     let monitor_data: Arc<Mutex<Vec<SafeMetricValue>>> = Arc::new(Mutex::new(Vec::new()));
     let running = Arc::new(AtomicBool::new(true));
@@ -89,7 +94,6 @@ pub fn init_taskbar_monitor(app: &AppHandle) -> Result<(), AppError> {
         let monitor_data_bg = monitor_data.clone();
         let running_bg = running.clone();
 
-        let metric_enable = metric_state.metrics.clone();
         std::thread::spawn(move || {
             let interval = Duration::from_millis(update_interval_ms as u64);
             let mut next_tick = Instant::now();

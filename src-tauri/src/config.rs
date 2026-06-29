@@ -37,7 +37,7 @@ impl Default for DisplayState {
             window_y: 100,
             window_width: 800,
             window_height: 100,
-            font_size: 14,
+            font_size: 12,
             text_color: "#FFFFFF".into(),
             label_color: "#CCCCCC".into(),
             warn_color: "#FFA500".into(),
@@ -46,7 +46,7 @@ impl Default for DisplayState {
             danger_level: 80,
 
             cell_width: 100,
-            cell_height: 50,
+            cell_height: 18,
             cell_gap_x: 4,
             cell_gap_y: 2,
             cell_label_gap: 46,
@@ -106,7 +106,6 @@ struct PersistenceState {
 // --------------- 操作函数----------------- //
 // 获取配置文件存放路径（自动适配 Win/Mac/Linux 系统的标准配置文件夹）
 fn get_config_path(app: &AppHandle) -> Result<PathBuf> {
-    // Tauri v2 写法 (如果是 Tauri v1，请用 app.path_resolver().app_config_dir())
     let mut path = app.path().app_config_dir()?;
     fs::create_dir_all(&path)?; // 确保目录存在
     path.push("settings.json");
