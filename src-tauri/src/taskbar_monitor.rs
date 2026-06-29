@@ -8,15 +8,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use tauri::{AppHandle, Manager};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::config::{save_settings_to_disk, DisplayState, MetricEnabledState};
 use crate::error::AppError;
-use crate::user_config::UserConfig;
-use crate::{monitor, render, sprite, taskbar}; // 根据你的模块结构调整
-
+use crate::monitor::plugin::SafeMetricValue;
+use crate::{monitor, render, taskbar}; // 根据你的模块结构调整
 const WM_UPDATE_TIMER: usize = (WM_USER + 1) as usize;
 const WM_REPOSITION_TIMER: usize = (WM_USER + 2) as usize;
 const WM_ANIM_TIMER: usize = (WM_USER + 3) as usize;
@@ -27,7 +28,7 @@ const ANIM_INTERVAL_MS: u32 = 500;
 //  AppState
 // =====================================================================
 struct AppState {
-    monitor_data: Arc<Mutex<Vec<monitor::MetricItem>>>,
+    monitor_data: Arc<Mutex<Vec<SafeMetricValue>>>,
     renderer: render::GdiRenderer,
     running: Arc<AtomicBool>,
 }
@@ -39,39 +40,31 @@ unsafe fn get_state(hwnd: HWND) -> &'static mut AppState {
 // =====================================================================
 //  暴露给 Tauri 调用的初始化函数
 // =====================================================================
-pub fn init_taskbar_monitor() -> Result<(), AppError> {
-    // 1. 加载配置
-    let mut user_cfg = UserConfig::load_or_default(&UserConfig::get_config_path());
-
+pub fn init_taskbar_monitor(app: &AppHandle) -> Result<(), AppError> {
+    // 1. 加载插件配置
+    let metric_state = app.state::<Mutex<MetricEnabledState>>();
+    let metric_state = &mut *metric_state.lock().unwrap();
     // 2. 自动发现并加载所有插件
-    let monitor = monitor::SystemMonitor::new()?;
+    let monitor = monitor::SystemMonitor::new(app)?;
 
     // 3. 同步 config
-    let mut metric_enabled_changed = false;
-    for mi in monitor.all_metric_infos() {
-        let id = monitor::plugin::metric_info_id(mi);
-        user_cfg.metric_enabled.entry(id.to_string()).or_insert_with(|| {
-            metric_enabled_changed = true;
-            mi.enabled
-        });
+    for plugin in monitor.all_plugins() {
+        let plugin_id = &plugin.info.id;
+        for metric in plugin.metrics_info() {
+            let metric_id = &metric.id;
+            let key = MetricEnabledState::to_metric_key(plugin_id, metric_id);
+            metric_state.metrics.entry(key).or_insert(metric.enabled);
+        }
     }
-    if metric_enabled_changed {
-        let _ = user_cfg.save_to_default_path();
-    }
+    // 4. 保存配置
+    save_settings_to_disk(app)?;
 
-    // 4. 注入 taskbar 参数
-    taskbar::set_params(taskbar::TaskbarParams {
-        window_width: user_cfg.window.width,
-        window_height_offset: user_cfg.window.height_offset,
-        window_y_offset: user_cfg.window.y_offset,
-        tray_gap: user_cfg.window.tray_gap,
-        tray_fallback_offset: user_cfg.window.tray_fallback_offset,
-    });
+    // 4.加载taskbar位置的配置
+    let taskbar_state = app.state::<Mutex<DisplayState>>();
+    let taskbar_state = &*taskbar_state.lock().unwrap();
+    let update_interval_ms = 500;
 
-    let update_interval_ms = user_cfg.update_interval_ms;
-    let character_name = user_cfg.character.character;
-
-    let monitor_data: Arc<Mutex<Vec<monitor::MetricItem>>> = Arc::new(Mutex::new(Vec::new()));
+    let monitor_data: Arc<Mutex<Vec<SafeMetricValue>>> = Arc::new(Mutex::new(Vec::new()));
     let running = Arc::new(AtomicBool::new(true));
 
     // 5. Win32 初始化 (在 Tauri 主线程上创建 HWND)
@@ -83,12 +76,11 @@ pub fn init_taskbar_monitor() -> Result<(), AppError> {
         let hwnd = taskbar::create_taskbar_window(hinstance)?;
 
         let ref_hdc = GetDC(HWND::default());
-        let character = sprite::characters::CharacterManager::load(&character_name, ref_hdc)?;
         let _ = ReleaseDC(HWND::default(), ref_hdc);
 
         let app_state = Box::new(AppState {
             monitor_data: monitor_data.clone(),
-            renderer: render::GdiRenderer::new(user_cfg.display.clone(), character),
+            renderer: render::GdiRenderer::new(taskbar_state.clone()),
             running: running.clone(),
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(app_state) as isize);
@@ -96,15 +88,16 @@ pub fn init_taskbar_monitor() -> Result<(), AppError> {
         // 6. 启动后台采集线程
         let monitor_data_bg = monitor_data.clone();
         let running_bg = running.clone();
+
+        let metric_enable = metric_state.metrics.clone();
         std::thread::spawn(move || {
             let interval = Duration::from_millis(update_interval_ms as u64);
             let mut next_tick = Instant::now();
 
             while running_bg.load(Ordering::Relaxed) {
-                let items = monitor.collect(&user_cfg.metric_enabled);
-                if let Ok(mut data_guard) = monitor_data_bg.lock() {
-                    *data_guard = items;
-                }
+                let items = monitor.collect(&metric_enable);
+                let mut data_guard = monitor_data_bg.lock().unwrap();
+                *data_guard = items;
 
                 next_tick += interval;
                 let now = Instant::now();

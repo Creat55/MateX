@@ -1,3 +1,4 @@
+use serde::{Serialize, Serializer};
 use thiserror::Error;
 use windows::core::Error as WinError;
 
@@ -22,6 +23,12 @@ pub enum AppError {
     #[error("插件错误：{0}")]
     PluginError(String),
 
-    #[error("载入插件错误：{}")]
+    #[error("载入插件错误：{0}")]
     PluginLoadError(#[from] libloading::Error),
+}
+impl Serialize for AppError {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // 这一步就是把上面 #[error("...")] 里的文字，变成普通字符串发给前端
+        serializer.serialize_str(&self.to_string())
+    }
 }

@@ -7,7 +7,7 @@
 //  所有 cell 尺寸参数由调用方传入（来自 DisplayConfig）。
 // =====================================================================
 
-use crate::monitor::MetricItem;
+use crate::monitor::plugin::SafeMetricValue;
 
 /// 一个 cell 的屏幕坐标。
 #[derive(Debug, Clone, Copy)]
@@ -27,7 +27,17 @@ pub struct MetricsLayout {
 /// 把 items 按 rows 行排列成 Grid，水平居中。
 ///
 /// 填充顺序：按列优先（col-major），即先填满第 1 列 2 行，再填第 2 列。
-pub fn build_metrics_grid(items: &[MetricItem], rows: usize, area_w: i32, area_h: i32, cell_w: i32, cell_h: i32, gap_x: i32, gap_y: i32, label_gap: i32) -> MetricsLayout {
+pub fn build_metrics_grid(
+    items: &Vec<SafeMetricValue>,
+    rows: usize,
+    area_w: i32,
+    area_h: i32,
+    cell_w: i32,
+    cell_h: i32,
+    gap_x: i32,
+    gap_y: i32,
+    label_gap: i32,
+) -> MetricsLayout {
     if items.is_empty() {
         return MetricsLayout { cells: Vec::new(), label_gap: 0 };
     }

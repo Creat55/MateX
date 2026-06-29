@@ -8,7 +8,7 @@
 
 use windows::Win32::Graphics::Gdi::HBITMAP;
 
-use crate::monitor::MetricItem;
+use crate::monitor::plugin::SafeMetricValue;
 use crate::sprite::sheet::FrameRect;
 
 // ---- 情绪 / 动作 ------------------------------------------------
@@ -40,8 +40,12 @@ impl CharacterBrain {
     }
 
     /// 根据所有指标的最大 usage 更新情绪 / 动作。
-    pub fn update(&mut self, items: &[MetricItem]) {
-        self.max_usage = items.iter().map(|m| m.usage).max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)).unwrap_or(0.0);
+    pub fn update(&mut self, items: &Vec<SafeMetricValue>) {
+        self.max_usage = items
+            .iter()
+            .map(|m| m.level as f64)
+            .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+            .unwrap_or(0.0);
 
         if self.max_usage >= 80.0 {
             self.mood = Mood::Danger;
@@ -68,7 +72,7 @@ pub trait Character: Send {
     fn anim_speed_ms(&self) -> u64;
 
     /// 更新内部状态（由定时器驱动）。
-    fn tick(&mut self, items: &[MetricItem]);
+    fn tick(&mut self, items: &Vec<SafeMetricValue>);
 
     /// 当前应显示的帧索引（0..frame_count）。
     fn current_frame_index(&self) -> usize;
@@ -89,7 +93,12 @@ pub trait Character: Send {
         let fi = self.current_frame_index() as i32 % (self.sheet_cols() * self.sheet_rows());
         let col = fi % self.sheet_cols();
         let row = fi / self.sheet_cols();
-        FrameRect { x: col * self.sheet_frame_w(), y: row * self.sheet_frame_h(), w: self.sheet_frame_w(), h: self.sheet_frame_h() }
+        FrameRect {
+            x: col * self.sheet_frame_w(),
+            y: row * self.sheet_frame_h(),
+            w: self.sheet_frame_w(),
+            h: self.sheet_frame_h(),
+        }
     }
 
     /// 大脑状态（调试用）。

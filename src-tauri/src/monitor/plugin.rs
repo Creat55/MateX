@@ -17,11 +17,10 @@
 //   plugin_shutdown()
 // =====================================================================
 
-use std::ffi::CStr;
+use std::ffi::{c_char, CStr};
 use std::path::PathBuf;
 
 use libloading::{Library, Symbol};
-use tauri::App;
 
 use crate::error::AppError;
 use monitor_plugin_abi::{
@@ -35,12 +34,38 @@ pub struct PluginHandle {
     #[allow(dead_code)]
     library: Library,
     /// 插件元信息（id、name、version）
-    #[allow(dead_code)]
-    pub info: &'static PluginInfo,
+    pub info: SafePluginInfo,
     /// collect 函数指针
     collect_fn: unsafe extern "C" fn(*mut u32) -> *const MetricValue,
     /// shutdown 函数指针（None 表示插件没有 shutdown）
     _shutdown_fn: Option<unsafe extern "C" fn()>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SafePluginInfo {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub author: String,
+    pub description: String,
+    pub metric_info_vec: Vec<SafeMetricInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SafeMetricInfo {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SafeMetricValue {
+    pub metric_id: String,
+    pub label: String,
+    pub value: f64,
+    pub unit: String,
+    pub level: u32,
 }
 
 impl PluginHandle {
@@ -86,25 +111,30 @@ impl PluginHandle {
     // =============================================================
     fn load(plugin_name: &str) -> Result<Option<Self>, AppError> {
         let path = Self::plugin_path(plugin_name);
-        let library =
-            unsafe { Library::new(&path) }.map_err(|_| AppError::PluginError(format!("无法加载插件:{plugin_name}")))?;
+        let library = unsafe { Library::new(&path) }
+            .map_err(|_| AppError::PluginError(format!("无法加载插件:{}", plugin_name)))?;
 
         // get_info（必须存在）
         let get_info_fn: Symbol<PluginGetInfoFn> = match unsafe { library.get(b"plugin_get_info") } {
             Ok(f) => f,
-            Err(_) => return Ok(None), // 不是 plugin DLL，跳过
+            Err(_) => return Ok(None),
         };
 
         let info_ptr = unsafe { get_info_fn() };
         if info_ptr.is_null() {
             return Ok(None);
         }
-        let info: &'static PluginInfo = unsafe { &*info_ptr };
+        let raw_info: &PluginInfo = unsafe { &*info_ptr };
 
-        let abi_fn = unsafe { library.get::<PluginAbiVersionFn>(b"plugin_abi_version") }?;
-        let version = unsafe { abi_fn() };
-        if version != ABI_VERSION {
-            return Err(AppError::PluginError(format!("插件版本与主程序不匹配:{plugin_name}")));
+        // 一次性安全转换
+        let safe_info = unsafe { convert_plugin_info(raw_info) };
+
+        // abi_version 校验（可选）
+        if let Ok(abi_fn) = unsafe { library.get::<PluginAbiVersionFn>(b"plugin_abi_version") } {
+            let version = unsafe { abi_fn() };
+            if version != ABI_VERSION {
+                return Err(AppError::PluginError(format!("插件版本不匹配:{}", plugin_name)));
+            }
         }
 
         // init
@@ -112,45 +142,52 @@ impl PluginHandle {
             let host = HostApi { alert: None, log: None, get_config: None, get_timestamp: None };
             let init_ok = unsafe { init_fn(&host) };
             if !init_ok {
-                return Err(AppError::PluginError(format!("初始化插件失败:{plugin_name}")));
+                return Err(AppError::PluginError(format!("初始化插件失败:{}", plugin_name)));
             }
         }
 
         // collect（必须存在）
-        let collect_fn: Symbol<PluginCollectFn> = unsafe {
-            library
-                .get(b"plugin_collect")
-                .map_err(|_| AppError::PluginError(format!("插件格式不匹配:{plugin_name}")))?
+        let collect_fn_ptr: PluginCollectFn = {
+            let sym: Symbol<PluginCollectFn> = unsafe {
+                library
+                    .get(b"plugin_collect")
+                    .map_err(|_| AppError::PluginError(format!("插件格式不匹配:{}", plugin_name)))?
+            };
+            *sym // Symbol 在此 drop，借用结束
         };
-        let collect_fn: PluginCollectFn = *collect_fn;
 
         // shutdown（可选）
-        let _shutdown_fn: Option<PluginShutdownFn> =
-            unsafe { library.get::<PluginShutdownFn>(b"plugin_shutdown") }.ok().and_then(|f| Some(*f));
+        let shutdown_fn_ptr: Option<PluginShutdownFn> =
+            unsafe { library.get::<PluginShutdownFn>(b"plugin_shutdown").ok().map(|sym| *sym) };
 
-        Ok(Some(Self { library, info, collect_fn, _shutdown_fn }))
+        Ok(Some(Self {
+            library, // 现在可以安全移动
+            info: safe_info,
+            collect_fn: collect_fn_ptr,
+            _shutdown_fn: shutdown_fn_ptr,
+        }))
     }
 
     // =============================================================
     //  获取插件的 MetricInfo 列表（用于检查 enabled 等元数据）。
     // =============================================================
-    pub fn metrics_info(&self) -> &[MetricInfo] {
-        if self.info.metrics.is_null() || self.info.metric_count == 0 {
-            return &[];
-        }
-        unsafe { std::slice::from_raw_parts(self.info.metrics, self.info.metric_count as usize) }
+    pub fn metrics_info(&self) -> &Vec<SafeMetricInfo> {
+        &self.info.metric_info_vec
     }
 
     // =============================================================
     //  调用插件采集一次数据。
     // =============================================================
-    pub fn collect(&self) -> &[MetricValue] {
+    pub fn collect(&self) -> Vec<SafeMetricValue> {
+        let mut vec: Vec<SafeMetricValue> = vec![];
         let mut count: u32 = 0;
         let ptr = unsafe { (self.collect_fn)(&mut count) };
-        if ptr.is_null() || count == 0 {
-            return &[];
+        if !ptr.is_null() && count != 0 {
+            for metric_value in unsafe { std::slice::from_raw_parts(ptr, count as usize) } {
+                vec.push(convert_metric_value(metric_value));
+            }
         }
-        unsafe { std::slice::from_raw_parts(ptr, count as usize) }
+        vec
     }
 
     fn plugin_path(plugin_name: &str) -> PathBuf {
@@ -168,44 +205,47 @@ impl Drop for PluginHandle {
     }
 }
 
-// =====================================================================
-//  CStr 安全转换辅助（自由函数，避免 orphan rule）
-// =====================================================================
-
-pub(crate) fn plugin_info_id(info: &PluginInfo) -> &str {
-    if info.id.is_null() {
-        return "";
+/// 安全地将 FFI 的 *const c_char 转为 String
+unsafe fn ffi_str(ptr: *const c_char) -> String {
+    if ptr.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
     }
-    unsafe { CStr::from_ptr(info.id) }.to_str().unwrap_or("")
 }
 
-pub(crate) fn plugin_info_name(info: &PluginInfo) -> &str {
-    if info.name.is_null() {
-        return "";
+/// 一次性将 FFI 的 PluginInfo 转为 SafePluginInfo
+unsafe fn convert_plugin_info(raw: &PluginInfo) -> SafePluginInfo {
+    let metrics = if raw.metrics.is_null() || raw.metric_count == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(raw.metrics, raw.metric_count as usize) }
+            .iter()
+            .map(|m| SafeMetricInfo {
+                id: ffi_str(m.id),
+                name: ffi_str(m.name),
+                description: ffi_str(m.description),
+                enabled: m.enabled,
+            })
+            .collect()
+    };
+
+    SafePluginInfo {
+        id: ffi_str(raw.id),
+        name: ffi_str(raw.name),
+        version: ffi_str(raw.version),
+        author: ffi_str(raw.author),
+        description: ffi_str(raw.description),
+        metric_info_vec: metrics,
     }
-    unsafe { CStr::from_ptr(info.name) }.to_str().unwrap_or("")
 }
 
-/// 安全读取 MetricInfo.id（CStr → &str）
-pub(crate) fn metric_info_id(mi: &MetricInfo) -> &str {
-    if mi.id.is_null() {
-        return "";
+pub fn convert_metric_value(raw_value: &MetricValue) -> SafeMetricValue {
+    SafeMetricValue {
+        metric_id: unsafe { ffi_str(raw_value.metric_id) },
+        label: unsafe { ffi_str(raw_value.label) },
+        unit: unsafe { ffi_str(raw_value.label) },
+        value: raw_value.value,
+        level: raw_value.level,
     }
-    unsafe { CStr::from_ptr(mi.id) }.to_str().unwrap_or("")
-}
-
-/// 安全读取 MetricValue.label（CStr → &str），用于显示
-pub(crate) fn metric_label(v: &MetricValue) -> &str {
-    if v.label.is_null() {
-        return "";
-    }
-    unsafe { CStr::from_ptr(v.label) }.to_str().unwrap_or("")
-}
-
-/// 安全读取 MetricValue.unit（CStr → &str），用于显示
-pub(crate) fn metric_unit(v: &MetricValue) -> &str {
-    if v.unit.is_null() {
-        return "";
-    }
-    unsafe { CStr::from_ptr(v.unit) }.to_str().unwrap_or("")
 }

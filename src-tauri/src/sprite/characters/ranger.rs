@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use windows::Win32::Graphics::Gdi::{HBITMAP, HDC};
 
-use crate::monitor::MetricItem;
+use crate::monitor::plugin::SafeMetricValue;
 use crate::sprite::character::{Character, CharacterBrain};
 use crate::sprite::sheet::SpriteSheet;
 
@@ -46,7 +46,7 @@ impl Character for RangerCharacter {
         80
     } // ~12.5 FPS
 
-    fn tick(&mut self, items: &[MetricItem]) {
+    fn tick(&mut self, items: &Vec<SafeMetricValue>) {
         self.brain.update(items);
 
         let elapsed = self.last_frame_time.elapsed().as_millis() as u64;

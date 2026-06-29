@@ -10,22 +10,25 @@ pub struct PathState {
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct DisplayState {
-    window_x: i32,
-    window_y: i32,
-    window_width: u32,
-    window_height: u32,
+    pub window_x: i32,
+    pub window_y: i32,
+    pub window_width: u32,
+    pub window_height: u32,
 
-    font_size: u32,
-    text_color: String,
-    label_color: String,
-    warn_color: String,
-    danger_color: String,
+    pub font_size: u32,
+    pub text_color: String,
+    pub label_color: String,
+    pub warn_color: String,
+    pub danger_color: String,
 
-    cell_width: u32,
-    cell_height: u32,
-    cell_gap_x: u32,
-    cell_gap_y: u32,
-    cell_label_gap: u32,
+    pub warn_level: u32,
+    pub danger_level: u32,
+
+    pub cell_width: u32,
+    pub cell_height: u32,
+    pub cell_gap_x: u32,
+    pub cell_gap_y: u32,
+    pub cell_label_gap: u32,
 }
 impl Default for DisplayState {
     fn default() -> Self {
@@ -39,6 +42,9 @@ impl Default for DisplayState {
             label_color: "#CCCCCC".into(),
             warn_color: "#FFA500".into(),
             danger_color: "#FF0000".into(),
+            warn_level: 50,
+            danger_level: 80,
+
             cell_width: 100,
             cell_height: 50,
             cell_gap_x: 4,
@@ -47,16 +53,44 @@ impl Default for DisplayState {
         }
     }
 }
+impl DisplayState {
+    /// 将 "#RRGGBB" 转为 Win32 COLORREF（0x00BBGGRR）
+    pub fn hex_to_colorref(hex: &str) -> u32 {
+        let hex = hex.trim_start_matches('#');
+        match u32::from_str_radix(hex, 16) {
+            Ok(c) => {
+                let r = (c >> 16) & 0xFF;
+                let g = (c >> 8) & 0xFF;
+                let b = c & 0xFF;
+                (b << 16) | (g << 8) | r
+            }
+            Err(_) => 0x00FFFFFF,
+        }
+    }
+
+    pub fn text_colorref(&self) -> u32 {
+        Self::hex_to_colorref(&self.text_color)
+    }
+    pub fn label_colorref(&self) -> u32 {
+        Self::hex_to_colorref(&self.label_color)
+    }
+    pub fn warn_colorref(&self) -> u32 {
+        Self::hex_to_colorref(&self.warn_color)
+    }
+    pub fn danger_colorref(&self) -> u32 {
+        Self::hex_to_colorref(&self.danger_color)
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct MetricEnabledState {
-    metrics: HashMap<String, bool>,
+    pub metrics: HashMap<String, bool>,
 }
 impl MetricEnabledState {
-    fn to_metric_key(escaped_plugin: &str, escaped_metric: &str) -> String {
+    pub fn to_metric_key(escaped_plugin: &str, escaped_metric: &str) -> String {
         format!("{}${}", escaped_plugin, escaped_metric)
     }
-    fn parse_key(key: &str) -> Option<(&str, &str)> {
+    pub fn parse_key(key: &str) -> Option<(&str, &str)> {
         let parts: Vec<&str> = key.split("$").collect();
         Some((parts[0], parts[1]))
     }

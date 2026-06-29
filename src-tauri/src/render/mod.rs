@@ -19,10 +19,8 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::monitor::MetricItem;
-use crate::sprite::character::Character;
-use crate::user_config::DisplayConfig;
-
+use crate::config::DisplayState;
+use crate::monitor::plugin::SafeMetricValue;
 
 // ---- 架构级常量 ----------------------------------------------------
 
@@ -37,14 +35,11 @@ const STATS_X: i32 = SPRITE_AREA_W + 2;
 //  GdiRenderer
 // =====================================================================
 pub struct GdiRenderer {
-    display: DisplayConfig,
+    display: DisplayState,
 
     /// 当前字体
     font: Option<HFONT>,
     font_dpi: u32,
-
-    /// 角色对象（trait object，包含 SpriteSheet）
-    pub character: Box<dyn Character>,
 
     /// 双缓冲
     back_buf: Option<HBITMAP>,
@@ -56,8 +51,8 @@ pub struct GdiRenderer {
 }
 
 impl GdiRenderer {
-    pub fn new(display: DisplayConfig, character: Box<dyn Character>) -> Self {
-        Self { display, font: None, font_dpi: 0, character, back_buf: None, buf_w: 0, buf_h: 0, sheet_dc: None }
+    pub fn new(display: DisplayState) -> Self {
+        Self { display, font: None, font_dpi: 0, back_buf: None, buf_w: 0, buf_h: 0, sheet_dc: None }
     }
 
     // ---- 字体管理 ----
@@ -73,7 +68,22 @@ impl GdiRenderer {
         unsafe {
             let scale = dpi as f64 / 96.0;
             let font_size = -(self.display.font_size as f64 * scale) as i32;
-            let h = CreateFontW(font_size, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0, 1u32, 0u32, 0u32, 0u32, 0u32, windows::core::w!("Microsoft YaHei"));
+            let h = CreateFontW(
+                font_size,
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                1u32,
+                0u32,
+                0u32,
+                0u32,
+                0u32,
+                windows::core::w!("Microsoft YaHei"),
+            );
             self.font = Some(HFONT(h.0));
             self.font_dpi = dpi;
             HFONT(h.0)
@@ -104,7 +114,6 @@ impl GdiRenderer {
                 self.sheet_dc = Some(CreateCompatibleDC(hdc));
             }
             let dc = self.sheet_dc.unwrap();
-            let _ = SelectObject(dc, self.character.sheet_bitmap());
             dc
         }
     }
@@ -112,7 +121,7 @@ impl GdiRenderer {
     // ===================================================================
     //  paint：主入口
     // ===================================================================
-    pub fn paint(&mut self, hwnd: HWND, hdc: HDC, items: &[MetricItem]) {
+    pub fn paint(&mut self, hwnd: HWND, hdc: HDC, items: &Vec<SafeMetricValue>) {
         unsafe {
             let dpi = GetDpiForWindow(hwnd);
             let dpi_scale = dpi as f64 / 96.0;
@@ -137,11 +146,7 @@ impl GdiRenderer {
             let _ = FillRect(mem_dc, &full_rect, bg);
             let _ = DeleteObject(bg);
 
-            // 更新角色状态
-            self.character.tick(items);
-
             // 绘制
-            self.draw_sprite(mem_dc, dpi_scale, w, h);
             self.draw_stats(mem_dc, items, dpi, dpi_scale);
 
             let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
@@ -152,41 +157,9 @@ impl GdiRenderer {
     }
 
     // ===================================================================
-    //  draw_sprite — Blit 方式
-    // ===================================================================
-    fn draw_sprite(&mut self, target_hdc: HDC, dpi_scale: f64, _buf_w: i32, buf_h: i32) {
-        unsafe {
-            let src_frame = self.character.frame_source_rect();
-            let nat_w = src_frame.w;
-            let nat_h = src_frame.h;
-
-            let scaled_w = (nat_w as f64 * dpi_scale) as i32;
-            let scaled_h = (nat_h as f64 * dpi_scale) as i32;
-            let area_w = (SPRITE_AREA_W as f64 * dpi_scale) as i32;
-            let px = ((area_w - scaled_w) / 2).max(0);
-            let py = (buf_h - scaled_h) / 2;
-
-            // 填充角色区域背景（色键）
-            let area_rect = RECT { left: 0, top: 0, right: area_w, bottom: buf_h };
-            let area_bg = CreateSolidBrush(COLORREF(BG_COLOR));
-            let _ = FillRect(target_hdc, &area_rect, area_bg);
-            let _ = DeleteObject(area_bg);
-
-            if scaled_w <= 0 || scaled_h <= 0 {
-                return;
-            }
-
-            // 从精灵图 Blit 当前帧到目标 DC
-            let sheet_dc = self.sheet_dc_with_bitmap(target_hdc);
-            SetStretchBltMode(target_hdc, COLORONCOLOR);
-            let _ = StretchBlt(target_hdc, px, py, scaled_w, scaled_h, sheet_dc, src_frame.x, src_frame.y, nat_w, nat_h, SRCCOPY);
-        }
-    }
-
-    // ===================================================================
     //  draw_stats
     // ===================================================================
-    fn draw_stats(&mut self, hdc: HDC, metrics: &[MetricItem], dpi: u32, dpi_scale: f64) {
+    fn draw_stats(&mut self, hdc: HDC, metrics: &Vec<SafeMetricValue>, dpi: u32, dpi_scale: f64) {
         if metrics.is_empty() {
             return;
         }
@@ -205,7 +178,8 @@ impl GdiRenderer {
             let gap_y = (self.display.cell_gap_y as f64 * dpi_scale) as i32;
             let label_gap = (self.display.cell_label_gap as f64 * dpi_scale) as i32;
 
-            let layout = layout::build_metrics_grid(metrics, 2, area_w, area_h, cell_w, cell_h, gap_x, gap_y, label_gap);
+            let layout =
+                layout::build_metrics_grid(metrics, 2, area_w, area_h, cell_w, cell_h, gap_x, gap_y, label_gap);
 
             for (metric, cell) in metrics.iter().zip(layout.cells.iter()) {
                 self.draw_metric(hdc, stats_x + cell.x, cell.y, cell_h, metric, label_gap);
@@ -215,10 +189,10 @@ impl GdiRenderer {
         }
     }
 
-    fn draw_metric(&self, hdc: HDC, x: i32, y: i32, cell_h: i32, metric: &MetricItem, label_gap: i32) {
+    fn draw_metric(&self, hdc: HDC, x: i32, y: i32, cell_h: i32, metric: &SafeMetricValue, label_gap: i32) {
         unsafe {
             let _ = SetBkMode(hdc, TRANSPARENT);
-            let text_y = y + (cell_h - self.display.font_size).max(0) / 2;
+            let text_y = y + (cell_h - self.display.font_size as i32).max(0) / 2;
 
             // label
             let _ = SetTextColor(hdc, COLORREF(self.display.label_colorref()));
@@ -228,16 +202,16 @@ impl GdiRenderer {
             }
 
             // value
-            let val_color = if metric.usage > self.display.usage_danger {
+            let val_color = if metric.level > self.display.danger_level {
                 COLORREF(self.display.danger_colorref())
-            } else if metric.usage > self.display.usage_warn {
+            } else if metric.level > self.display.warn_level {
                 COLORREF(self.display.warn_colorref())
             } else {
                 COLORREF(self.display.text_colorref())
             };
             let _ = SetTextColor(hdc, val_color);
 
-            let val_str = if metric.unit.is_empty() { metric.value.clone() } else { format!("{} {}", metric.value, metric.unit) };
+            let val_str = format!("{} {}", metric.value, metric.unit);
             let val_wide: Vec<u16> = val_str.encode_utf16().chain(std::iter::once(0)).collect();
             let _ = TextOutW(hdc, x + label_gap, text_y, &val_wide[..val_wide.len() - 1]);
         }

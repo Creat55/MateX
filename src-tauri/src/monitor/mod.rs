@@ -13,23 +13,15 @@
 
 pub mod plugin;
 
-use monitor_plugin_abi::MetricInfo;
-use plugin::{metric_info_id, metric_label, metric_unit, PluginHandle};
+use plugin::PluginHandle;
 use std::collections::HashMap;
+use tauri::{AppHandle, Emitter};
 
-use crate::error::AppError;
-
-// =====================================================================
-//  MetricItem：渲染器用的单条监控指标。
-// =====================================================================
-#[derive(Clone)]
-pub struct MetricItem {
-    pub label: String,
-    pub value: String,
-    pub unit: String,
-    /// 归一化使用率 0..1，用于文字染色
-    pub usage: f64,
-}
+use crate::{
+    config::MetricEnabledState,
+    error::AppError,
+    monitor::plugin::{convert_metric_value, SafeMetricValue},
+};
 
 // =====================================================================
 //  SystemMonitor：插件数据的聚合器。
@@ -40,36 +32,33 @@ pub struct SystemMonitor {
 
 impl SystemMonitor {
     /// 自动扫描 exe 目录，加载所有合法插件 DLL。
-    pub fn new() -> Result<Self, AppError> {
+    pub fn new(app_handle: &AppHandle) -> Result<Self, AppError> {
         let (plugins, errors) = PluginHandle::discover_all()?;
+        app_handle.emit("plugin-load-error", &errors);
         Ok(Self { plugins })
     }
 
-    /// 返回所有插件暴露的 MetricInfo 列表（用于 sync enabled 到 config）。
-    pub fn all_metric_infos(&self) -> Vec<&MetricInfo> {
-        self.plugins.iter().flat_map(|p| p.metrics_info().iter()).collect()
+    /// 返回所有插件列表
+    pub fn all_plugins(&self) -> &Vec<PluginHandle> {
+        &self.plugins
     }
 
     /// 从所有插件各 collect 一次，汇成 MetricItem 列表。
     ///
     /// `metric_enabled`: JSON 优先的开关配置，缺失时 fallback 到插件 MetricInfo.enabled。
-    pub fn collect(&self, metric_enabled: &HashMap<String, bool>) -> Vec<MetricItem> {
+    pub fn collect(&self, metric_enabled: &HashMap<String, bool>) -> Vec<SafeMetricValue> {
         let mut items = Vec::new();
-        for plugin in &self.plugins {
+        for plugin in self.all_plugins() {
             let values = plugin.collect();
-            let infos = plugin.metrics_info();
-            for (mv, mi) in values.iter().zip(infos.iter()) {
-                let id = metric_info_id(mi);
-                // JSON 优先 → 插件默认
-                let enabled = metric_enabled.get(id).copied().unwrap_or(mi.enabled);
-                if !enabled {
+            for mv in values {
+                let metric_id = mv.metric_id.as_str();
+                let plugin_id = plugin.info.id.as_str();
+                let key = MetricEnabledState::to_metric_key(plugin_id, metric_id);
+                let enabled = metric_enabled.get(&key).unwrap_or(&false);
+                if !*enabled {
                     continue;
                 }
-                let label = metric_label(mv).to_string();
-                let unit = metric_unit(mv).to_string();
-                let value = format_value(mv.value);
-                let usage = (mv.value.clamp(0.0, 100.0) / 100.0).min(1.0);
-                items.push(MetricItem { label, value, unit, usage });
+                items.push(mv);
             }
         }
         items
