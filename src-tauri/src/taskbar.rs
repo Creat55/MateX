@@ -29,7 +29,7 @@
 //     失败则用 fallback；恢复后下一次 tick 又能正常贴回任务栏。
 // =====================================================================
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -75,6 +75,17 @@ pub struct TaskbarParams {
 }
 
 static PARAMS: OnceLock<TaskbarParams> = OnceLock::new();
+
+/// 缓存上一次成功定位时算出的目标窗口 rect（屏幕坐标）。
+/// reposition_window 每次调用先算新 rect，与缓存比对：相同就跳过 SetWindowPos，
+/// 避免 500ms 一次的无意义重定位带来的重绘抖动。
+/// OnceLock<Mutex<...>> 而非 static Mutex::new：规避某些 rustc 版本在 static
+/// 上下文对 Mutex::new 的 ICE 问题。
+static LAST_RECT: OnceLock<Mutex<Option<RECT>>> = OnceLock::new();
+
+fn last_rect() -> &'static Mutex<Option<RECT>> {
+    LAST_RECT.get_or_init(|| Mutex::new(None))
+}
 
 /// 由 main.rs 在启动早期调用一次。重复调用会失败但无害。
 pub fn set_params(params: TaskbarParams) {
@@ -457,12 +468,10 @@ fn find_child_class_and_get_parent(parent: HWND, class_name: &str) -> Option<HWN
 
 /// 由 main.rs 中 WM_REPOSITION_TIMER 周期调用（500ms）。
 ///
-/// 每次调用都执行一次完整的"定位 + 重绘"流程，以便在任务栏、
-/// 屏幕分辨率或显示器切换后立即重新对齐。
+/// 每次调用都执行一次完整的"定位"计算，但**只有当目标 rect 变化时**
+/// 才真正调 SetWindowPos——避免每 500ms 无意义的重绘和 Z 序抖动。
 ///
 /// 返回 true 表示定位成功，false 表示在当前状态下无法定位（任务栏不可见等）。
-///
-/// Z 序策略：先 BringWindowToTop 确保我们处于最顶层，再 SetWindowPos 调整位置。
 pub unsafe fn reposition_window(hwnd: HWND) -> bool {
     let p = params();
 
@@ -477,7 +486,35 @@ pub unsafe fn reposition_window(hwnd: HWND) -> bool {
         get_fallback_position()
     };
 
-    // Z 序加固：先提至最顶层，再设位置。
+    // 算出本次的目标 rect，与上次缓存比对
+    let new_rect = RECT { left: x, top: y, right: x + window_width, bottom: y + window_height };
+    let need_update = {
+        let mut guard = match last_rect().lock() {
+            Ok(g) => g,
+            // 锁中毒不致命，保守起见执行一次更新
+            Err(_) => return false,
+        };
+        let changed = match *guard {
+            Some(old) => old.left != new_rect.left
+                || old.top != new_rect.top
+                || old.right != new_rect.right
+                || old.bottom != new_rect.bottom,
+            None => true, // 首次定位
+        };
+        if changed {
+            *guard = Some(new_rect);
+        }
+        changed
+    };
+
+    if !need_update {
+        // 位置没变，但仍要保证 Z 序在 TOPMOST（防止被其他 topmost 窗口压下去）
+        // 用 SWP_NOMOVE | SWP_NOSIZE 只提 Z 序，不触发移动/尺寸重绘
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+        return true;
+    }
+
+    // 位置变了：先 BringWindowToTop，再 SetWindowPos 应用新位置。
     // 双重 SetWindowPos 是 Win32 已知技巧：第一次把窗口提到 HWND_TOPMOST，
     // 第二次把位置和尺寸应用到新 Z 序层。
     let _ = BringWindowToTop(hwnd);

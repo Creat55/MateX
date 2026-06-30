@@ -13,24 +13,23 @@
 
 pub mod plugin;
 
-use plugin::PluginHandle;
 use std::collections::HashMap;
 use tauri::{AppHandle, Emitter};
 
-use crate::{
-    config::MetricEnabledState,
-    error::AppError,
-    monitor::plugin::{convert_metric_value, SafeMetricValue},
-};
+use plugin::PluginHandle;
+
+use crate::config::MetricEnabledState;
+use crate::error::AppError;
+use crate::plugin_manager::plugin::SafeMetricValue;
 
 // =====================================================================
-//  SystemMonitor：插件数据的聚合器。
+//  PluginManager：插件数据的聚合器。
 // =====================================================================
-pub struct SystemMonitor {
+pub struct PluginManager {
     plugins: Vec<PluginHandle>,
 }
 
-impl SystemMonitor {
+impl PluginManager {
     /// 自动扫描 exe 目录，加载所有合法插件 DLL。
     pub fn new(app_handle: &AppHandle) -> Result<Self, AppError> {
         let (plugins, errors) = PluginHandle::discover_all()?;
@@ -65,12 +64,12 @@ impl SystemMonitor {
     }
 }
 
-/// 数值 → 格式化文本。
-/// 整数或 ≥1000 → 整数；其余 → 保留 1 位小数。
-fn format_value(v: f64) -> String {
-    if v.fract() == 0.0 || v.abs() >= 1000.0 {
-        format!("{:.0}", v)
-    } else {
-        format!("{:.1}", v)
-    }
-}
+// /// 数值 → 格式化文本。
+// /// 整数或 ≥1000 → 整数；其余 → 保留 1 位小数。
+// fn format_value(v: f64) -> String {
+//     if v.fract() == 0.0 || v.abs() >= 1000.0 {
+//         format!("{:.0}", v)
+//     } else {
+//         format!("{:.1}", v)
+//     }
+// }

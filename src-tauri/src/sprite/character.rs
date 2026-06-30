@@ -8,7 +8,7 @@
 
 use windows::Win32::Graphics::Gdi::HBITMAP;
 
-use crate::monitor::plugin::SafeMetricValue;
+use crate::plugin_manager::plugin::SafeMetricValue;
 use crate::sprite::sheet::FrameRect;
 
 // ---- 情绪 / 动作 ------------------------------------------------

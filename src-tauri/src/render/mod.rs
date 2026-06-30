@@ -19,7 +19,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::DisplayState;
-use crate::monitor::plugin::SafeMetricValue;
+use crate::plugin_manager::plugin::SafeMetricValue;
 
 // ---- 架构级常量 ----------------------------------------------------
 

@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use windows::Win32::Graphics::Gdi::{HBITMAP, HDC};
 
-use crate::monitor::plugin::SafeMetricValue;
+use crate::plugin_manager::plugin::SafeMetricValue;
 use crate::sprite::character::{Character, CharacterBrain};
 use crate::sprite::sheet::SpriteSheet;
 
