@@ -19,7 +19,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::DisplayState;
-use crate::plugin_manager::plugin::SafeMetricValue;
+use crate::monitor::plugin_manager::plugin::SafeMetricValue;
 
 // ---- 架构级常量 ----------------------------------------------------
 
@@ -165,8 +165,7 @@ impl GdiRenderer {
             let max_cell_h = (area_h - gap_y).max(1) / 2;
             let cell_h = ((self.display.cell_height as f64 * dpi_scale) as i32).min(max_cell_h).max(font_h + 2);
 
-            let layout =
-                layout::build_metrics_grid(metrics, 2, area_w, area_h, cell_w, cell_h, gap_x, gap_y, label_gap);
+            let layout = layout::build_metrics_grid(metrics, 2, area_w, area_h, cell_w, cell_h, gap_x, gap_y, label_gap);
 
             for (metric, cell) in metrics.iter().zip(layout.cells.iter()) {
                 self.draw_metric(hdc, stats_x + cell.x, cell.y, cell_h, metric, label_gap);

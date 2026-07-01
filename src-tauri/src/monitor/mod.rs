@@ -11,6 +11,10 @@
 //    - 采集线程：每秒 collect 一次插件数据，写入 monitor_data。
 // =====================================================================
 
+pub mod plugin_manager;
+pub mod render;
+pub mod taskbar;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,8 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{save_settings_to_disk, DisplayState, MetricEnabledState};
 use crate::error::AppError;
-use crate::plugin_manager::plugin::SafeMetricValue;
-use crate::{plugin_manager, render, taskbar};
+use crate::monitor::plugin_manager::plugin::SafeMetricValue;
 
 const WM_UPDATE_TIMER: usize = (WM_USER + 1) as usize;
 const WM_REPOSITION_TIMER: usize = (WM_USER + 2) as usize;
@@ -67,107 +70,79 @@ pub fn init_taskbar_monitor(app: &AppHandle, monitor: Arc<plugin_manager::Plugin
     // 2. 保存配置（此时 metric_state 锁已释放，可安全重入）
     save_settings_to_disk(app)?;
 
-    // 3. 在专用线程上创建 monitor 窗口 + 运行消息循环。
-    //    这样主线程只负责 Tauri webview，拖动主窗口不会阻塞 monitor。
-    let app_handle = app.clone();
-    let (tx, rx) = mpsc::channel::<Result<(), String>>();
+    unsafe {
+        // ---- Win32 窗口创建 ----
+        let hmodule = GetModuleHandleW(None)?;
+        let hinstance = HINSTANCE(hmodule.0);
 
-    std::thread::spawn(move || {
-        unsafe {
-            // ---- Win32 窗口创建 ----
-            let hmodule = match GetModuleHandleW(None) {
-                Ok(h) => h,
-                Err(e) => {
-                    let _ = tx.send(Err(e.to_string()));
-                    return;
+        let _atom = taskbar::create_window_class(hinstance);
+        let hwnd = taskbar::create_taskbar_window(hinstance)?;
+
+        let ref_hdc = GetDC(HWND::default());
+        let _ = ReleaseDC(HWND::default(), ref_hdc);
+
+        // 读取 DisplayState 用于创建渲染器
+        let display_state = {
+            let state = app.state::<Mutex<DisplayState>>();
+            let guard = state.lock().unwrap();
+            guard.clone()
+        };
+
+        let monitor_data: Arc<Mutex<Vec<SafeMetricValue>>> = Arc::new(Mutex::new(Vec::new()));
+        let running = Arc::new(AtomicBool::new(true));
+
+        let app_state = Box::new(AppState {
+            monitor_data: monitor_data.clone(),
+            renderer: render::GdiRenderer::new(display_state),
+            running: running.clone(),
+        });
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(app_state) as isize);
+
+        // ---- 启动数据采集线程 ----
+        //    每次 collect 前从 managed state 取最新开关快照，
+        //    这样前端 set_metric_enabled 后最多 1 秒内生效。
+        let monitor_data_bg = monitor_data.clone();
+        let running_bg = running.clone();
+        let app_handle_bg = app.clone();
+        let monitor_bg = monitor.clone();
+
+        std::thread::spawn(move || {
+            let interval = Duration::from_millis(UPDATE_INTERVAL_MS);
+            let mut next_tick = Instant::now();
+
+            while running_bg.load(Ordering::Relaxed) {
+                let metric_enable = {
+                    let state = app_handle_bg.state::<Mutex<MetricEnabledState>>();
+                    let guard = state.lock().unwrap();
+                    guard.metrics.clone()
+                };
+                let items = monitor_bg.collect(&metric_enable);
+                let mut data_guard = monitor_data_bg.lock().unwrap();
+                *data_guard = items;
+
+                next_tick += interval;
+                let now = Instant::now();
+                if next_tick > now {
+                    std::thread::sleep(next_tick - now);
+                } else {
+                    next_tick = now;
                 }
-            };
-            let hinstance = HINSTANCE(hmodule.0);
-
-            let _atom = taskbar::create_window_class(hinstance);
-            let hwnd = match taskbar::create_taskbar_window(hinstance) {
-                Ok(h) => h,
-                Err(e) => {
-                    let _ = tx.send(Err(e.to_string()));
-                    return;
-                }
-            };
-
-            let ref_hdc = GetDC(HWND::default());
-            let _ = ReleaseDC(HWND::default(), ref_hdc);
-
-            // 读取 DisplayState 用于创建渲染器
-            let display_state = {
-                let state = app_handle.state::<Mutex<DisplayState>>();
-                let guard = state.lock().unwrap();
-                guard.clone()
-            };
-
-            let monitor_data: Arc<Mutex<Vec<SafeMetricValue>>> = Arc::new(Mutex::new(Vec::new()));
-            let running = Arc::new(AtomicBool::new(true));
-
-            let app_state = Box::new(AppState {
-                monitor_data: monitor_data.clone(),
-                renderer: render::GdiRenderer::new(display_state),
-                running: running.clone(),
-            });
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(app_state) as isize);
-
-            // ---- 启动数据采集线程 ----
-            //    每次 collect 前从 managed state 取最新开关快照，
-            //    这样前端 set_metric_enabled 后最多 1 秒内生效。
-            let monitor_data_bg = monitor_data.clone();
-            let running_bg = running.clone();
-            let app_handle_bg = app_handle.clone();
-            let monitor_bg = monitor.clone();
-
-            std::thread::spawn(move || {
-                let interval = Duration::from_millis(UPDATE_INTERVAL_MS);
-                let mut next_tick = Instant::now();
-
-                while running_bg.load(Ordering::Relaxed) {
-                    let metric_enable = {
-                        let state = app_handle_bg.state::<Mutex<MetricEnabledState>>();
-                        let guard = state.lock().unwrap();
-                        guard.metrics.clone()
-                    };
-                    let items = monitor_bg.collect(&metric_enable);
-                    let mut data_guard = monitor_data_bg.lock().unwrap();
-                    *data_guard = items;
-
-                    next_tick += interval;
-                    let now = Instant::now();
-                    if next_tick > now {
-                        std::thread::sleep(next_tick - now);
-                    } else {
-                        next_tick = now;
-                    }
-                }
-            });
-
-            // ---- 设置定时器 ----
-            SetTimer(hwnd, WM_UPDATE_TIMER, UPDATE_INTERVAL_MS as u32, None);
-            SetTimer(hwnd, WM_REPOSITION_TIMER, REPOSITION_INTERVAL_MS, None);
-            SetTimer(hwnd, WM_ANIM_TIMER, ANIM_INTERVAL_MS, None);
-
-            // 通知主线程：窗口创建成功
-            let _ = tx.send(Ok(()));
-
-            // ---- 消息循环（本线程独占）----
-            let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
             }
-        }
-    });
+        });
 
-    // 等待 monitor 线程完成窗口创建（或失败）
-    match rx.recv() {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => Err(AppError::StartupFailed(e)),
-        Err(e) => Err(AppError::StartupFailed(format!("monitor 线程启动失败: {e}"))),
+        // ---- 设置定时器 ----
+        SetTimer(hwnd, WM_UPDATE_TIMER, UPDATE_INTERVAL_MS as u32, None);
+        SetTimer(hwnd, WM_REPOSITION_TIMER, REPOSITION_INTERVAL_MS, None);
+        SetTimer(hwnd, WM_ANIM_TIMER, ANIM_INTERVAL_MS, None);
+
+        // ---- 消息循环（本线程独占）----
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
+    Ok(())
 }
 
 // =====================================================================

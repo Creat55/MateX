@@ -7,7 +7,7 @@
 //  所有 cell 尺寸参数由调用方传入（来自 DisplayConfig）。
 // =====================================================================
 
-use crate::plugin_manager::plugin::SafeMetricValue;
+use crate::monitor::plugin_manager::plugin::SafeMetricValue;
 
 /// 一个 cell 的屏幕坐标。
 #[derive(Debug, Clone, Copy)]

@@ -1,20 +1,19 @@
-pub mod error;
-pub mod plugin_manager;
-pub mod render;
-pub mod sprite;
-pub mod taskbar;
-
 pub mod config;
-mod taskbar_monitor;
+pub mod error;
+pub mod monitor;
+
 mod tray;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tauri::{Manager, State, WindowEvent};
+use tauri_plugin_dialog::DialogExt;
 use tray::create_tray;
 
 use crate::config::{load_settings, save_settings_to_disk, MetricEnabledState};
-use crate::plugin_manager::PluginManager;
+use crate::error::AppError;
+use crate::monitor::init_taskbar_monitor;
+use crate::monitor::plugin_manager::PluginManager;
 
 #[tauri::command]
 fn greet(name: &str) -> String {
@@ -45,21 +44,21 @@ struct MetricView {
 fn get_plugins(
     plugin_manager: State<'_, Arc<PluginManager>>,
     metric_state: State<'_, Mutex<MetricEnabledState>>,
-) -> Result<Vec<PluginView>, String> {
-    let snapshot = metric_state.lock().map_err(|e| e.to_string())?;
+) -> Result<Vec<PluginView>, AppError> {
+    let metric_enable_state = &*metric_state.lock().unwrap();
 
-    let mut out = Vec::new();
+    let mut plugin_vec = Vec::new();
     for plugin in plugin_manager.all_plugins() {
         let metrics = plugin
             .metrics_info()
             .iter()
             .map(|m| {
                 let key = MetricEnabledState::to_metric_key(&plugin.info.id, &m.id);
-                let enabled = snapshot.metrics.get(&key).copied().unwrap_or(m.enabled);
-                MetricView { id: m.id.clone(), name: m.name.clone(), description: m.description.clone(), enabled }
+                let enabled = metric_enable_state.metrics.get(&key).unwrap();
+                MetricView { id: m.id.clone(), name: m.name.clone(), description: m.description.clone(), enabled: enabled.clone() }
             })
             .collect();
-        out.push(PluginView {
+        plugin_vec.push(PluginView {
             id: plugin.info.id.clone(),
             name: plugin.info.name.clone(),
             version: plugin.info.version.clone(),
@@ -68,14 +67,14 @@ fn get_plugins(
             metrics,
         });
     }
-    Ok(out)
+    Ok(plugin_vec)
 }
 
 /// 整体读 metric 开关（备用，前端一般用 get_plugins 一次性拿）
 #[tauri::command]
-fn get_metric_enabled(metric_state: State<'_, Mutex<MetricEnabledState>>) -> Result<HashMap<String, bool>, String> {
-    let snap = metric_state.lock().map_err(|e| e.to_string())?;
-    Ok(snap.metrics.clone())
+fn get_metric_enabled(metric_state: State<'_, Mutex<MetricEnabledState>>) -> Result<HashMap<String, bool>, AppError> {
+    let metric_enable_state = &*metric_state.lock().unwrap();
+    Ok(metric_enable_state.metrics.clone())
 }
 
 /// 前端提交全部修改：整体替换 metrics map，落盘，返回成功
@@ -84,17 +83,19 @@ fn set_metric_enabled(
     app: tauri::AppHandle,
     metric_state: State<'_, Mutex<MetricEnabledState>>,
     metrics: HashMap<String, bool>,
-) -> Result<(), String> {
-    {
-        let mut state = metric_state.lock().map_err(|e| e.to_string())?;
-        state.metrics = metrics;
-    }
-    save_settings_to_disk(&app).map_err(|e| e.to_string())
+) -> Result<(), AppError> {
+    let mut state = metric_state.lock().unwrap();
+    state.metrics = metrics;
+    drop(state);
+    save_settings_to_disk(&app)?;
+    Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init()) // ⚠️必须先注册 dialog 插件
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             create_tray(app)?;
             let app_handle = app.handle();
@@ -103,10 +104,35 @@ pub fn run() {
             app.manage(Mutex::new(metric_enabled_state));
 
             // 初始化 plugin_manager 并作为 managed state 暴露给 commands
-            let plugin_manager = Arc::new(PluginManager::new(app_handle)?);
+            let plugin_manager = match PluginManager::new(app_handle) {
+                Ok(pm) => Arc::new(pm),
+                Err(e) => {
+                    // 弹出一个系统级的原生错误弹窗 (阻塞式)
+                    app_handle
+                        .dialog()
+                        .message(format!("插件管理器初始化失败，程序即将退出。\n错误信息: {}", e))
+                        .title("致命错误")
+                        .kind(tauri_plugin_dialog::MessageDialogKind::Error)
+                        .blocking_show();
+                    std::process::exit(1); // 强行杀死整个进程
+                }
+            };
             app.manage(plugin_manager.clone());
 
-            taskbar_monitor::init_taskbar_monitor(app_handle, plugin_manager)?;
+            // 启动monitor线程
+            let app_handle_for_monitor_thread = app_handle.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = init_taskbar_monitor(&app_handle_for_monitor_thread, plugin_manager) {
+                    // 子线程死了
+                    app_handle_for_monitor_thread
+                        .dialog()
+                        .message(format!("任务栏监控服务启动失败！\n错误信息: {}\n请检查系统权限或是否有其他程序占用。", e))
+                        .title("服务崩溃")
+                        .kind(tauri_plugin_dialog::MessageDialogKind::Error)
+                        .blocking_show();
+                    std::process::exit(1);
+                }
+            });
             Ok(())
         })
         // 主窗口 close 拦截：点 X 改为隐藏，进程驻留托盘
@@ -118,8 +144,7 @@ pub fn run() {
                 }
             }
         })
-        .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![greet, get_plugins, get_metric_enabled, set_metric_enabled])
         .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .unwrap();
 }

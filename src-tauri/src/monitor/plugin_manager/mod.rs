@@ -20,7 +20,7 @@ use plugin::PluginHandle;
 
 use crate::config::MetricEnabledState;
 use crate::error::AppError;
-use crate::plugin_manager::plugin::SafeMetricValue;
+use plugin::SafeMetricValue;
 
 // =====================================================================
 //  PluginManager：插件数据的聚合器。

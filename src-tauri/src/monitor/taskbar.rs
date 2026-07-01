@@ -36,6 +36,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Shell::*; // APPBARDATA / SHAppBarMessage
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::monitor;
 // ---------------------------------------------------------------------
 //  AppBar Edge 常量
 //  --------------------------------------------------------------------
@@ -114,7 +115,7 @@ pub unsafe fn create_window_class(hinstance: HINSTANCE) -> u16 {
     let wc = WNDCLASSW {
         // CS_HREDRAW | CS_VREDRAW：窗口尺寸变化时强制重绘
         style: CS_HREDRAW | CS_VREDRAW,
-        lpfnWndProc: Some(crate::taskbar_monitor::window_proc), // 消息回调，定义在 main.rs
+        lpfnWndProc: Some(monitor::window_proc), // 消息回调，定义在 main.rs
         hInstance: hinstance,
         lpszClassName: windows::core::w!("TaskbarMonitorClass"),
         hbrBackground: HBRUSH::default(), // 不用系统背景刷（WM_ERASEBKGND 已返回 1）
@@ -242,13 +243,7 @@ pub unsafe fn create_taskbar_window(hinstance: HINSTANCE) -> Result<HWND, window
 ///   "任务栏上方"是用户视觉上的任务栏位置；rect.top 是任务栏的屏幕 y 坐标）
 /// ABE_TOP：贴在任务栏**下方**
 /// ABE_LEFT/ABE_RIGHT：任务栏在屏幕侧边
-fn compute_position(
-    _taskbar_hwnd: HWND,
-    taskbar_rect: &RECT,
-    edge: u32,
-    window_width: i32,
-    window_height: i32,
-) -> (i32, i32) {
+fn compute_position(_taskbar_hwnd: HWND, taskbar_rect: &RECT, edge: u32, window_width: i32, window_height: i32) -> (i32, i32) {
     let p = params();
     match edge {
         ABE_BOTTOM => {
@@ -318,8 +313,7 @@ fn near_tray_x(taskbar_rect: &RECT, window_width: i32) -> i32 {
 /// 返回 ABE_LEFT/TOP/RIGHT/BOTTOM。
 fn get_taskbar_edge(taskbar_hwnd: HWND) -> u32 {
     unsafe {
-        let mut abd =
-            APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: taskbar_hwnd, ..Default::default() };
+        let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: taskbar_hwnd, ..Default::default() };
         SHAppBarMessage(ABM_GETTASKBARPOS, &mut abd) as u32
     }
 }
@@ -495,10 +489,9 @@ pub unsafe fn reposition_window(hwnd: HWND) -> bool {
             Err(_) => return false,
         };
         let changed = match *guard {
-            Some(old) => old.left != new_rect.left
-                || old.top != new_rect.top
-                || old.right != new_rect.right
-                || old.bottom != new_rect.bottom,
+            Some(old) => {
+                old.left != new_rect.left || old.top != new_rect.top || old.right != new_rect.right || old.bottom != new_rect.bottom
+            }
             None => true, // 首次定位
         };
         if changed {

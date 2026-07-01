@@ -1,5 +1,5 @@
 # 设置超长宽度
-max_width = 120
+max_width = 140
 
 # 极其激进的单行策略：尽可能不换行
 use_small_heuristics = "Max"
