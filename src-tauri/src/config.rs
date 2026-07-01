@@ -33,10 +33,10 @@ pub struct DisplayState {
 impl Default for DisplayState {
     fn default() -> Self {
         Self {
-            window_x: 100,
-            window_y: 100,
-            window_width: 800,
-            window_height: 100,
+            window_x: 0,
+            window_y: 0,
+            window_width: 1000,
+            window_height: 48,
             font_size: 12,
             text_color: "#FFFFFF".into(),
             label_color: "#CCCCCC".into(),

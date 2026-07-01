@@ -16,7 +16,7 @@ pub mod render;
 pub mod taskbar;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Manager};
@@ -53,6 +53,7 @@ unsafe fn get_state(hwnd: HWND) -> &'static mut AppState {
 //  暴露给 Tauri 调用的初始化函数
 // =====================================================================
 pub fn init_taskbar_monitor(app: &AppHandle, monitor: Arc<plugin_manager::PluginManager>) -> Result<(), AppError> {
+    let mut modified = false;
     // 1. 同步 config：把插件声明的 metric 合并进 metric_state
     {
         let metric_state = app.state::<Mutex<MetricEnabledState>>();
@@ -62,13 +63,18 @@ pub fn init_taskbar_monitor(app: &AppHandle, monitor: Arc<plugin_manager::Plugin
             for metric in plugin.metrics_info() {
                 let metric_id = &metric.id;
                 let key = MetricEnabledState::to_metric_key(plugin_id, metric_id);
-                metric_state.metrics.entry(key).or_insert(metric.enabled);
+                metric_state.metrics.entry(key).or_insert_with(|| {
+                    modified = true;
+                    metric.enabled
+                });
             }
         }
     }
 
     // 2. 保存配置（此时 metric_state 锁已释放，可安全重入）
-    save_settings_to_disk(app)?;
+    if modified == true {
+        save_settings_to_disk(app)?;
+    }
 
     unsafe {
         // ---- Win32 窗口创建 ----
@@ -77,9 +83,6 @@ pub fn init_taskbar_monitor(app: &AppHandle, monitor: Arc<plugin_manager::Plugin
 
         let _atom = taskbar::create_window_class(hinstance);
         let hwnd = taskbar::create_taskbar_window(hinstance)?;
-
-        let ref_hdc = GetDC(HWND::default());
-        let _ = ReleaseDC(HWND::default(), ref_hdc);
 
         // 读取 DisplayState 用于创建渲染器
         let display_state = {
@@ -96,7 +99,7 @@ pub fn init_taskbar_monitor(app: &AppHandle, monitor: Arc<plugin_manager::Plugin
             renderer: render::GdiRenderer::new(display_state),
             running: running.clone(),
         });
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(app_state) as isize);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(app_state) as isize); //把 AppState放进WndProc
 
         // ---- 启动数据采集线程 ----
         //    每次 collect 前从 managed state 取最新开关快照，

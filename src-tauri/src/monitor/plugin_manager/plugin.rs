@@ -24,8 +24,7 @@ use libloading::{Library, Symbol};
 
 use crate::error::AppError;
 use monitor_plugin_abi::{
-    HostApi, MetricInfo, MetricValue, PluginAbiVersionFn, PluginCollectFn, PluginGetInfoFn, PluginInfo, PluginInitFn,
-    PluginShutdownFn, ABI_VERSION,
+    HostApi, MetricValue, PluginAbiVersionFn, PluginCollectFn, PluginGetInfoFn, PluginInfo, PluginInitFn, PluginShutdownFn, ABI_VERSION,
 };
 
 /// 一个已加载的插件实例。
@@ -112,8 +111,7 @@ impl PluginHandle {
     // =============================================================
     fn load(plugin_name: &str) -> Result<Option<Self>, AppError> {
         let path = Self::plugin_path(plugin_name);
-        let library = unsafe { Library::new(&path) }
-            .map_err(|_| AppError::PluginError(format!("无法加载插件:{}", plugin_name)))?;
+        let library = unsafe { Library::new(&path) }.map_err(|_| AppError::PluginError(format!("无法加载插件:{}", plugin_name)))?;
 
         // get_info（必须存在）
         let get_info_fn: Symbol<PluginGetInfoFn> = match unsafe { library.get(b"plugin_get_info") } {
@@ -150,16 +148,13 @@ impl PluginHandle {
         // collect（必须存在）
         let collect_fn_ptr: PluginCollectFn = {
             let sym: Symbol<PluginCollectFn> = unsafe {
-                library
-                    .get(b"plugin_collect")
-                    .map_err(|_| AppError::PluginError(format!("插件格式不匹配:{}", plugin_name)))?
+                library.get(b"plugin_collect").map_err(|_| AppError::PluginError(format!("插件格式不匹配:{}", plugin_name)))?
             };
             *sym // Symbol 在此 drop，借用结束
         };
 
         // shutdown（可选）
-        let shutdown_fn_ptr: Option<PluginShutdownFn> =
-            unsafe { library.get::<PluginShutdownFn>(b"plugin_shutdown").ok().map(|sym| *sym) };
+        let shutdown_fn_ptr: Option<PluginShutdownFn> = unsafe { library.get::<PluginShutdownFn>(b"plugin_shutdown").ok().map(|sym| *sym) };
 
         Ok(Some(Self {
             library, // 现在可以安全移动
@@ -222,12 +217,7 @@ unsafe fn convert_plugin_info(raw: &PluginInfo) -> SafePluginInfo {
     } else {
         unsafe { std::slice::from_raw_parts(raw.metrics, raw.metric_count as usize) }
             .iter()
-            .map(|m| SafeMetricInfo {
-                id: ffi_str(m.id),
-                name: ffi_str(m.name),
-                description: ffi_str(m.description),
-                enabled: m.enabled,
-            })
+            .map(|m| SafeMetricInfo { id: ffi_str(m.id), name: ffi_str(m.name), description: ffi_str(m.description), enabled: m.enabled })
             .collect()
     };
 

@@ -119,6 +119,10 @@ impl GdiRenderer {
             self.ensure_backbuf(hdc, w, h);
 
             let mem_dc = CreateCompatibleDC(hdc);
+            if mem_dc.is_invalid() {
+                return;
+            } // windows-rs 的写法可能略有不同，如 mem_dc.0 == 0
+
             let back_buf = self.back_buf.unwrap();
             let old_bmp = SelectObject(mem_dc, back_buf);
 
@@ -168,23 +172,24 @@ impl GdiRenderer {
             let layout = layout::build_metrics_grid(metrics, 2, area_w, area_h, cell_w, cell_h, gap_x, gap_y, label_gap);
 
             for (metric, cell) in metrics.iter().zip(layout.cells.iter()) {
-                self.draw_metric(hdc, stats_x + cell.x, cell.y, cell_h, metric, label_gap);
+                self.draw_metric(hdc, stats_x + cell.x, cell.y, dpi_scale, cell_h, metric, label_gap);
             }
 
             let _ = SelectObject(hdc, old_font);
         }
     }
 
-    fn draw_metric(&self, hdc: HDC, x: i32, y: i32, cell_h: i32, metric: &SafeMetricValue, label_gap: i32) {
+    fn draw_metric(&self, hdc: HDC, x: i32, y: i32, dpi_scale: f64, cell_h: i32, metric: &SafeMetricValue, label_gap: i32) {
         unsafe {
             let _ = SetBkMode(hdc, TRANSPARENT);
-            let text_y = y + (cell_h - self.display.font_size as i32).max(0) / 2;
+            let font_h = (self.display.font_size as f64 * dpi_scale) as i32;
+            let text_y = y + (cell_h - font_h).max(0) / 2;
 
             // label
             let _ = SetTextColor(hdc, COLORREF(self.display.label_colorref()));
             if !metric.label.is_empty() {
-                let label_wide: Vec<u16> = metric.label.encode_utf16().chain(std::iter::once(0)).collect();
-                let _ = TextOutW(hdc, x, text_y, &label_wide[..label_wide.len() - 1]);
+                let label_wide: Vec<u16> = metric.label.encode_utf16().collect();
+                let _ = TextOutW(hdc, x, text_y, &label_wide);
             }
 
             // value

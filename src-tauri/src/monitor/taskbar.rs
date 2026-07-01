@@ -132,6 +132,10 @@ pub unsafe fn create_window_class(hinstance: HINSTANCE) -> u16 {
 ///
 /// 返回 None 表示任务栏当前不可用（Explorer 重启中、用户用了第三方任务栏等）。
 /// 返回 Some((hwnd, rect)) 时，rect 是 GetWindowRect 取得的屏幕坐标。
+/// rect.left 通常是 0
+/// rect.right 通常是屏幕宽度（比如 1920）
+/// rect.top 通常是屏幕高度减去任务栏高度（比如 1080 - 48 = 1032）
+/// rect.bottom 通常是屏幕高度（比如 1080）
 fn find_taskbar_and_rect() -> Option<(HWND, RECT)> {
     unsafe {
         let hwnd = FindWindowW(windows::core::w!("Shell_TrayWnd"), None);
@@ -361,17 +365,26 @@ fn is_layout_centered(taskbar_hwnd: HWND) -> bool {
 /// 找到"开始菜单 + 搜索 + 应用图标"那块区域的屏幕坐标。
 fn find_task_icons(taskbar_hwnd: HWND) -> Option<RECT> {
     unsafe {
+        // 尝试 Win11 的现代化组件
+        let win11_icons = FindWindowExW(taskbar_hwnd, None, windows::core::w!("Windows.UI.Composition.DesktopWindowContentBridge"), None);
+        if win11_icons.0 != 0 {
+            let mut rect = RECT::default();
+            let _ = GetWindowRect(win11_icons, &mut rect);
+            return Some(rect);
+        }
+
+        // 回退到 Win10 的传统组件
         let rebar = FindWindowExW(taskbar_hwnd, None, windows::core::w!("ReBarWindow32"), None);
-        if rebar.0 == 0 {
-            return None;
+        if rebar.0 != 0 {
+            let task_sw = FindWindowExW(rebar, None, windows::core::w!("MSTaskSwWClass"), None);
+            if task_sw.0 != 0 {
+                let mut rect = RECT::default();
+                let _ = GetWindowRect(task_sw, &mut rect);
+                return Some(rect);
+            }
         }
-        let task_sw = FindWindowExW(rebar, None, windows::core::w!("MSTaskSwWClass"), None);
-        if task_sw.0 == 0 {
-            return None;
-        }
-        let mut rect = RECT::default();
-        let _ = GetWindowRect(task_sw, &mut rect);
-        Some(rect)
+
+        None
     }
 }
 
