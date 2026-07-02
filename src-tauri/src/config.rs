@@ -12,7 +12,6 @@ pub struct PathState {
 pub struct DisplayState {
     pub window_x: i32,
     pub window_y: i32,
-    pub window_width: u32,
     pub window_height: u32,
 
     pub font_size: u32,
@@ -24,18 +23,15 @@ pub struct DisplayState {
     pub warn_level: u32,
     pub danger_level: u32,
 
-    pub cell_width: u32,
     pub cell_height: u32,
     pub cell_gap_x: u32,
     pub cell_gap_y: u32,
-    pub cell_label_gap: u32,
 }
 impl Default for DisplayState {
     fn default() -> Self {
         Self {
             window_x: 0,
             window_y: 0,
-            window_width: 1000,
             window_height: 48,
             font_size: 12,
             text_color: "#FFFFFF".into(),
@@ -45,11 +41,9 @@ impl Default for DisplayState {
             warn_level: 50,
             danger_level: 80,
 
-            cell_width: 100,
             cell_height: 18,
             cell_gap_x: 4,
             cell_gap_y: 2,
-            cell_label_gap: 46,
         }
     }
 }

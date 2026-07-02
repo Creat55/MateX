@@ -28,6 +28,14 @@ const BG_COLOR: u32 = 0x00000000;
 /// 文字区域起始 x（左边距，逻辑像素）
 const STATS_X: i32 = 2;
 
+// ---- 单元格尺寸常量（逻辑像素，100% DPI）---------------------------
+// 单元格内部固定三段：[label][label_gap][value+unit]，宽度全部写死。
+// 实际渲染时按 DPI 缩放。窗口宽度由 taskbar 模块用同样的常量计算。
+const CELL_W: i32 = 90; // 单元格总宽度 = LABEL_W + LABEL_GAP + VALUE_W
+const LABEL_W: i32 = 34; // label 段宽度
+const LABEL_GAP: i32 = 6; // label 与 value 之间的间距
+const VALUE_W: i32 = 50; // value+unit 段宽度
+
 // =====================================================================
 //  GdiRenderer
 // =====================================================================
@@ -158,10 +166,12 @@ impl GdiRenderer {
             let area_w = self.buf_w - stats_x;
             let area_h = self.buf_h;
 
-            let cell_w = (self.display.cell_width as f64 * dpi_scale) as i32;
+            // 单元格宽度写死（按 DPI 缩放）
+            let cell_w = (CELL_W as f64 * dpi_scale) as i32;
             let gap_x = (self.display.cell_gap_x as f64 * dpi_scale) as i32;
             let gap_y = (self.display.cell_gap_y as f64 * dpi_scale) as i32;
-            let label_gap = (self.display.cell_label_gap as f64 * dpi_scale) as i32;
+            let label_w = (LABEL_W as f64 * dpi_scale) as i32;
+            let label_gap = (LABEL_GAP as f64 * dpi_scale) as i32;
 
             // rows=2 固定：两行 + 一个 gap 必须塞进 area_h，否则按比例缩
             // 下限：font_size + 2，保证文字至少能放下
@@ -172,27 +182,35 @@ impl GdiRenderer {
             let layout = layout::build_metrics_grid(metrics, 2, area_w, area_h, cell_w, cell_h, gap_x, gap_y, label_gap);
 
             for (metric, cell) in metrics.iter().zip(layout.cells.iter()) {
-                self.draw_metric(hdc, stats_x + cell.x, cell.y, dpi_scale, cell_h, metric, label_gap);
+                self.draw_metric(hdc, stats_x + cell.x, cell.y, dpi_scale, cell_h, metric, label_w, label_gap);
             }
 
             let _ = SelectObject(hdc, old_font);
         }
     }
 
-    fn draw_metric(&self, hdc: HDC, x: i32, y: i32, dpi_scale: f64, cell_h: i32, metric: &SafeMetricValue, label_gap: i32) {
+    /// 绘制单个 metric 单元格。
+    ///
+    /// 单元格内部固定三段布局（x 为 cell 左上角）：
+    ///   [label][label_gap][value+unit]
+    ///    x      x+label_w  x+label_w+label_gap
+    ///
+    /// label 左对齐从 x 开始；value+unit 从 x+label_w+label_gap 开始。
+    /// 三段宽度写死（LABEL_W / LABEL_GAP / VALUE_W），不随文字实际宽度变化。
+    fn draw_metric(&self, hdc: HDC, x: i32, y: i32, dpi_scale: f64, cell_h: i32, metric: &SafeMetricValue, label_w: i32, label_gap: i32) {
         unsafe {
             let _ = SetBkMode(hdc, TRANSPARENT);
             let font_h = (self.display.font_size as f64 * dpi_scale) as i32;
             let text_y = y + (cell_h - font_h).max(0) / 2;
 
-            // label
+            // label：从 cell 左侧 x 开始
             let _ = SetTextColor(hdc, COLORREF(self.display.label_colorref()));
             if !metric.label.is_empty() {
                 let label_wide: Vec<u16> = metric.label.encode_utf16().collect();
                 let _ = TextOutW(hdc, x, text_y, &label_wide);
             }
 
-            // value
+            // value+unit：从 x + label_w + label_gap 开始（label 段之后留 gap）
             let val_color = if metric.level > self.display.danger_level {
                 COLORREF(self.display.danger_colorref())
             } else if metric.level > self.display.warn_level {
@@ -204,7 +222,7 @@ impl GdiRenderer {
 
             let val_str = format!("{:.*} {}", metric.decimals as usize, metric.value, metric.unit);
             let val_wide: Vec<u16> = val_str.encode_utf16().chain(std::iter::once(0)).collect();
-            let _ = TextOutW(hdc, x + label_gap, text_y, &val_wide[..val_wide.len() - 1]);
+            let _ = TextOutW(hdc, x + label_w + label_gap, text_y, &val_wide[..val_wide.len() - 1]);
         }
     }
 }

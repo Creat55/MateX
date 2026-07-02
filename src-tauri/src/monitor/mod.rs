@@ -81,15 +81,31 @@ pub fn init_taskbar_monitor(app: &AppHandle, monitor: Arc<plugin_manager::Plugin
         let hmodule = GetModuleHandleW(None)?;
         let hinstance = HINSTANCE(hmodule.0);
 
-        let _atom = taskbar::create_window_class(hinstance);
-        let hwnd = taskbar::create_taskbar_window(hinstance)?;
-
-        // 读取 DisplayState 用于创建渲染器
+        // 读取 DisplayState：用于创建渲染器 + 注入 taskbar 参数
         let display_state = {
             let state = app.state::<Mutex<DisplayState>>();
             let guard = state.lock().unwrap();
             guard.clone()
         };
+
+        // 注入 taskbar 参数（cell_gap_x 等用于动态算窗口宽度）
+        taskbar::set_params(taskbar::TaskbarParams {
+            window_height_offset: 0,
+            window_y_offset: 0,
+            tray_gap: 20,
+            tray_fallback_offset: 200,
+            cell_gap_x: display_state.cell_gap_x as i32,
+        });
+
+        // 算初始 metric_count：只统计已启用的 metric
+        let initial_metric_count = {
+            let metric_state = app.state::<Mutex<MetricEnabledState>>();
+            let guard = metric_state.lock().unwrap();
+            guard.metrics.values().filter(|enabled| **enabled).count()
+        };
+
+        let _atom = taskbar::create_window_class(hinstance);
+        let hwnd = taskbar::create_taskbar_window(hinstance, initial_metric_count)?;
 
         let monitor_data: Arc<Mutex<Vec<SafeMetricValue>>> = Arc::new(Mutex::new(Vec::new()));
         let running = Arc::new(AtomicBool::new(true));
@@ -157,12 +173,25 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             if wparam.0 == WM_UPDATE_TIMER || wparam.0 == WM_ANIM_TIMER {
                 let _ = InvalidateRect(hwnd, None, false);
             } else if wparam.0 == WM_REPOSITION_TIMER {
-                taskbar::reposition_window(hwnd);
+                // 从 monitor_data 算当前 metric 数量，让宽度随启用的 metric 动态变化
+                let state = get_state(hwnd);
+                let count = state
+                    .monitor_data
+                    .lock()
+                    .map(|d| d.len())
+                    .unwrap_or(0);
+                taskbar::reposition_window(hwnd, count);
             }
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {
-            taskbar::reposition_window(hwnd);
+            let state = get_state(hwnd);
+            let count = state
+                .monitor_data
+                .lock()
+                .map(|d| d.len())
+                .unwrap_or(0);
+            taskbar::reposition_window(hwnd, count);
             let _ = InvalidateRect(hwnd, None, true);
             LRESULT(0)
         }
