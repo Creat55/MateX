@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, computed } from 'vue'
+import { onMounted, computed, ref } from 'vue'
 import {
   NCard,
   NCheckbox,
@@ -8,18 +8,27 @@ import {
   NSpin,
   NEmpty,
   NTag,
+  NAlert,
   useMessage,
 } from 'naive-ui'
+import { listen } from '@tauri-apps/api/event'
 import { useMetricStore } from '@/stores/metric'
 
 const store = useMetricStore()
 const message = useMessage()
+const loadErrors = ref<string[]>([])
 
 const dirty = computed(() => store.isDirty())
 
 onMounted(() => {
   store.load().catch((e) => {
     message.error(`加载插件失败：${e}`)
+  })
+  // 监听后端插件加载错误（dll 找到了但加载失败，如依赖缺失）
+  listen<string[]>('plugin-load-error', (event) => {
+    if (event.payload && event.payload.length > 0) {
+      loadErrors.value = event.payload
+    }
   })
 })
 
@@ -73,6 +82,16 @@ function handleReset() {
     <!-- 内容区 -->
     <div class="flex-1 overflow-auto pr-1">
       <NSpin :show="store.loading">
+        <!-- dll 加载失败错误提示 -->
+        <NAlert
+          v-if="loadErrors.length > 0"
+          type="error"
+          class="mb-4"
+          title="部分插件加载失败"
+        >
+          <div v-for="(err, i) in loadErrors" :key="i" class="text-sm">{{ err }}</div>
+        </NAlert>
+
         <NEmpty
           v-if="!store.loading && store.plugins.length === 0"
           description="未发现任何插件"

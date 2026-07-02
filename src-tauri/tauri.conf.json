@@ -4,8 +4,8 @@
   "version": "0.1.0",
   "identifier": "com.creatwu.matex",
   "build": {
-    "beforeBuildCommand": "cargo build -p nvml_plugin -p sysinfo_plugin --release && pnpm build",
-    "beforeDevCommand": "cargo build -p nvml_plugin -p sysinfo_plugin && pnpm dev",
+    "beforeBuildCommand": "pnpm build",
+    "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
     "frontendDist": "../dist"
   },
@@ -34,8 +34,12 @@
       "icons/icon.ico"
     ],
     "resources": [
-      "../target/release/nvml_plugin.dll",
-      "../target/release/sysinfo_plugin.dll"
-    ]
+      "resources/*"
+    ],
+    "windows": {
+      "wix": {
+        "language": "zh-CN"
+      }
+    }
   }
 }

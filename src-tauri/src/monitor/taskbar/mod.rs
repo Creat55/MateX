@@ -37,10 +37,12 @@
 //     失败则用 fallback；恢复后下一次 tick 又能正常贴回任务栏。
 // =====================================================================
 
+mod layout;
+pub mod painter;
 mod win10;
 mod win11;
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -78,61 +80,77 @@ const FALLBACK_TASKBAR_HEIGHT: i32 = 48;
 /// Fallback 用的窗口宽度（metric_count=0 时用）。
 const FALLBACK_WINDOW_WIDTH: i32 = 600;
 
-/// metric grid 固定行数（与 render::draw_stats 的 rows=2 对齐）。
+/// metric grid 固定行数（与 painter::draw_stats 的 rows=2 对齐）。
 const GRID_ROWS: usize = 2;
 
-// ---- 单元格尺寸常量（逻辑像素，100% DPI）---------------------------
-// 与 render 模块的 CELL_W / LABEL_GAP / VALUE_W 完全对齐。
-// 窗口宽度 = STATS_X + cols × CELL_W + (cols-1) × gap_x + 右边距，按 DPI 缩放。
-const CELL_W: i32 = 90;
-const STATS_X: i32 = 2;
-const RIGHT_PADDING: i32 = 2;
-
 // ---------------------------------------------------------------------
-//  TaskbarParams：可被 main.rs 注入的一次性配置（不含窗口宽度）。
-//  通过 OnceLock 实现"写一次、读无数次"的全局参数。
+//  TaskbarParams：可被 monitor/mod.rs 注入的配置。
+//  通过 RwLock 持有，支持运行时由前端 set_display_state 触发更新。
 //
-//  ★ 窗口宽度不再静态配置：
-//    旧版 TaskbarParams 含 window_width 字段，但 set_params 从未被调用，
-//    配置里的 window_width 根本没生效——永远走 FALLBACK(600)。
-//    现在改为按 metric 数量 + 写死单元格尺寸 + DPI 动态计算（见 compute_window_width）。
+//  窗口宽度不再静态配置：按 metric 数量 + DisplayState 的单元格尺寸 + DPI 动态计算
+//  （见 compute_window_width）。这里只持有算宽度所需的几个 DisplayState 字段。
 // ---------------------------------------------------------------------
+#[derive(Clone)]
 pub struct TaskbarParams {
     pub window_height_offset: i32,
+    /// 横向偏移（叠加到最终 x，正值右移）
+    pub window_x_offset: i32,
+    /// 纵向偏移（叠加到最终 y，正值下移）
     pub window_y_offset: i32,
     pub tray_gap: i32,
     pub tray_fallback_offset: i32,
+    /// 单元格总宽（= label_width + label_gap + value_width）
+    pub cell_width: i32,
+    /// 单元格水平间距
     pub cell_gap_x: i32,
+    /// 窗口左右内边距（左右对称）
+    pub padding: i32,
 }
 
-static PARAMS: OnceLock<TaskbarParams> = OnceLock::new();
+/// 全局 TaskbarParams：用 RwLock 持有，支持运行时由前端 set_display_state 触发更新。
+/// 读多写少（每次 reposition 读、前端改设置才写），用 RwLock 比 Mutex 更合适。
+/// 初始化为编译期 FALLBACK 值，set_params 会覆盖。
+static PARAMS: RwLock<TaskbarParams> = RwLock::new(TaskbarParams {
+    window_height_offset: DEFAULT_WINDOW_HEIGHT_OFFSET,
+    window_x_offset: 0,
+    window_y_offset: DEFAULT_WINDOW_Y_OFFSET,
+    tray_gap: DEFAULT_TRAY_GAP,
+    tray_fallback_offset: DEFAULT_TRAY_FALLBACK_OFFSET,
+    cell_width: 96,
+    cell_gap_x: 4,
+    padding: 2,
+});
 
 /// 缓存上一次成功定位时算出的目标窗口 rect（屏幕坐标）。
 /// reposition_window 每次调用先算新 rect，与缓存比对：相同就跳过 SetWindowPos，
 /// 避免 500ms 一次的无意义重定位带来的重绘抖动。
-/// OnceLock<Mutex<...>> 而非 static Mutex::new：规避某些 rustc 版本在 static
-/// 上下文对 Mutex::new 的 ICE 问题。
 static LAST_RECT: OnceLock<Mutex<Option<RECT>>> = OnceLock::new();
 
 fn last_rect() -> &'static Mutex<Option<RECT>> {
     LAST_RECT.get_or_init(|| Mutex::new(None))
 }
 
-/// 由 main.rs 在启动早期调用一次。重复调用会失败但无害。
+/// 由 monitor/mod.rs 注入参数。可重复调用（前端改 DisplayState 后会再次调用以更新）。
 pub fn set_params(params: TaskbarParams) {
-    let _ = PARAMS.set(params);
+    *PARAMS.write().unwrap() = params;
 }
 
-/// 取参数：如果尚未 set，返回编译期常量兜底。
-fn params() -> &'static TaskbarParams {
-    static FALLBACK: TaskbarParams = TaskbarParams {
-        window_height_offset: DEFAULT_WINDOW_HEIGHT_OFFSET,
-        window_y_offset: DEFAULT_WINDOW_Y_OFFSET,
-        tray_gap: DEFAULT_TRAY_GAP,
-        tray_fallback_offset: DEFAULT_TRAY_FALLBACK_OFFSET,
-        cell_gap_x: 4,
-    };
-    PARAMS.get().unwrap_or(&FALLBACK)
+/// 取当前参数的克隆（供 lib.rs 的 set_display_state 命令读取旧值后做局部更新）。
+pub fn current_params() -> TaskbarParams {
+    PARAMS.read().unwrap().clone()
+}
+
+/// 清空 LAST_RECT 缓存，强制下一次 reposition_window 重新调 SetWindowPos。
+/// 前端改 DisplayState 后调用，确保位置/尺寸立即生效。
+pub fn invalidate_last_rect() {
+    if let Ok(mut guard) = last_rect().lock() {
+        *guard = None;
+    }
+}
+
+/// 取参数读锁。调用方拿到守卫后通过 `p.field` 解引用访问。
+fn params() -> std::sync::RwLockReadGuard<'static, TaskbarParams> {
+    PARAMS.read().unwrap()
 }
 
 /// 取任务栏所在显示器的 DPI。
@@ -144,16 +162,21 @@ fn get_dpi(taskbar_hwnd: Option<HWND>) -> u32 {
             Some(hwnd) => GetDpiForWindow(hwnd),
             None => GetDpiForSystem(),
         };
-        if dpi == 0 { 96 } else { dpi }
+        if dpi == 0 {
+            96
+        } else {
+            dpi
+        }
     }
 }
 
 /// 按 metric 数量动态计算窗口宽度（物理像素，已含 DPI 缩放）。
 ///
-/// 公式：`STATS_X + cols × CELL_W + (cols-1) × gap_x + RIGHT_PADDING`（全按 DPI 缩放）
+/// 公式：`padding + cols × cell_width + (cols-1) × gap_x + padding`（全按 DPI 缩放）
 ///   - cols = ceil(metric_count / GRID_ROWS)
-///   - CELL_W=90（写死，与 render 对齐）
-///   - gap_x 来自 TaskbarParams.cell_gap_x
+///   - cell_width / gap_x / padding 来自 TaskbarParams（源自 DisplayState）
+///
+/// 与 painter::draw_stats 用同一组 DisplayState 值，保证窗口宽度与 grid 宽度一致。
 ///
 /// `taskbar_hwnd`：用于取 DPI；None 时用系统 DPI。
 /// metric_count=0 时返回 FALLBACK_WINDOW_WIDTH。
@@ -166,13 +189,13 @@ fn compute_window_width(taskbar_hwnd: Option<HWND>, metric_count: usize) -> i32 
     let dpi_scale = dpi as f64 / 96.0;
 
     let cols = metric_count.div_ceil(GRID_ROWS);
-    let stats_x = (STATS_X as f64 * dpi_scale) as i32;
-    let cell_w = (CELL_W as f64 * dpi_scale) as i32;
+    let padding = (p.padding as f64 * dpi_scale) as i32;
+    let cell_w = (p.cell_width as f64 * dpi_scale) as i32;
     let gap_x = (p.cell_gap_x as f64 * dpi_scale) as i32;
-    let right_padding = (RIGHT_PADDING as f64 * dpi_scale) as i32;
 
     let grid_w = cols as i32 * cell_w + (cols as i32 - 1).max(0) * gap_x;
-    stats_x + grid_w + right_padding
+    // 左右各一个 padding
+    padding + grid_w + padding
 }
 
 // =====================================================================
@@ -279,9 +302,10 @@ fn get_fallback_position(metric_count: usize) -> (i32, i32, i32, i32) {
         let screen_h = GetSystemMetrics(SM_CYSCREEN);
         let h = FALLBACK_TASKBAR_HEIGHT - p.window_height_offset;
         let w = compute_window_width(None, metric_count);
-        let x = screen_w - w - p.tray_fallback_offset;
-        let y = screen_h - h - p.window_y_offset;
-        (x, y, w, h)
+        let base_x = screen_w - w - p.tray_fallback_offset;
+        let base_y = screen_h - h;
+        // 叠加用户配置的横/纵向偏移
+        (base_x + p.window_x_offset, base_y + p.window_y_offset, w, h)
     }
 }
 
@@ -291,37 +315,39 @@ fn get_fallback_position(metric_count: usize) -> (i32, i32, i32, i32) {
 ///   "任务栏上方"是用户视觉上的任务栏位置；rect.top 是任务栏的屏幕 y 坐标）
 /// ABE_TOP：贴在任务栏**下方**
 /// ABE_LEFT/ABE_RIGHT：任务栏在屏幕侧边
+/// 根据任务栏所在屏幕边（edge）计算窗口坐标。
+///
+/// 先算出"贴合任务栏"的基础坐标 (base_x, base_y)，最后统一叠加用户配置的
+/// 横向偏移 (window_x_offset) 和纵向偏移 (window_y_offset)，语义清晰：
+///   - 横向偏移正值右移，负值左移
+///   - 纵向偏移正值下移，负值上移
 fn compute_position(taskbar_hwnd: HWND, taskbar_rect: &RECT, edge: u32, window_width: i32, window_height: i32) -> (i32, i32) {
     let p = params();
-    match edge {
+    let (base_x, base_y) = match edge {
         ABE_BOTTOM => {
-            // 任务栏在屏幕底部：把窗口 y 设为 taskbar.top + 小偏移（视觉上落在任务栏里）
-            let y = taskbar_rect.top + p.window_y_offset;
-            (horizontal_x(taskbar_hwnd, taskbar_rect, window_width), y)
+            // 任务栏在屏幕底部：窗口顶部对齐任务栏顶部
+            (horizontal_x(taskbar_hwnd, taskbar_rect, window_width), taskbar_rect.top)
         }
         ABE_TOP => {
-            // 任务栏在屏幕顶部：把窗口 y 设为 taskbar.bottom - h - 偏移
-            let y = taskbar_rect.bottom - window_height - p.window_y_offset;
-            (horizontal_x(taskbar_hwnd, taskbar_rect, window_width), y)
+            // 任务栏在屏幕顶部：窗口底部对齐任务栏底部
+            (horizontal_x(taskbar_hwnd, taskbar_rect, window_width), taskbar_rect.bottom - window_height)
         }
         ABE_LEFT => {
             // 任务栏在屏幕左侧：窗口放在任务栏右边
-            let x = taskbar_rect.right + p.tray_gap;
-            let y = taskbar_rect.top + p.window_y_offset;
-            (x, y)
+            (taskbar_rect.right + p.tray_gap, taskbar_rect.top)
         }
         ABE_RIGHT => {
             // 任务栏在屏幕右侧：窗口放在任务栏左边
-            let x = taskbar_rect.left - window_width - p.tray_gap;
-            let y = taskbar_rect.top + p.window_y_offset;
-            (x, y)
+            (taskbar_rect.left - window_width - p.tray_gap, taskbar_rect.top)
         }
         _ => (
             // 未知 edge：尽量"假装"在任务栏右下
             taskbar_rect.right - window_width - p.tray_fallback_offset,
-            taskbar_rect.top + p.window_y_offset,
+            taskbar_rect.top,
         ),
-    }
+    };
+    // 叠加用户配置的横/纵向偏移
+    (base_x + p.window_x_offset, base_y + p.window_y_offset)
 }
 
 /// 贴近系统托盘（任务栏右下角时钟、网络、音量等所在的 TrayNotifyWnd）。
@@ -446,14 +472,10 @@ fn find_child_class_and_get_parent(parent: HWND, class_name: &str) -> Option<HWN
 /// ReBarWindow32 作为兼容存根（或用户装了 StartAllBack），导致误判为 Win10。
 fn is_win11_taskbar(taskbar_hwnd: HWND) -> bool {
     // Win11 内容区宽度：最宽的 DesktopWindowContentBridge
-    let win11_width = win11::find_icons_area(taskbar_hwnd)
-        .map(|r| (r.right - r.left).max(0))
-        .unwrap_or(0);
+    let win11_width = win11::find_icons_area(taskbar_hwnd).map(|r| (r.right - r.left).max(0)).unwrap_or(0);
 
     // Win10 内容区宽度：ReBarWindow32 → MSTaskSwWClass
-    let win10_width = win10::find_icons_area(taskbar_hwnd)
-        .map(|r| (r.right - r.left).max(0))
-        .unwrap_or(0);
+    let win10_width = win10::find_icons_area(taskbar_hwnd).map(|r| (r.right - r.left).max(0)).unwrap_or(0);
 
     win11_width > win10_width
 }
@@ -524,32 +546,44 @@ pub unsafe fn create_taskbar_window(hinstance: HINSTANCE, metric_count: usize) -
     let p = params();
 
     // 优先用任务栏真实位置；找不到则 fallback
-    let (x, y, window_width, window_height) = if let Some((taskbar_hwnd, taskbar_rect)) = find_taskbar_and_rect() {
+    // 同时保留 taskbar_hwnd 用于 Owner 绑定（见下文 CreateWindowExW）
+    let (x, y, window_width, window_height, owner_hwnd) = if let Some((taskbar_hwnd, taskbar_rect)) = find_taskbar_and_rect() {
         let taskbar_height = taskbar_rect.bottom - taskbar_rect.top;
         let edge = get_taskbar_edge(taskbar_hwnd, &taskbar_rect);
         let window_width = compute_window_width(Some(taskbar_hwnd), metric_count);
         let window_height = taskbar_height - p.window_height_offset;
         let (x, y) = compute_position(taskbar_hwnd, &taskbar_rect, edge, window_width, window_height);
-        (x, y, window_width, window_height)
+        (x, y, window_width, window_height, taskbar_hwnd)
     } else {
-        get_fallback_position(metric_count)
+        let (x, y, window_width, window_height) = get_fallback_position(metric_count);
+        (x, y, window_width, window_height, HWND::default())
     };
 
     // ---- CreateWindowExW 参数解释 ----
     // 扩展样式：
-    //   WS_EX_TOOLWINDOW  → 不在任务栏和 Alt+Tab 切换条里出现
-    //   WS_EX_NOACTIVATE  → 显示时不会抢焦点
-    //   WS_EX_TOPMOST     → 永远在最上层
-    //   WS_EX_LAYERED     → 分层窗口（用于透明色键）
+    //   WS_EX_TOOLWINDOW   → 不在任务栏和 Alt+Tab 切换条里出现
+    //   WS_EX_NOACTIVATE   → 显示时不会抢焦点
+    //   WS_EX_LAYERED      → 分层窗口（用于透明色键）
+    //   WS_EX_TRANSPARENT  → 鼠标穿透，避免 UI 线程被 WM_NCHITTEST/WM_SETCURSOR
+    //                        询问阻塞导致光标变 Loading 转圈（纯视觉 Overlay 不需要鼠标）
+    //
+    //   ⚠ 不再使用 WS_EX_TOPMOST：改用 Owner 机制（见下）自动同步 Z 序。
     //
     // 窗口样式：
     //   WS_POPUP         → 独立窗口（无父窗口、无标题栏）
     //   WS_VISIBLE       → 立即可见
     //
-    // 父窗口：HWND::default() 表示"无父窗口"，这是"独立窗口"的关键
+    // ★ Owner 机制（魔法绑定）：
+    //   对于 WS_POPUP 窗口，CreateWindowExW 的 hWndParent 参数被系统识别为
+    //   Owner（所有者）而非 Parent（父窗口）。认 Shell_TrayWnd 做大哥后：
+    //     1) Z 序自动同步：本窗口永远在任务栏正上方，但任务栏右键菜单会盖在上面
+    //     2) 隐藏自动同步：任务栏自动隐藏时本窗口瞬间跟着隐藏（无 500ms 延迟）
+    //     3) 坐标独立：依然是 POPUP，布局计算不受 XAML 影响
+    //   找不到 Shell_TrayWnd 时传 HWND::default() 表示无 Owner（fallback）。
+    //
     // 菜单：HMENU::default() 表示"无菜单"
     let hwnd = CreateWindowExW(
-        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED,
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
         windows::core::w!("TaskbarMonitorClass"),
         windows::core::w!("MonitorPanel"),
         WS_POPUP | WS_VISIBLE,
@@ -557,7 +591,7 @@ pub unsafe fn create_taskbar_window(hinstance: HINSTANCE, metric_count: usize) -
         y,
         window_width,
         window_height,
-        HWND::default(),
+        owner_hwnd,
         HMENU::default(),
         hinstance,
         None,
@@ -577,16 +611,31 @@ pub unsafe fn create_taskbar_window(hinstance: HINSTANCE, metric_count: usize) -
 //  重新定位（定时器周期调用，处理 Explorer 重启 / 分辨率变化）
 // =====================================================================
 
-/// 由 main.rs 中 WM_REPOSITION_TIMER 周期调用（500ms）。
+/// 由 monitor 的 WM_REPOSITION_TIMER 周期调用（500ms），或系统事件触发。
 ///
 /// 每次调用都执行一次完整的"定位"计算，但**只有当目标 rect 变化时**
 /// 才真正调 SetWindowPos——避免每 500ms 无意义的重绘和 Z 序抖动。
+///
+/// ★ 全屏跟随隐藏：
+///   当检测到前台是全屏应用（游戏/视频）时，任务栏会自动隐藏，本窗口也必须
+///   跟着隐藏，否则会浮在视频/游戏画面上。退出全屏后自动恢复显示。
 ///
 /// `metric_count`：当前启用的 metric 数量。变化时窗口宽度会跟着变，
 /// 触发 SetWindowPos 重新调整尺寸（已有的缓存比对逻辑会自动处理）。
 ///
 /// 返回 true 表示定位成功，false 表示在当前状态下无法定位（任务栏不可见等）。
 pub unsafe fn reposition_window(hwnd: HWND, metric_count: usize) -> bool {
+    // ---- 全屏检测：前台窗口是全屏应用则隐藏本窗口 ----
+    if is_fullscreen_active() {
+        // 隐藏窗口（不改变位置/尺寸，恢复时直接 ShowWindow 即可）
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        // 清空位置缓存，这样恢复显示时会强制重新定位
+        if let Ok(mut guard) = last_rect().lock() {
+            *guard = None;
+        }
+        return false;
+    }
+
     let p = params();
 
     let (x, y, window_width, window_height) = if let Some((taskbar_hwnd, taskbar_rect)) = find_taskbar_and_rect() {
@@ -618,17 +667,61 @@ pub unsafe fn reposition_window(hwnd: HWND, metric_count: usize) -> bool {
         changed
     };
 
+    // 恢复显示（之前可能被全屏检测隐藏过）
+    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+
     if !need_update {
-        // 位置没变，但仍要保证 Z 序在 TOPMOST（防止被其他 topmost 窗口压下去）
-        // 用 SWP_NOMOVE | SWP_NOSIZE 只提 Z 序，不触发移动/尺寸重绘
-        let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+        // 位置没变：不做任何事。
+        // Z 序由 Owner 机制自动维护（认 Shell_TrayWnd 做大哥后，本窗口永远在
+        // 任务栏正上方，但右键菜单会盖在上面），无需手动 SetWindowPos。
         return true;
     }
 
-    // 位置变了：一次性设置 Z 序 + 位置 + 尺寸。
-    // 修复：旧版调了 BringWindowToTop + 两次 SetWindowPos（冗余），
-    // HWND_TOPMOST 已同时处理 Z 序和位置，一次调用即可。
-    let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, window_width, window_height, SWP_NOACTIVATE);
+    // 位置变了：设置位置 + 尺寸。
+    // 不再强制 Z 序（SWP_NOZORDER 保持当前 Z 序，由 Owner 机制管理）。
+    // hwndInsertAfter 传 HWND::default()（NULL）配合 SWP_NOZORDER 表示忽略 Z 序调整。
+    let _ = SetWindowPos(hwnd, HWND::default(), x, y, window_width, window_height, SWP_NOACTIVATE | SWP_NOZORDER);
 
     true
+}
+
+/// 检测当前是否有全屏应用在前台运行。
+///
+/// 判定逻辑：前台窗口的 rect 是否覆盖了整个主显示器屏幕。
+/// 是 → 认为是全屏应用（游戏/视频），任务栏会自动隐藏，本窗口也应隐藏。
+///
+/// 排除：Shell_TrayWnd（任务栏本身）、Progman/WorkerW（桌面）——
+/// 它们虽然是全屏 rect，但不是全屏应用。
+pub fn is_fullscreen_active() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0 == 0 {
+            return false;
+        }
+
+        // 排除桌面和任务栏
+        let mut class_name = [0u16; 64];
+        let len = GetClassNameW(fg, &mut class_name);
+        if len > 0 {
+            let name = String::from_utf16_lossy(&class_name[..len as usize]);
+            // Progman/WorkerW = 桌面，Shell_TrayWnd = 任务栏
+            if name == "Progman" || name == "WorkerW" || name == "Shell_TrayWnd" {
+                return false;
+            }
+        }
+
+        let mut fg_rect = RECT::default();
+        if GetWindowRect(fg, &mut fg_rect).is_err() {
+            return false;
+        }
+
+        let screen_w = GetSystemMetrics(SM_CXSCREEN);
+        let screen_h = GetSystemMetrics(SM_CYSCREEN);
+
+        // 前台窗口覆盖整个屏幕 → 全屏应用
+        fg_rect.left <= 0
+            && fg_rect.top <= 0
+            && fg_rect.right >= screen_w
+            && fg_rect.bottom >= screen_h
+    }
 }

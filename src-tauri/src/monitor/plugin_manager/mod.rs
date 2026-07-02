@@ -30,10 +30,10 @@ pub struct PluginManager {
 }
 
 impl PluginManager {
-    /// 自动扫描 exe 目录，加载所有合法插件 DLL。
+    /// 自动扫描 resource 目录，加载所有合法插件 DLL。
     pub fn new(app_handle: &AppHandle) -> Result<Self, AppError> {
-        let (plugins, errors) = PluginHandle::discover_all()?;
-        app_handle.emit("plugin-load-error", &errors);
+        let (plugins, errors) = PluginHandle::discover_all(app_handle)?;
+        let _ = app_handle.emit("plugin-load-error", &errors);
         Ok(Self { plugins })
     }
 

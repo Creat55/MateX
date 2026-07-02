@@ -1,5 +1,5 @@
 // =====================================================================
-//  render.rs
+//  taskbar/painter.rs
 //  ---------------------------------------------------------------------
 //  GDI 渲染器：把 MonitorData 画到窗口上。
 //
@@ -8,11 +8,15 @@
 //   2) DPI 缩放：所有"逻辑像素"在用之前先 * dpi_scale。
 //   3) 字体按 DPI 重建。
 //
-//  调用方：taskbar_monitor 的 WM_PAINT 中拿到 BeginPaint 的 HDC 后调 paint()。
+//  单元格尺寸（cell_width / label_width / label_gap / value_width / padding）
+//  全部来自 DisplayState，与 taskbar::compute_window_width 共享同一数据源，
+//  保证"算出来的窗口宽度"和"实际绘制的 grid 宽度"永远一致。
+//
+//  调用方：monitor::window_proc 的 WM_PAINT 中拿到 BeginPaint 的 HDC 后调 paint()。
 // =====================================================================
 
-mod layout;
-
+use super::layout;
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -21,30 +25,20 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::config::DisplayState;
 use crate::monitor::plugin_manager::plugin::SafeMetricValue;
 
-// ---- 架构级常量 ----------------------------------------------------
-
 /// 背景色 / 透明色键
 const BG_COLOR: u32 = 0x00000000;
-/// 文字区域起始 x（左边距，逻辑像素）
-const STATS_X: i32 = 2;
-
-// ---- 单元格尺寸常量（逻辑像素，100% DPI）---------------------------
-// 单元格内部固定三段：[label][label_gap][value+unit]，宽度全部写死。
-// 实际渲染时按 DPI 缩放。窗口宽度由 taskbar 模块用同样的常量计算。
-const CELL_W: i32 = 90; // 单元格总宽度 = LABEL_W + LABEL_GAP + VALUE_W
-const LABEL_W: i32 = 34; // label 段宽度
-const LABEL_GAP: i32 = 6; // label 与 value 之间的间距
-const VALUE_W: i32 = 50; // value+unit 段宽度
 
 // =====================================================================
 //  GdiRenderer
 // =====================================================================
 pub struct GdiRenderer {
-    display: DisplayState,
+    pub display: DisplayState,
 
     /// 当前字体
     font: Option<HFONT>,
-    font_dpi: u32,
+    /// 上次构建字体时的 (dpi, font_size, font_family)，任一变化都重建。
+    /// 旧版只追踪 dpi，导致前端改 font_size / font_family 后不生效。
+    font_sig: Option<(u32, u32, String)>,
 
     /// 双缓冲
     back_buf: Option<HBITMAP>,
@@ -54,13 +48,16 @@ pub struct GdiRenderer {
 
 impl GdiRenderer {
     pub fn new(display: DisplayState) -> Self {
-        Self { display, font: None, font_dpi: 0, back_buf: None, buf_w: 0, buf_h: 0 }
+        Self { display, font: None, font_sig: None, back_buf: None, buf_w: 0, buf_h: 0 }
     }
 
     // ---- 字体管理 ----
+    /// 字体签名 = (dpi, font_size, font_family)。任一变化都重建字体。
+    /// 修复：旧版只追踪 dpi，前端改字号/字体族后不生效。
     fn ensure_font(&mut self, dpi: u32) -> HFONT {
+        let sig = (dpi, self.display.font_size, self.display.font_family.clone());
         if let Some(f) = self.font {
-            if self.font_dpi == dpi {
+            if self.font_sig.as_ref() == Some(&sig) {
                 return f;
             }
             unsafe {
@@ -70,6 +67,13 @@ impl GdiRenderer {
         unsafe {
             let scale = dpi as f64 / 96.0;
             let font_size = -(self.display.font_size as f64 * scale) as i32;
+            // 把 String 转 UTF-16 + NUL，构造 PCWSTR
+            let family_wide: Vec<u16> = self
+                .display
+                .font_family
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
             let h = CreateFontW(
                 font_size,
                 0,
@@ -84,10 +88,10 @@ impl GdiRenderer {
                 0u32,
                 0u32,
                 0u32,
-                windows::core::w!("Microsoft YaHei"),
+                PCWSTR(family_wide.as_ptr()),
             );
             self.font = Some(HFONT(h.0));
-            self.font_dpi = dpi;
+            self.font_sig = Some(sig);
             HFONT(h.0)
         }
     }
@@ -129,7 +133,7 @@ impl GdiRenderer {
             let mem_dc = CreateCompatibleDC(hdc);
             if mem_dc.is_invalid() {
                 return;
-            } // windows-rs 的写法可能略有不同，如 mem_dc.0 == 0
+            }
 
             let back_buf = self.back_buf.unwrap();
             let old_bmp = SelectObject(mem_dc, back_buf);
@@ -152,6 +156,9 @@ impl GdiRenderer {
 
     // ===================================================================
     //  draw_stats
+    //  -------------------------------------------------------------------
+    //  所有尺寸从 self.display 读取（与 taskbar::compute_window_width 同源），
+    //  保证窗口宽度与 grid 宽度一致。
     // ===================================================================
     fn draw_stats(&mut self, hdc: HDC, metrics: &Vec<SafeMetricValue>, dpi: u32, dpi_scale: f64) {
         if metrics.is_empty() {
@@ -162,27 +169,41 @@ impl GdiRenderer {
             let font = self.ensure_font(dpi);
             let old_font = SelectObject(hdc, font);
 
-            let stats_x = (STATS_X as f64 * dpi_scale) as i32;
-            let area_w = self.buf_w - stats_x;
+            let padding = (self.display.padding as f64 * dpi_scale) as i32;
+            // grid 可用区域：去掉左右两个 padding
+            let area_w = self.buf_w - 2 * padding;
             let area_h = self.buf_h;
 
-            // 单元格宽度写死（按 DPI 缩放）
-            let cell_w = (CELL_W as f64 * dpi_scale) as i32;
+            let cell_w = (self.display.cell_width as f64 * dpi_scale) as i32;
             let gap_x = (self.display.cell_gap_x as f64 * dpi_scale) as i32;
             let gap_y = (self.display.cell_gap_y as f64 * dpi_scale) as i32;
-            let label_w = (LABEL_W as f64 * dpi_scale) as i32;
-            let label_gap = (LABEL_GAP as f64 * dpi_scale) as i32;
+            let label_w = (self.display.label_width as f64 * dpi_scale) as i32;
+            let label_gap = (self.display.label_gap as f64 * dpi_scale) as i32;
 
             // rows=2 固定：两行 + 一个 gap 必须塞进 area_h，否则按比例缩
             // 下限：font_size + 2，保证文字至少能放下
             let font_h = (self.display.font_size as f64 * dpi_scale) as i32;
             let max_cell_h = (area_h - gap_y).max(1) / 2;
-            let cell_h = ((self.display.cell_height as f64 * dpi_scale) as i32).min(max_cell_h).max(font_h + 2);
+            let cell_h = ((self.display.cell_height as f64 * dpi_scale) as i32)
+                .min(max_cell_h)
+                .max(font_h + 2);
 
-            let layout = layout::build_metrics_grid(metrics, 2, area_w, area_h, cell_w, cell_h, gap_x, gap_y, label_gap);
+            let layout = layout::build_metrics_grid(
+                metrics, 2, area_w, area_h, cell_w, cell_h, gap_x, gap_y, label_gap,
+            );
 
             for (metric, cell) in metrics.iter().zip(layout.cells.iter()) {
-                self.draw_metric(hdc, stats_x + cell.x, cell.y, dpi_scale, cell_h, metric, label_w, label_gap);
+                // cell.x 是相对 area 起点的偏移，绘制时加上左边 padding
+                self.draw_metric(
+                    hdc,
+                    padding + cell.x,
+                    cell.y,
+                    dpi_scale,
+                    cell_h,
+                    metric,
+                    label_w,
+                    label_gap,
+                );
             }
 
             let _ = SelectObject(hdc, old_font);
@@ -196,8 +217,17 @@ impl GdiRenderer {
     ///    x      x+label_w  x+label_w+label_gap
     ///
     /// label 左对齐从 x 开始；value+unit 从 x+label_w+label_gap 开始。
-    /// 三段宽度写死（LABEL_W / LABEL_GAP / VALUE_W），不随文字实际宽度变化。
-    fn draw_metric(&self, hdc: HDC, x: i32, y: i32, dpi_scale: f64, cell_h: i32, metric: &SafeMetricValue, label_w: i32, label_gap: i32) {
+    fn draw_metric(
+        &self,
+        hdc: HDC,
+        x: i32,
+        y: i32,
+        dpi_scale: f64,
+        cell_h: i32,
+        metric: &SafeMetricValue,
+        label_w: i32,
+        label_gap: i32,
+    ) {
         unsafe {
             let _ = SetBkMode(hdc, TRANSPARENT);
             let font_h = (self.display.font_size as f64 * dpi_scale) as i32;

@@ -20,6 +20,8 @@
 use std::ffi::{c_char, CStr};
 use std::path::PathBuf;
 
+use tauri::{AppHandle, Manager};
+
 use libloading::{Library, Symbol};
 
 use crate::error::AppError;
@@ -70,24 +72,76 @@ pub struct SafeMetricValue {
 
 impl PluginHandle {
     // =============================================================
-    //  自动发现：扫描 exe 目录下所有 .dll，尝试加载每个。
+    //  自动发现：扫描 resource 目录下所有 .dll，尝试加载每个。
+    //
+    //  Tauri 规范：`tauri.conf.json` 的 `bundle.resources` 声明的资源
+    //  在打包后会被放到 `安装目录/resources/`，开发时映射到 `src-tauri/resources/`。
+    //  统一用 `app.path().resource_dir()` 解析，dev 和 release 行为一致。
     // =============================================================
-    pub fn discover_all() -> Result<(Vec<Self>, Vec<AppError>), AppError> {
+    pub fn discover_all(app: &AppHandle) -> Result<(Vec<Self>, Vec<AppError>), AppError> {
+        // Tauri 2 的 resource_dir() 行为因平台/版本而异：
+        //   dev 模式 → src-tauri/
+        //   release 模式 → exe 所在目录 或 exe所在目录/resources/（取决于 Tauri 版本）
+        // 资源文件（bundle.resources: ["resources/*"]）在打包后位于 <安装目录>/resources/ 下。
+        // 为覆盖所有情况，依次尝试多个候选目录，取第一个含 .dll 的。
+        let resource_base = app.path().resource_dir().ok();
         let exe_dir = std::env::current_exe()
-            .map_err(|_| AppError::StartupFailed("无法获取当前程序路径，请检查程序权限".to_string()))?
-            .parent()
-            .map(|p| p.to_path_buf())
-            .ok_or_else(|| AppError::StartupFailed("无法加载插件，请确保插件在程序目录下并有足够权限".to_string()))?;
-        let entries = std::fs::read_dir(&exe_dir)?;
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+
+        // 候选目录列表（按优先级排序）
+        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(ref base) = resource_base {
+            candidates.push(base.join("resources"));
+            candidates.push(base.clone());
+        }
+        if let Some(ref exe) = exe_dir {
+            candidates.push(exe.join("resources"));
+            candidates.push(exe.clone());
+        }
+
+        // 取第一个存在且包含 .dll/.so 的目录
+        let expected_ext = if cfg!(target_os = "windows") { "dll" } else { "so" };
+        let scan_dir = candidates
+            .iter()
+            .find(|d| {
+                d.is_dir()
+                    && std::fs::read_dir(d)
+                        .ok()
+                        .map(|entries| {
+                            entries
+                                .filter_map(|e| e.ok())
+                                .any(|e| {
+                                    e.path()
+                                        .extension()
+                                        .and_then(|x| x.to_str())
+                                        .map_or(false, |x| x.eq_ignore_ascii_case(expected_ext))
+                                })
+                        })
+                        .unwrap_or(false)
+            })
+            .cloned()
+            .ok_or_else(|| {
+                let tried = candidates
+                    .iter()
+                    .map(|d| d.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                AppError::StartupFailed(format!(
+                    "未找到包含插件的资源目录。尝试过的路径: [{}]",
+                    tried
+                ))
+            })?;
+
+        let entries = std::fs::read_dir(&scan_dir)?;
 
         let mut plugins = Vec::new();
         let mut errors: Vec<AppError> = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            let expected_ext = if cfg!(target_os = "windows") { "dll" } else { "so" }; // 定义扩展名（dll/so）
             let is_plugin = path
                 .extension()
-                .and_then(|ext| ext.to_str()) // OsStr -> &str
+                .and_then(|ext| ext.to_str())
                 .map_or(false, |ext| ext.eq_ignore_ascii_case(expected_ext));
             if !is_plugin {
                 continue;
@@ -97,7 +151,7 @@ impl PluginHandle {
                 Some(n) => n,
                 None => continue,
             };
-            match Self::load(file_name) {
+            match Self::load(&scan_dir, file_name) {
                 Ok(Some(p)) => plugins.push(p),
                 Ok(None) => continue,
                 Err(e) => errors.push(e),
@@ -109,8 +163,8 @@ impl PluginHandle {
     // =============================================================
     //  加载单个 DLL
     // =============================================================
-    fn load(plugin_name: &str) -> Result<Option<Self>, AppError> {
-        let path = Self::plugin_path(plugin_name);
+    fn load(resource_dir: &std::path::Path, plugin_name: &str) -> Result<Option<Self>, AppError> {
+        let path = Self::plugin_path(resource_dir, plugin_name);
         let library = unsafe { Library::new(&path) }.map_err(|_| AppError::PluginError(format!("无法加载插件:{}", plugin_name)))?;
 
         // get_info（必须存在）
@@ -186,10 +240,9 @@ impl PluginHandle {
         vec
     }
 
-    fn plugin_path(plugin_name: &str) -> PathBuf {
-        let mut path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
-        path.set_file_name(plugin_name);
-        path
+    /// 拼接插件完整路径：resource_dir/plugin_name
+    fn plugin_path(resource_dir: &std::path::Path, plugin_name: &str) -> PathBuf {
+        resource_dir.join(plugin_name)
     }
 }
 

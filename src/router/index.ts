@@ -1,4 +1,4 @@
-import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router'
+import { createRouter, createWebHashHistory, type RouteRecordRaw } from 'vue-router'
 
 const routes: RouteRecordRaw[] = [
   {
@@ -15,23 +15,25 @@ const routes: RouteRecordRaw[] = [
     component: () => import('@/views/MetricsSettings.vue'),
     meta: { title: '指标开关', icon: 'i-ion-toggle' },
   },
-  // ===== 未来扩展占位 =====
-  // {
-  //   path: '/settings/display',
-  //   name: 'display',
-  //   component: () => import('@/views/DisplaySettings.vue'),
-  //   meta: { title: '显示设置', icon: 'i-ion-color-palette-outline' },
-  // },
-  // {
-  //   path: '/settings/about',
-  //   name: 'about',
-  //   component: () => import('@/views/About.vue'),
-  //   meta: { title: '关于', icon: 'i-ion-information-circle-outline' },
-  // },
+  {
+    path: '/settings/display',
+    name: 'display',
+    component: () => import('@/views/DisplaySettings.vue'),
+    meta: { title: '窗口调整', icon: 'i-ion-color-palette-outline' },
+  },
+  {
+    path: '/about',
+    name: 'about',
+    component: () => import('@/views/About.vue'),
+    meta: { title: '关于', icon: 'i-ion-information-circle-outline' },
+  },
 ]
 
 const router = createRouter({
-  history: createWebHistory(),
+  // Tauri webview 加载本地静态文件，用 hash history 避免子路由 404 白屏。
+  // （createWebHistory 需要 server fallback，dev 下 vite 有中间件兜底，
+  //  但 release 下 tauri 加载的是静态 index.html，刷新/深链接子路由会 404）
+  history: createWebHashHistory(),
   routes,
 })
 

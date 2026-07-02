@@ -37,5 +37,7 @@ export default defineConfig({
     'i-ion-moon',
     'i-ion-sunny',
     'i-ion-toggle',
+    'i-ion-color-palette-outline',
+    'i-ion-information-circle-outline',
   ],
 })

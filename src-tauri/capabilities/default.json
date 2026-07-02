@@ -9,6 +9,10 @@
     "core:event:allow-listen",
     "core:event:allow-emit",
     "core:event:allow-unlisten",
-    "opener:default"
+    "opener:default",
+    "autostart:default",
+    "autostart:allow-enable",
+    "autostart:allow-disable",
+    "autostart:allow-is-enabled"
   ]
 }

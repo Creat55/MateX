@@ -17,6 +17,75 @@ export interface PluginView {
   metrics: MetricView[]
 }
 
+// ====== 类型定义（与后端 config.rs DisplayState 对齐） ======
+export interface DisplayState {
+  // 历史/占位字段（前端不直接调，但需保留以保证整体回写完整）
+  window_x: number
+  window_y: number
+  window_height: number
+
+  // 字体与颜色
+  font_size: number
+  font_family: string
+  text_color: string
+  label_color: string
+  warn_color: string
+  danger_color: string
+  warn_level: number
+  danger_level: number
+
+  // 任务栏内位置偏移
+  window_height_offset: number
+  window_x_offset: number
+  window_y_offset: number
+
+  // 单元格尺寸
+  cell_width: number
+  label_width: number
+  label_gap: number
+  value_width: number
+  cell_height: number
+  cell_gap_x: number
+  cell_gap_y: number
+  padding: number
+}
+
+/**
+ * 把任意颜色字符串规范化为 `#RRGGBB`（6 位大写 hex）。
+ *
+ * 后端 hex_to_colorref 用 u32::from_str_radix(hex, 16) 解析，如果传入
+ * `#RRGGBBAA`（8 位带 alpha），alpha 位会被误当 R 的高位，颜色错乱。
+ * 所以前端在写入 DisplayState 前必须规范化为 6 位。
+ *
+ * 规则：
+ *   - `#rgb`        → `#RRGGBB`（每位重复）
+ *   - `#rrggbb`     → `#RRGGBB`（转大写）
+ *   - `#rrggbbaa`   → `#RRGGBB`（丢弃 alpha）
+ *   - 非法格式      → `#FFFFFF`（兜底白色）
+ */
+export function normalizeHexColor(input: string): string {
+  let s = input.trim().replace(/^#/, '')
+  if (s.length === 3) {
+    s = s.split('').map((c) => c + c).join('')
+  }
+  if (s.length === 8) {
+    s = s.slice(0, 6) // 丢弃 alpha
+  }
+  if (s.length !== 6 || !/^[0-9a-fA-F]{6}$/.test(s)) {
+    return '#FFFFFF'
+  }
+  return '#' + s.toUpperCase()
+}
+
+// ====== 类型定义（与后端 AppInfo 对齐） ======
+export interface AppInfo {
+  name: string
+  version: string
+  identifier: string
+  description: string
+  authors: string
+}
+
 // ====== API 封装 ======
 export function getPlugins(): Promise<PluginView[]> {
   return invoke<PluginView[]>('get_plugins')
@@ -28,4 +97,27 @@ export function getMetricEnabled(): Promise<Record<string, boolean>> {
 
 export function setMetricEnabled(metrics: Record<string, boolean>): Promise<void> {
   return invoke<void>('set_metric_enabled', { metrics })
+}
+
+// ---- DisplayState ----
+export function getDisplayState(): Promise<DisplayState> {
+  return invoke<DisplayState>('get_display_state')
+}
+
+export function setDisplayState(newState: DisplayState): Promise<void> {
+  return invoke<void>('set_display_state', { newState })
+}
+
+// ---- 开机自启 ----
+export function getAutostartEnabled(): Promise<boolean> {
+  return invoke<boolean>('get_autostart_enabled')
+}
+
+export function setAutostartEnabled(enabled: boolean): Promise<void> {
+  return invoke<void>('set_autostart_enabled', { enabled })
+}
+
+// ---- 应用信息 ----
+export function getAppInfo(): Promise<AppInfo> {
+  return invoke<AppInfo>('get_app_info')
 }
