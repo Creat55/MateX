@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{save_settings_to_disk, DisplayState, MetricEnabledState};
 use crate::error::AppError;
-use crate::monitor::plugin_manager::plugin::SafeMetricValue;
+use crate::monitor::taskbar::layout::LayoutSlot;
 
 const WM_REPOSITION_TIMER: usize = (WM_USER + 2) as usize;
 const WM_ANIM_TIMER: usize = (WM_USER + 3) as usize;
@@ -49,12 +49,12 @@ pub static MONITOR_HWND: AtomicIsize = AtomicIsize::new(0);
 //  AppState
 // =====================================================================
 struct AppState {
-    monitor_data: Arc<Mutex<Vec<SafeMetricValue>>>,
+    monitor_data: Arc<Mutex<Vec<LayoutSlot>>>,
     renderer: taskbar::painter::GdiRenderer,
     running: Arc<AtomicBool>,
     /// 上一次重绘时的数据指纹：用于判断新数据是否真的变化，避免无意义重绘（闪烁）。
-    /// 指纹 = (items.len, 最后一个 item 的 value bits, 所有 item 的 level 之和)
-    last_data_fingerprint: Mutex<(usize, u64, u64)>,
+    /// 指纹 = (slots.len, 所有 cell_text 哈希, 所有 level 之和, 最后一个 value bits)
+    last_data_fingerprint: Mutex<(usize, u64, u64, u64)>,
     /// 上一次的全屏状态：用于 WM_FOREGROUND_CHANGED 时判断是否真的发生变化。
     /// 只有全屏状态变化时才 ShowWindow，避免每次切窗口都调 reposition（UIA 慢）。
     last_fullscreen: AtomicBool,
@@ -103,6 +103,13 @@ pub fn init_taskbar_monitor(app: &AppHandle, monitor: Arc<plugin_manager::Plugin
         monitor.update_order(&guard.metrics);
     }
 
+    // 3b. 初始化 v2 插件文字对齐缓存
+    {
+        let align_state = app.state::<Mutex<crate::config::PluginAlignments>>();
+        let guard = align_state.lock().unwrap();
+        monitor.update_alignments(&guard.plugins);
+    }
+
     unsafe {
         // ---- Win32 窗口创建 ----
         let hmodule = GetModuleHandleW(None)?;
@@ -127,27 +134,44 @@ pub fn init_taskbar_monitor(app: &AppHandle, monitor: Arc<plugin_manager::Plugin
             padding: display_state.padding as i32,
         });
 
-        // 算初始 metric_count：只统计已启用的 metric
-        let initial_metric_count = {
+        // 算初始列数：v1 metric 2 个一列，v2 metric 1 个一列
+        // 仅用于窗口创建时的初始宽度，首个 collect 周期后由 count_columns 精确校正
+        let initial_column_count = {
             let metric_state = app.state::<Mutex<MetricEnabledState>>();
             let guard = metric_state.lock().unwrap();
-            guard.metrics.values().filter(|enabled| **enabled).count()
+            let mut v1_count = 0usize;
+            let mut v2_count = 0usize;
+            for plugin in monitor.all_plugins() {
+                let pid = plugin.info.id.as_str();
+                for m in plugin.metrics_info() {
+                    let key = MetricEnabledState::to_metric_key(pid, m.id.as_str());
+                    if guard.metrics.get(&key).copied().unwrap_or(false) {
+                        if plugin.info.abi_version >= 2 {
+                            v2_count += 1;
+                        } else {
+                            v1_count += 1;
+                        }
+                    }
+                }
+            }
+            // v1 每 2 个一列（向上取整），v2 每 1 个一列
+            (v1_count + 1) / 2 + v2_count
         };
 
         let _atom = taskbar::create_window_class(hinstance);
-        let hwnd = taskbar::create_taskbar_window(hinstance, initial_metric_count)?;
+        let hwnd = taskbar::create_taskbar_window(hinstance, initial_column_count)?;
 
         // 存 HWND 到全局，供 WinEvent 钩子回调 PostMessage 用
         MONITOR_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
 
-        let monitor_data: Arc<Mutex<Vec<SafeMetricValue>>> = Arc::new(Mutex::new(Vec::new()));
+        let monitor_data: Arc<Mutex<Vec<LayoutSlot>>> = Arc::new(Mutex::new(Vec::new()));
         let running = Arc::new(AtomicBool::new(true));
 
         let app_state = Box::new(AppState {
             monitor_data: monitor_data.clone(),
             renderer: taskbar::painter::GdiRenderer::new(display_state),
             running: running.clone(),
-            last_data_fingerprint: Mutex::new((0, 0, 0)),
+            last_data_fingerprint: Mutex::new((0, 0, 0, 0)),
             last_fullscreen: AtomicBool::new(false),
             app: app.clone(),
         });
@@ -168,10 +192,10 @@ pub fn init_taskbar_monitor(app: &AppHandle, monitor: Arc<plugin_manager::Plugin
 
             while running_bg.load(Ordering::Relaxed) {
                 // 直接用插件缓存的 mask，不读取 metric_enabled state（mask 由 set_metric_enabled 命令更新）
-                let items = monitor_bg.collect();
+                let slots = monitor_bg.collect_slots();
                 {
                     let mut data_guard = monitor_data_bg.lock().unwrap();
-                    *data_guard = items;
+                    *data_guard = slots;
                 }
                 // 主动通知窗口：有新数据了，立即重绘（不等下次 tick）
                 let _ = PostMessageW(hwnd, WM_NEW_DATA, WPARAM(0), LPARAM(0));
@@ -283,7 +307,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             let count = state
                 .monitor_data
                 .lock()
-                .map(|d| d.len())
+                .map(|d| taskbar::layout::count_columns(&d))
                 .unwrap_or(0);
             taskbar::reposition_window(hwnd, count);
             // 强制重绘（erase=true 清背景，避免残留）
@@ -299,7 +323,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                 let count = state
                     .monitor_data
                     .lock()
-                    .map(|d| d.len())
+                    .map(|d| taskbar::layout::count_columns(&d))
                     .unwrap_or(0);
                 taskbar::reposition_window(hwnd, count);
             }
@@ -318,7 +342,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             let count = state
                 .monitor_data
                 .lock()
-                .map(|d| d.len())
+                .map(|d| taskbar::layout::count_columns(&d))
                 .unwrap_or(0);
             taskbar::reposition_window(hwnd, count);
             let _ = InvalidateRect(hwnd, None, true);
@@ -333,7 +357,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             let count = state
                 .monitor_data
                 .lock()
-                .map(|d| d.len())
+                .map(|d| taskbar::layout::count_columns(&d))
                 .unwrap_or(0);
             taskbar::reposition_window(hwnd, count);
             LRESULT(0)
@@ -343,8 +367,8 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             {
-                if let Ok(items) = state.monitor_data.lock() {
-                    state.renderer.paint(hwnd, hdc, &items);
+                if let Ok(slots) = state.monitor_data.lock() {
+                    state.renderer.paint(hwnd, hdc, &slots);
                 }
             }
             let _ = EndPaint(hwnd, &ps);
@@ -373,12 +397,35 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
 }
 
 /// 计算数据指纹：用于判断数据是否真的变化，避免无意义重绘。
-/// 指纹 = (items.len, 最后一个 value 的 bits, 所有 level 之和)
-fn data_fingerprint(items: &[SafeMetricValue]) -> (usize, u64, u64) {
-    let len = items.len();
-    let last_val_bits = items.last().map(|m| m.value.to_bits()).unwrap_or(0);
-    let level_sum: u64 = items.iter().map(|m| m.level as u64).sum();
-    (len, last_val_bits, level_sum)
+/// 指纹 = (slots.len, 所有 cell_text 哈希, 所有 level 之和, 最后一个 value bits)
+/// v2 插件 value 恒为 0，靠 cell_text 哈希区分变化；v1 插件 cell_text 为 None 不影响哈希。
+fn data_fingerprint(slots: &[LayoutSlot]) -> (usize, u64, u64, u64) {
+    use std::hash::{Hash, Hasher};
+    use std::collections::hash_map::DefaultHasher;
+    let len = slots.len();
+    let mut hasher = DefaultHasher::new();
+    let mut level_sum: u64 = 0;
+    let mut last_val_bits: u64 = 0;
+    for slot in slots {
+        let (top, bottom) = match slot {
+            LayoutSlot::Single(v) => (v, None),
+            LayoutSlot::Double(t, b) => (t, Some(b)),
+        };
+        // top
+        if let Some(t) = &top.cell_text { t.hash(&mut hasher); }
+        hasher.write_u8(0);
+        level_sum += top.level as u64;
+        last_val_bits = top.value.to_bits();
+        // bottom（Double 时）
+        if let Some(b) = bottom {
+            if let Some(t) = &b.cell_text { t.hash(&mut hasher); }
+            hasher.write_u8(0);
+            level_sum += b.level as u64;
+            last_val_bits = b.value.to_bits();
+        }
+    }
+    let text_hash = hasher.finish();
+    (len, text_hash, level_sum, last_val_bits)
 }
 
 /// WinEvent 钩子回调：前台窗口变化时被系统调用。

@@ -128,11 +128,32 @@ impl MetricEnabledState {
     }
 }
 
+/// v2 插件的配置存储：plugin_id → (config_key → value)
+/// 所有值统一存为 String（number/select 也序列化为字符串），与前端表单交互简单。
+/// 持久化在 settings.json 的 "plugin_configs" 字段下。
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct PluginConfigs {
+    pub plugins: IndexMap<String, IndexMap<String, String>>,
+}
+
+/// v2 插件的文字对齐配置：plugin_id → align_left
+/// true = 左对齐，false = 右对齐（默认）。
+/// 此配置由宿主维护，不传给插件，仅影响 painter 渲染位置。
+/// 持久化在 settings.json 的 "plugin_alignments" 字段下。
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct PluginAlignments {
+    pub plugins: IndexMap<String, bool>,
+}
+
 // 这个结构体只用于序列化存盘，不用作 Tauri State
 #[derive(Debug, Serialize, Deserialize, Default)]
 struct PersistenceState {
     display: DisplayState,
     metric: MetricEnabledState,
+    #[serde(default)]
+    plugin_configs: PluginConfigs,
+    #[serde(default)]
+    plugin_alignments: PluginAlignments,
 }
 
 // --------------- 操作函数----------------- //
@@ -159,17 +180,21 @@ struct LegacyMetricState {
 struct LegacyPersistenceState {
     display: DisplayState,
     metric: LegacyMetricState,
+    #[serde(default)]
+    plugin_configs: PluginConfigs,
+    #[serde(default)]
+    plugin_alignments: PluginAlignments,
 }
 
 // 从磁盘加载配置（如果不存在则返回 Default）
-pub fn load_settings(app: &AppHandle) -> (DisplayState, MetricEnabledState) {
-    let load_task = || -> Option<(DisplayState, MetricEnabledState)> {
+pub fn load_settings(app: &AppHandle) -> (DisplayState, MetricEnabledState, PluginConfigs, PluginAlignments) {
+    let load_task = || -> Option<(DisplayState, MetricEnabledState, PluginConfigs, PluginAlignments)> {
         let path = get_config_path(app).ok()?;
         let content = fs::read_to_string(&path).ok()?;
 
         // 1. 先尝试新格式解析
         if let Ok(settings) = serde_json::from_str::<PersistenceState>(&content) {
-            return Some((settings.display, settings.metric));
+            return Some((settings.display, settings.metric, settings.plugin_configs, settings.plugin_alignments));
         }
 
         // 2. 旧格式迁移：读出 HashMap + metric_order，按 metric_order 重排为 IndexMap
@@ -187,20 +212,47 @@ pub fn load_settings(app: &AppHandle) -> (DisplayState, MetricEnabledState) {
                 ordered.insert(key.clone(), *enabled);
             }
         }
-        Some((legacy.display, MetricEnabledState { metrics: ordered }))
+        Some((
+            legacy.display,
+            MetricEnabledState { metrics: ordered },
+            legacy.plugin_configs,
+            PluginAlignments::default(),
+        ))
     };
     // 文件不存在或解析失败，返回默认值
-    load_task().unwrap_or_else(|| (DisplayState::default(), MetricEnabledState::default()))
+    load_task().unwrap_or_else(|| {
+        (
+            DisplayState::default(),
+            MetricEnabledState::default(),
+            PluginConfigs::default(),
+            PluginAlignments::default(),
+        )
+    })
 }
 
 // 把内存中的 Tauri State 保存回磁盘
 pub fn save_settings_to_disk(app: &AppHandle) -> Result<()> {
-    // 1. 同时锁定三个状态，获取当前的数据快照
+    // 1. 同时锁定状态，获取当前的数据快照
     let display_state = app.state::<Mutex<DisplayState>>().lock().unwrap().clone();
     let metric_state = app.state::<Mutex<MetricEnabledState>>().lock().unwrap().clone();
+    let plugin_configs = app
+        .state::<Mutex<PluginConfigs>>()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let plugin_alignments = app
+        .state::<Mutex<PluginAlignments>>()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
 
     // 2. 组装成 DiskSettings
-    let settings = PersistenceState { display: display_state, metric: metric_state };
+    let settings = PersistenceState {
+        display: display_state,
+        metric: metric_state,
+        plugin_configs,
+        plugin_alignments,
+    };
 
     // 3. 序列化并写入文件 (这里用了 pretty，让 JSON 格式化带缩进，便于排查问题)
     let path = get_config_path(app)?;

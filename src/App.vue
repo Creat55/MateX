@@ -26,11 +26,11 @@ const router = useRouter()
 // naive-ui 主题：跟随 themeStore.mode
 const theme = computed(() => (themeStore.mode === 'dark' ? darkTheme : null))
 
-// 侧边栏菜单（从 router 配置的 meta 生成）
+// 侧边栏菜单（从 router 配置的 meta 生成，排除 standalone 路由如桌宠）
 const menuOptions = computed<MenuOption[]>(() => {
   const items: MenuOption[] = []
   for (const r of router.getRoutes()) {
-    if (r.meta?.title) {
+    if (r.meta?.title && !r.meta?.standalone) {
       items.push({
         label: r.meta.title as string,
         key: r.path,
@@ -101,7 +101,15 @@ const GlobalEventListener = defineComponent({
 
 <template>
   <NConfigProvider :theme="theme">
-    <NMessageProvider>
+    <!-- standalone 路由（如桌宠窗口）：全屏渲染，不带侧边栏布局 -->
+    <NMessageProvider v-if="route.meta?.standalone">
+      <NDialogProvider>
+        <GlobalEventListener />
+        <RouterView />
+      </NDialogProvider>
+    </NMessageProvider>
+    <!-- 普通路由：侧边栏 + 内容区布局 -->
+    <NMessageProvider v-else>
       <NDialogProvider>
         <GlobalEventListener />
         <NLayout has-sider class="h-screen">

@@ -2,6 +2,13 @@ import { createRouter, createWebHashHistory, type RouteRecordRaw } from 'vue-rou
 
 const routes: RouteRecordRaw[] = [
   {
+    path: '/pet',
+    name: 'pet',
+    component: () => import('@/views/Pet.vue'),
+    // 桌宠窗口：不显示在侧边栏，独立透明窗口加载
+    meta: { title: '桌宠', standalone: true },
+  },
+  {
     path: '/',
     redirect: '/settings/metrics',
   },
@@ -14,6 +21,12 @@ const routes: RouteRecordRaw[] = [
     name: 'metrics',
     component: () => import('@/views/MetricsSettings.vue'),
     meta: { title: '指标开关', icon: 'i-ion-toggle' },
+  },
+  {
+    path: '/settings/plugins',
+    name: 'plugins',
+    component: () => import('@/views/PluginSettings.vue'),
+    meta: { title: '插件配置', icon: 'i-ion-options-outline' },
   },
   {
     path: '/settings/display',

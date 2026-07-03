@@ -37,7 +37,7 @@
 //     失败则用 fallback；恢复后下一次 tick 又能正常贴回任务栏。
 // =====================================================================
 
-mod layout;
+pub mod layout;
 pub mod painter;
 mod win10;
 mod win11;
@@ -79,9 +79,6 @@ const FALLBACK_TASKBAR_HEIGHT: i32 = 48;
 
 /// Fallback 用的窗口宽度（metric_count=0 时用）。
 const FALLBACK_WINDOW_WIDTH: i32 = 600;
-
-/// metric grid 固定行数（与 painter::draw_stats 的 rows=2 对齐）。
-const GRID_ROWS: usize = 2;
 
 // ---------------------------------------------------------------------
 //  TaskbarParams：可被 monitor/mod.rs 注入的配置。
@@ -170,25 +167,25 @@ fn get_dpi(taskbar_hwnd: Option<HWND>) -> u32 {
     }
 }
 
-/// 按 metric 数量动态计算窗口宽度（物理像素，已含 DPI 缩放）。
+/// 按列数动态计算窗口宽度（物理像素，已含 DPI 缩放）。
 ///
 /// 公式：`padding + cols × cell_width + (cols-1) × gap_x + padding`（全按 DPI 缩放）
-///   - cols = ceil(metric_count / GRID_ROWS)
+///   - cols = 实际列数（由 layout::count_columns 算出，非 slot 数）
 ///   - cell_width / gap_x / padding 来自 TaskbarParams（源自 DisplayState）
 ///
 /// 与 painter::draw_stats 用同一组 DisplayState 值，保证窗口宽度与 grid 宽度一致。
 ///
 /// `taskbar_hwnd`：用于取 DPI；None 时用系统 DPI。
-/// metric_count=0 时返回 FALLBACK_WINDOW_WIDTH。
-fn compute_window_width(taskbar_hwnd: Option<HWND>, metric_count: usize) -> i32 {
-    if metric_count == 0 {
+/// column_count=0 时返回 FALLBACK_WINDOW_WIDTH。
+fn compute_window_width(taskbar_hwnd: Option<HWND>, column_count: usize) -> i32 {
+    if column_count == 0 {
         return FALLBACK_WINDOW_WIDTH;
     }
     let p = params();
     let dpi = get_dpi(taskbar_hwnd);
     let dpi_scale = dpi as f64 / 96.0;
 
-    let cols = metric_count.div_ceil(GRID_ROWS);
+    let cols = column_count;
     let padding = (p.padding as f64 * dpi_scale) as i32;
     let cell_w = (p.cell_width as f64 * dpi_scale) as i32;
     let gap_x = (p.cell_gap_x as f64 * dpi_scale) as i32;
@@ -295,13 +292,13 @@ fn infer_edge_from_rect(rect: &RECT) -> u32 {
 ///   y = screen_h - (FALLBACK_TASKBAR_HEIGHT - height_offset) - y_offset
 ///   w = compute_window_width(None, metric_count)
 ///   h = FALLBACK_TASKBAR_HEIGHT - height_offset
-fn get_fallback_position(metric_count: usize) -> (i32, i32, i32, i32) {
+fn get_fallback_position(column_count: usize) -> (i32, i32, i32, i32) {
     let p = params();
     unsafe {
         let screen_w = GetSystemMetrics(SM_CXSCREEN);
         let screen_h = GetSystemMetrics(SM_CYSCREEN);
         let h = FALLBACK_TASKBAR_HEIGHT - p.window_height_offset;
-        let w = compute_window_width(None, metric_count);
+        let w = compute_window_width(None, column_count);
         let base_x = screen_w - w - p.tray_fallback_offset;
         let base_y = screen_h - h;
         // 叠加用户配置的横/纵向偏移
@@ -540,9 +537,9 @@ fn horizontal_x(taskbar_hwnd: HWND, taskbar_rect: &RECT, window_width: i32) -> i
 /// 注意：这里**永远不返回 Err**（除非 CreateWindowExW 本身失败），
 /// 即便任务栏不可用，窗口也会用 fallback 位置创建。
 ///
-/// `metric_count`：当前启用的 metric 数量，用于动态计算窗口初始宽度。
-/// 后续 metric 数量变化时，由 reposition_window 重新算宽度并 resize。
-pub unsafe fn create_taskbar_window(hinstance: HINSTANCE, metric_count: usize) -> Result<HWND, windows::core::Error> {
+/// `column_count`：当前布局列数，用于动态计算窗口初始宽度。
+/// 后续列数变化时，由 reposition_window 重新算宽度并 resize。
+pub unsafe fn create_taskbar_window(hinstance: HINSTANCE, column_count: usize) -> Result<HWND, windows::core::Error> {
     let p = params();
 
     // 优先用任务栏真实位置；找不到则 fallback
@@ -550,12 +547,12 @@ pub unsafe fn create_taskbar_window(hinstance: HINSTANCE, metric_count: usize) -
     let (x, y, window_width, window_height, owner_hwnd) = if let Some((taskbar_hwnd, taskbar_rect)) = find_taskbar_and_rect() {
         let taskbar_height = taskbar_rect.bottom - taskbar_rect.top;
         let edge = get_taskbar_edge(taskbar_hwnd, &taskbar_rect);
-        let window_width = compute_window_width(Some(taskbar_hwnd), metric_count);
+        let window_width = compute_window_width(Some(taskbar_hwnd), column_count);
         let window_height = taskbar_height - p.window_height_offset;
         let (x, y) = compute_position(taskbar_hwnd, &taskbar_rect, edge, window_width, window_height);
         (x, y, window_width, window_height, taskbar_hwnd)
     } else {
-        let (x, y, window_width, window_height) = get_fallback_position(metric_count);
+        let (x, y, window_width, window_height) = get_fallback_position(column_count);
         (x, y, window_width, window_height, HWND::default())
     };
 
@@ -620,11 +617,11 @@ pub unsafe fn create_taskbar_window(hinstance: HINSTANCE, metric_count: usize) -
 ///   当检测到前台是全屏应用（游戏/视频）时，任务栏会自动隐藏，本窗口也必须
 ///   跟着隐藏，否则会浮在视频/游戏画面上。退出全屏后自动恢复显示。
 ///
-/// `metric_count`：当前启用的 metric 数量。变化时窗口宽度会跟着变，
+/// `column_count`：当前布局列数。变化时窗口宽度会跟着变，
 /// 触发 SetWindowPos 重新调整尺寸（已有的缓存比对逻辑会自动处理）。
 ///
 /// 返回 true 表示定位成功，false 表示在当前状态下无法定位（任务栏不可见等）。
-pub unsafe fn reposition_window(hwnd: HWND, metric_count: usize) -> bool {
+pub unsafe fn reposition_window(hwnd: HWND, column_count: usize) -> bool {
     // ---- 全屏检测：前台窗口是全屏应用则隐藏本窗口 ----
     if is_fullscreen_active() {
         // 隐藏窗口（不改变位置/尺寸，恢复时直接 ShowWindow 即可）
@@ -641,12 +638,12 @@ pub unsafe fn reposition_window(hwnd: HWND, metric_count: usize) -> bool {
     let (x, y, window_width, window_height) = if let Some((taskbar_hwnd, taskbar_rect)) = find_taskbar_and_rect() {
         let taskbar_height = taskbar_rect.bottom - taskbar_rect.top;
         let edge = get_taskbar_edge(taskbar_hwnd, &taskbar_rect);
-        let window_width = compute_window_width(Some(taskbar_hwnd), metric_count);
+        let window_width = compute_window_width(Some(taskbar_hwnd), column_count);
         let window_height = taskbar_height - p.window_height_offset;
         let (x, y) = compute_position(taskbar_hwnd, &taskbar_rect, edge, window_width, window_height);
         (x, y, window_width, window_height)
     } else {
-        get_fallback_position(metric_count)
+        get_fallback_position(column_count)
     };
 
     // 算出本次的目标 rect，与上次缓存比对

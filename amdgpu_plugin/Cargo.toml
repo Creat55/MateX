@@ -13,3 +13,4 @@ crate-type = ["cdylib"]
 [profile.release]
 lto = true
 strip = true
+panic = "abort"

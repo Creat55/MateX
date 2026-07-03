@@ -15,7 +15,7 @@
 //  调用方：monitor::window_proc 的 WM_PAINT 中拿到 BeginPaint 的 HDC 后调 paint()。
 // =====================================================================
 
-use super::layout;
+use super::layout::{self, LayoutSlot};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -115,7 +115,7 @@ impl GdiRenderer {
     // ===================================================================
     //  paint：主入口
     // ===================================================================
-    pub fn paint(&mut self, hwnd: HWND, hdc: HDC, items: &Vec<SafeMetricValue>) {
+    pub fn paint(&mut self, hwnd: HWND, hdc: HDC, slots: &Vec<LayoutSlot>) {
         unsafe {
             let dpi = GetDpiForWindow(hwnd);
             let dpi_scale = dpi as f64 / 96.0;
@@ -145,7 +145,7 @@ impl GdiRenderer {
             let _ = DeleteObject(bg);
 
             // 绘制
-            self.draw_stats(mem_dc, items, dpi, dpi_scale);
+            self.draw_stats(mem_dc, slots, dpi, dpi_scale);
 
             let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
 
@@ -160,8 +160,8 @@ impl GdiRenderer {
     //  所有尺寸从 self.display 读取（与 taskbar::compute_window_width 同源），
     //  保证窗口宽度与 grid 宽度一致。
     // ===================================================================
-    fn draw_stats(&mut self, hdc: HDC, metrics: &Vec<SafeMetricValue>, dpi: u32, dpi_scale: f64) {
-        if metrics.is_empty() {
+    fn draw_stats(&mut self, hdc: HDC, slots: &[LayoutSlot], dpi: u32, dpi_scale: f64) {
+        if slots.is_empty() {
             return;
         }
 
@@ -188,22 +188,42 @@ impl GdiRenderer {
                 .min(max_cell_h)
                 .max(font_h + 2);
 
-            let layout = layout::build_metrics_grid(
-                metrics, 2, area_w, area_h, cell_w, cell_h, gap_x, gap_y, label_gap,
+            let layout_result = layout::build_metrics_grid(
+                slots, area_w, area_h, cell_w, cell_h, gap_x, gap_y, label_gap,
             );
 
-            for (metric, cell) in metrics.iter().zip(layout.cells.iter()) {
-                // cell.x 是相对 area 起点的偏移，绘制时加上左边 padding
+            // 遍历 slot + 列坐标，绘制每个 cell
+            for (slot, col_rects) in slots.iter().zip(layout_result.columns.iter()) {
+                let top = match slot {
+                    LayoutSlot::Single(v) => v,
+                    LayoutSlot::Double(t, _) => t,
+                };
+                // top cell
                 self.draw_metric(
                     hdc,
-                    padding + cell.x,
-                    cell.y,
+                    padding + col_rects.top.x,
+                    col_rects.top.y,
+                    cell_w,
                     dpi_scale,
                     cell_h,
-                    metric,
+                    top,
                     label_w,
                     label_gap,
                 );
+                // bottom cell（仅 Double）
+                if let (LayoutSlot::Double(_, bottom), Some(bot_rect)) = (slot, &col_rects.bottom) {
+                    self.draw_metric(
+                        hdc,
+                        padding + bot_rect.x,
+                        bot_rect.y,
+                        cell_w,
+                        dpi_scale,
+                        cell_h,
+                        bottom,
+                        label_w,
+                        label_gap,
+                    );
+                }
             }
 
             let _ = SelectObject(hdc, old_font);
@@ -212,16 +232,22 @@ impl GdiRenderer {
 
     /// 绘制单个 metric 单元格。
     ///
-    /// 单元格内部固定三段布局（x 为 cell 左上角）：
+    /// ★ 裁剪：用 SaveDC/RestoreDC + IntersectClipRect 把绘制限制在 cell 矩形内，
+    ///   文本超出 cell_w 的部分被隐藏，不影响相邻 cell。
+    ///
+    /// v1 模式：单元格内部固定三段布局（x 为 cell 左上角）：
     ///   [label][label_gap][value+unit]
     ///    x      x+label_w  x+label_w+label_gap
-    ///
     /// label 左对齐从 x 开始；value+unit 从 x+label_w+label_gap 开始。
+    ///
+    /// v2 模式：cell_text 整文本（支持 emoji），从 cell 左侧 x 开始直接绘制，
+    /// 颜色按 level 决定。不再分段，插件对整段文本负责。
     fn draw_metric(
         &self,
         hdc: HDC,
         x: i32,
         y: i32,
+        cell_w: i32,
         dpi_scale: f64,
         cell_h: i32,
         metric: &SafeMetricValue,
@@ -233,6 +259,36 @@ impl GdiRenderer {
             let font_h = (self.display.font_size as f64 * dpi_scale) as i32;
             let text_y = y + (cell_h - font_h).max(0) / 2;
 
+            // 裁剪到 cell 矩形，文本超出部分被隐藏
+            let saved = SaveDC(hdc);
+            let _ = IntersectClipRect(hdc, x, y, x + cell_w, y + cell_h);
+
+            // v2 路径：cell_text 整文本（支持 emoji），颜色按 level 决定
+            if let Some(text) = &metric.cell_text {
+                let color = if metric.level > self.display.danger_level {
+                    COLORREF(self.display.danger_colorref())
+                } else if metric.level > self.display.warn_level {
+                    COLORREF(self.display.warn_colorref())
+                } else {
+                    COLORREF(self.display.text_colorref())
+                };
+                let _ = SetTextColor(hdc, color);
+                let wide: Vec<u16> = text.encode_utf16().collect();
+                // 对齐：align_left=false（默认）时右对齐，=true 时左对齐
+                let text_x = if metric.align_left {
+                    x
+                } else {
+                    // 右对齐：测量文本宽度后靠右
+                    let mut size = SIZE { cx: 0, cy: 0 };
+                    let _ = GetTextExtentPoint32W(hdc, &wide, &mut size);
+                    (x + cell_w - size.cx).max(x)
+                };
+                let _ = TextOutW(hdc, text_x, text_y, &wide);
+                let _ = RestoreDC(hdc, saved);
+                return;
+            }
+
+            // v1 路径：label + value + unit 三段式
             // label：从 cell 左侧 x 开始
             let _ = SetTextColor(hdc, COLORREF(self.display.label_colorref()));
             if !metric.label.is_empty() {
@@ -253,6 +309,8 @@ impl GdiRenderer {
             let val_str = format!("{:.*} {}", metric.decimals as usize, metric.value, metric.unit);
             let val_wide: Vec<u16> = val_str.encode_utf16().chain(std::iter::once(0)).collect();
             let _ = TextOutW(hdc, x + label_w + label_gap, text_y, &val_wide[..val_wide.len() - 1]);
+
+            let _ = RestoreDC(hdc, saved);
         }
     }
 }

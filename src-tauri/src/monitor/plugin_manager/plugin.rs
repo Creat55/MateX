@@ -8,12 +8,15 @@
 //   2) 自动扫描 exe 目录下所有 .dll，识别并加载符合 C ABI 的插件
 //   3) 插件不存在时优雅降级，不崩溃
 //   4) Drop 时自动调用 plugin_shutdown
+//  5) 同时支持 v1（label+value+unit）和 v2（cell_text + 配置项）插件，
+//     按 plugin_abi_version() 返回值分派
 //
 //  插件 C ABI 接口（定义在 monitor_plugin_abi）：
-//   plugin_abi_version() -> u32
-//   plugin_get_info()    -> *const PluginInfo
-//   plugin_init(HostApi) -> bool
-//   plugin_collect(&mut count) -> *const MetricValue
+//   plugin_abi_version() -> u32        (1=v1, 2=v2)
+//   plugin_get_info()    -> *const PluginInfo / PluginInfoV2
+//   plugin_init(HostApi) -> i32        (1=成功, 0=系统不支持静默跳过, -1=失败报错)
+//   plugin_collect(mask, count_out)    v1: -> *const MetricValue; v2: -> *const MetricValueV2
+//   plugin_config_update(key, value)   仅 v2，宿主推送配置
 //   plugin_shutdown()
 // =====================================================================
 
@@ -27,7 +30,9 @@ use libloading::{Library, Symbol};
 
 use crate::error::AppError;
 use monitor_plugin_abi::{
-    HostApi, MetricValue, PluginAbiVersionFn, PluginCollectFn, PluginGetInfoFn, PluginInfo, PluginInitFn, PluginShutdownFn, ABI_VERSION,
+    ConfigItem, HostApi, MetricInfo, MetricValue, MetricValueV2, PluginAbiVersionFn, PluginCollectFn,
+    PluginCollectV2Fn, PluginConfigUpdateFn, PluginGetInfoFn, PluginGetInfoV2Fn, PluginInfo,
+    PluginInfoV2, PluginInitFn, PluginShutdownFn, ABI_VERSION_V1, ABI_VERSION_V2,
 };
 
 /// 一个已加载的插件实例。
@@ -35,10 +40,16 @@ pub struct PluginHandle {
     /// 动态库句柄（保持 alive 直到 drop）
     #[allow(dead_code)]
     library: Library,
-    /// 插件元信息（id、name、version）
+    /// 插件元信息（id、name、version、abi_version、config_items）
     pub info: SafePluginInfo,
-    /// collect 函数指针（mask 位掩码 + count_out 输出数量）
-    collect_fn: unsafe extern "C" fn(u32, *mut u32) -> *const MetricValue,
+    /// ABI 版本（1 或 2），决定 collect 走哪条路径
+    abi_version: u32,
+    /// v1 collect 函数指针（abi_version==1 时存在）
+    collect_v1_fn: Option<unsafe extern "C" fn(u32, *mut u32) -> *const MetricValue>,
+    /// v2 collect 函数指针（abi_version==2 时存在）
+    collect_v2_fn: Option<unsafe extern "C" fn(u32, *mut u32) -> *const MetricValueV2>,
+    /// v2 配置推送函数指针（仅 v2 插件有）
+    config_update_fn: Option<unsafe extern "C" fn(*const c_char, *const c_char) -> bool>,
     /// shutdown 函数指针（None 表示插件没有 shutdown）
     _shutdown_fn: Option<unsafe extern "C" fn()>,
     /// 本插件的 metric 位掩码（bit i 对应 metrics_info()[i]）。
@@ -54,7 +65,10 @@ pub struct SafePluginInfo {
     pub version: String,
     pub author: String,
     pub description: String,
+    pub abi_version: u32,
     pub metric_info_vec: Vec<SafeMetricInfo>,
+    /// v2 插件的配置项定义（v1 插件为空 Vec）
+    pub config_items: Vec<SafeConfigItem>,
 }
 
 #[derive(Debug, Clone)]
@@ -66,6 +80,16 @@ pub struct SafeMetricInfo {
 }
 
 #[derive(Debug, Clone)]
+pub struct SafeConfigItem {
+    pub key: String,
+    pub label: String,
+    pub kind: u32, // 0=text, 1=number, 2=select
+    pub default_value: String,
+    pub options: Vec<String>, // select 时的候选；text/number 时为空
+    pub description: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct SafeMetricValue {
     pub metric_id: String,
     pub label: String,
@@ -73,6 +97,13 @@ pub struct SafeMetricValue {
     pub decimals: u32, // 显示小数位 转换成Safe的时候会加入这个字段
     pub unit: String,
     pub level: u32,
+    /// v2 专用：整个单元格文本（支持 emoji）。Some 时 painter 直接渲染此字段，忽略 label/value/unit。
+    pub cell_text: Option<String>,
+    /// 标记 v2 插件返回的值（用于布局配对：v2 每个指标返回 2 值 = top+bottom）
+    pub is_v2: bool,
+    /// v2 专用：文字是否左对齐。true=左对齐，false=右对齐（默认）。
+    /// 由宿主根据 PluginAlignments 配置填充，painter 据此调整 TextOutW 的 x 坐标。
+    pub align_left: bool,
 }
 
 impl PluginHandle {
@@ -166,7 +197,7 @@ impl PluginHandle {
     }
 
     // =============================================================
-    //  加载单个 DLL
+    //  加载单个 DLL：先查 abi_version，再按版本走不同分支
     // =============================================================
     fn load(resource_dir: &std::path::Path, plugin_name: &str) -> Result<Option<Self>, AppError> {
         let path = Self::plugin_path(resource_dir, plugin_name);
@@ -175,55 +206,128 @@ impl PluginHandle {
             AppError::PluginError(format!("无法加载插件:{} | 原因:{} | 路径:{}", plugin_name, e, path.display()))
         })?;
 
+        // 1. 查 abi_version（必须存在）。无此符号说明不是本 ABI 插件，跳过
+        let abi_version: u32 = {
+            let abi_fn: Symbol<PluginAbiVersionFn> = match unsafe { library.get(b"plugin_abi_version") } {
+                Ok(f) => f,
+                Err(_) => return Ok(None),
+            };
+            unsafe { abi_fn() }
+        };
+
+        match abi_version {
+            ABI_VERSION_V1 => Self::load_v1(library, plugin_name),
+            ABI_VERSION_V2 => Self::load_v2(library, plugin_name),
+            _ => Err(AppError::PluginError(format!(
+                "插件 {} 不支持的 ABI 版本: {}",
+                plugin_name, abi_version
+            ))),
+        }
+    }
+
+    // ---- v1 加载路径 ----
+    fn load_v1(library: Library, plugin_name: &str) -> Result<Option<Self>, AppError> {
         // get_info（必须存在）
         let get_info_fn: Symbol<PluginGetInfoFn> = match unsafe { library.get(b"plugin_get_info") } {
             Ok(f) => f,
             Err(_) => return Ok(None),
         };
-
         let info_ptr = unsafe { get_info_fn() };
         if info_ptr.is_null() {
             return Ok(None);
         }
         let raw_info: &PluginInfo = unsafe { &*info_ptr };
+        let safe_info = unsafe { convert_plugin_info_v1(raw_info) };
 
-        // 一次性安全转换
-        let safe_info = unsafe { convert_plugin_info(raw_info) };
-
-        // abi_version 校验（可选）
-        if let Ok(abi_fn) = unsafe { library.get::<PluginAbiVersionFn>(b"plugin_abi_version") } {
-            let version = unsafe { abi_fn() };
-            if version != ABI_VERSION {
-                return Err(AppError::PluginError(format!("插件版本不匹配:{}", plugin_name)));
-            }
-        }
-
-        // init
+        // init：1=成功，0=系统不支持（静默跳过），其他=失败
         if let Ok(init_fn) = unsafe { library.get::<PluginInitFn>(b"plugin_init") } {
             let host = HostApi { alert: None, log: None, get_config: None, get_timestamp: None };
-            let init_ok = unsafe { init_fn(&host) };
-            if !init_ok {
-                return Err(AppError::PluginError(format!("初始化插件失败:{}", plugin_name)));
+            let rc = unsafe { init_fn(&host) };
+            match rc {
+                1 => { /* 成功，继续 */ }
+                0 => return Ok(None),
+                _ => return Err(AppError::PluginError(format!(
+                    "初始化插件失败:{} (code={})",
+                    plugin_name, rc
+                ))),
             }
         }
 
         // collect（必须存在）
-        let collect_fn_ptr: PluginCollectFn = {
+        let collect_v1_fn: PluginCollectFn = {
             let sym: Symbol<PluginCollectFn> = unsafe {
                 library.get(b"plugin_collect").map_err(|_| AppError::PluginError(format!("插件格式不匹配:{}", plugin_name)))?
             };
-            *sym // Symbol 在此 drop，借用结束
+            *sym
+        };
+        let shutdown_fn_ptr: Option<PluginShutdownFn> = unsafe {
+            library.get::<PluginShutdownFn>(b"plugin_shutdown").ok().map(|sym| *sym)
         };
 
-        // shutdown（可选）
-        let shutdown_fn_ptr: Option<PluginShutdownFn> = unsafe { library.get::<PluginShutdownFn>(b"plugin_shutdown").ok().map(|sym| *sym) };
+        Ok(Some(Self {
+            library,
+            info: safe_info,
+            abi_version: ABI_VERSION_V1,
+            collect_v1_fn: Some(collect_v1_fn),
+            collect_v2_fn: None,
+            config_update_fn: None,
+            _shutdown_fn: shutdown_fn_ptr,
+            mask: AtomicU32::new(0),
+        }))
+    }
+
+    // ---- v2 加载路径 ----
+    fn load_v2(library: Library, plugin_name: &str) -> Result<Option<Self>, AppError> {
+        // get_info（v2 用 PluginGetInfoV2Fn，返回 PluginInfoV2）
+        let get_info_fn: Symbol<PluginGetInfoV2Fn> = match unsafe { library.get(b"plugin_get_info") } {
+            Ok(f) => f,
+            Err(_) => return Ok(None),
+        };
+        let info_ptr = unsafe { get_info_fn() };
+        if info_ptr.is_null() {
+            return Ok(None);
+        }
+        let raw_info: &PluginInfoV2 = unsafe { &*info_ptr };
+        let safe_info = unsafe { convert_plugin_info_v2(raw_info) };
+
+        // init：1=成功，0=系统不支持（静默跳过），其他=失败
+        if let Ok(init_fn) = unsafe { library.get::<PluginInitFn>(b"plugin_init") } {
+            let host = HostApi { alert: None, log: None, get_config: None, get_timestamp: None };
+            let rc = unsafe { init_fn(&host) };
+            match rc {
+                1 => { /* 成功，继续 */ }
+                0 => return Ok(None),
+                _ => return Err(AppError::PluginError(format!(
+                    "初始化插件失败:{} (code={})",
+                    plugin_name, rc
+                ))),
+            }
+        }
+
+        // collect（v2 用 PluginCollectV2Fn，返回 MetricValueV2）
+        let collect_v2_fn: PluginCollectV2Fn = {
+            let sym: Symbol<PluginCollectV2Fn> = unsafe {
+                library.get(b"plugin_collect").map_err(|_| AppError::PluginError(format!("插件格式不匹配:{}", plugin_name)))?
+            };
+            *sym
+        };
+        // config_update（v2 可选；存在时宿主在用户改配置后推送）
+        let config_update_fn: Option<PluginConfigUpdateFn> = unsafe {
+            library.get::<PluginConfigUpdateFn>(b"plugin_config_update").ok().map(|sym| *sym)
+        };
+        let shutdown_fn_ptr: Option<PluginShutdownFn> = unsafe {
+            library.get::<PluginShutdownFn>(b"plugin_shutdown").ok().map(|sym| *sym)
+        };
 
         Ok(Some(Self {
-            library, // 现在可以安全移动
+            library,
             info: safe_info,
-            collect_fn: collect_fn_ptr,
+            abi_version: ABI_VERSION_V2,
+            collect_v1_fn: None,
+            collect_v2_fn: Some(collect_v2_fn),
+            config_update_fn,
             _shutdown_fn: shutdown_fn_ptr,
-            mask: AtomicU32::new(0), // 启动后由 PluginManager::update_masks 写入
+            mask: AtomicU32::new(0),
         }))
     }
 
@@ -234,9 +338,33 @@ impl PluginHandle {
         &self.info.metric_info_vec
     }
 
+    /// 是否为 v2 插件（有 config_items、cell_text 模式）
+    pub fn is_v2(&self) -> bool {
+        self.abi_version == ABI_VERSION_V2
+    }
+
+    /// v2 配置推送：把用户修改的配置项值推给插件。
+    /// v1 插件无此能力，调用直接返回 false。
+    pub fn push_config(&self, key: &str, value: &str) -> bool {
+        if let Some(fn_ptr) = self.config_update_fn {
+            let c_key = match std::ffi::CString::new(key) {
+                Ok(c) => c,
+                Err(_) => return false,
+            };
+            let c_val = match std::ffi::CString::new(value) {
+                Ok(c) => c,
+                Err(_) => return false,
+            };
+            unsafe { fn_ptr(c_key.as_ptr(), c_val.as_ptr()) }
+        } else {
+            false
+        }
+    }
+
     // =============================================================
     //  调用插件采集一次数据。
     //  使用内部缓存的 mask（由 set_mask 写入），避免每秒从 HashMap 重算。
+    //  按 abi_version 走 v1/v2 不同路径，v2 时把 cell_text 包进 SafeMetricValue。
     // =============================================================
     pub fn collect(&self) -> Vec<SafeMetricValue> {
         let mut vec: Vec<SafeMetricValue> = vec![];
@@ -245,10 +373,30 @@ impl PluginHandle {
             return vec; // 全部关闭，直接返回空，不调用 DLL
         }
         let mut count: u32 = 0;
-        let ptr = unsafe { (self.collect_fn)(mask, &mut count) };
-        if !ptr.is_null() && count != 0 {
-            for metric_value in unsafe { std::slice::from_raw_parts(ptr, count as usize) } {
-                vec.push(convert_metric_value(metric_value));
+
+        if self.abi_version == ABI_VERSION_V1 {
+            // v1 路径
+            let fn_ptr = match self.collect_v1_fn {
+                Some(f) => f,
+                None => return vec,
+            };
+            let ptr = unsafe { fn_ptr(mask, &mut count) };
+            if !ptr.is_null() && count != 0 {
+                for mv in unsafe { std::slice::from_raw_parts(ptr, count as usize) } {
+                    vec.push(convert_metric_value_v1(mv));
+                }
+            }
+        } else {
+            // v2 路径
+            let fn_ptr = match self.collect_v2_fn {
+                Some(f) => f,
+                None => return vec,
+            };
+            let ptr = unsafe { fn_ptr(mask, &mut count) };
+            if !ptr.is_null() && count != 0 {
+                for mv in unsafe { std::slice::from_raw_parts(ptr, count as usize) } {
+                    vec.push(convert_metric_value_v2(mv));
+                }
             }
         }
         vec
@@ -282,28 +430,81 @@ unsafe fn ffi_str(ptr: *const c_char) -> String {
     }
 }
 
-/// 一次性将 FFI 的 PluginInfo 转为 SafePluginInfo
-unsafe fn convert_plugin_info(raw: &PluginInfo) -> SafePluginInfo {
-    let metrics = if raw.metrics.is_null() || raw.metric_count == 0 {
-        Vec::new()
-    } else {
-        unsafe { std::slice::from_raw_parts(raw.metrics, raw.metric_count as usize) }
-            .iter()
-            .map(|m| SafeMetricInfo { id: ffi_str(m.id), name: ffi_str(m.name), description: ffi_str(m.description), enabled: m.enabled })
-            .collect()
-    };
-
+/// 一次性将 FFI 的 PluginInfo（v1）转为 SafePluginInfo
+unsafe fn convert_plugin_info_v1(raw: &PluginInfo) -> SafePluginInfo {
+    let metrics = unsafe { convert_metric_infos(raw.metrics, raw.metric_count) };
     SafePluginInfo {
         id: ffi_str(raw.id),
         name: ffi_str(raw.name),
         version: ffi_str(raw.version),
         author: ffi_str(raw.author),
         description: ffi_str(raw.description),
+        abi_version: ABI_VERSION_V1,
         metric_info_vec: metrics,
+        config_items: Vec::new(),
     }
 }
 
-pub fn convert_metric_value(raw_value: &MetricValue) -> SafeMetricValue {
+/// 一次性将 FFI 的 PluginInfoV2 转为 SafePluginInfo
+unsafe fn convert_plugin_info_v2(raw: &PluginInfoV2) -> SafePluginInfo {
+    let metrics = unsafe { convert_metric_infos(raw.metrics, raw.metric_count) };
+    let configs = if raw.configs.is_null() || raw.config_count == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(raw.configs, raw.config_count as usize) }
+            .iter()
+            .map(|c| unsafe { convert_config_item(c) })
+            .collect()
+    };
+    SafePluginInfo {
+        id: ffi_str(raw.id),
+        name: ffi_str(raw.name),
+        version: ffi_str(raw.version),
+        author: ffi_str(raw.author),
+        description: ffi_str(raw.description),
+        abi_version: ABI_VERSION_V2,
+        metric_info_vec: metrics,
+        config_items: configs,
+    }
+}
+
+/// 共用：从 *const MetricInfo 数组构造 SafeMetricInfo 列表
+unsafe fn convert_metric_infos(ptr: *const MetricInfo, count: u32) -> Vec<SafeMetricInfo> {
+    if ptr.is_null() || count == 0 {
+        return Vec::new();
+    }
+    unsafe { std::slice::from_raw_parts(ptr, count as usize) }
+        .iter()
+        .map(|m| SafeMetricInfo {
+            id: ffi_str(m.id),
+            name: ffi_str(m.name),
+            description: ffi_str(m.description),
+            enabled: m.enabled,
+        })
+        .collect()
+}
+
+/// 转换单个 ConfigItem 为 SafeConfigItem（解析 SELECT 的 NULL 结尾选项列表）
+unsafe fn convert_config_item(raw: &ConfigItem) -> SafeConfigItem {
+    let mut options: Vec<String> = Vec::new();
+    if !raw.options.is_null() {
+        let mut p = raw.options;
+        while !(*p).is_null() {
+            options.push(unsafe { ffi_str(*p) });
+            p = unsafe { p.add(1) };
+        }
+    }
+    SafeConfigItem {
+        key: unsafe { ffi_str(raw.key) },
+        label: unsafe { ffi_str(raw.label) },
+        kind: raw.kind,
+        default_value: unsafe { ffi_str(raw.default_value) },
+        options,
+        description: unsafe { ffi_str(raw.description) },
+    }
+}
+
+pub fn convert_metric_value_v1(raw_value: &MetricValue) -> SafeMetricValue {
     SafeMetricValue {
         metric_id: unsafe { ffi_str(raw_value.metric_id) },
         label: unsafe { ffi_str(raw_value.label) },
@@ -311,5 +512,22 @@ pub fn convert_metric_value(raw_value: &MetricValue) -> SafeMetricValue {
         decimals: raw_value.decimals,
         value: raw_value.value,
         level: raw_value.level,
+        cell_text: None, // v1 无 cell_text
+        is_v2: false,
+        align_left: false, // v1 不用对齐
+    }
+}
+
+pub fn convert_metric_value_v2(raw_value: &MetricValueV2) -> SafeMetricValue {
+    SafeMetricValue {
+        metric_id: unsafe { ffi_str(raw_value.metric_id) },
+        label: String::new(), // v2 不用
+        unit: String::new(),  // v2 不用
+        decimals: 0,          // v2 不用
+        value: 0.0,           // v2 不用
+        level: raw_value.level,
+        cell_text: Some(unsafe { ffi_str(raw_value.cell_text) }),
+        is_v2: true,
+        align_left: false, // 默认右对齐，由 collect_slots 根据 PluginAlignments 覆盖
     }
 }

@@ -17,6 +17,20 @@
         "height": 600,
         "label": "main",
         "center": true
+      },
+      {
+        "label": "pet",
+        "title": "Pet",
+        "url": "index.html#/pet",
+        "width": 400,
+        "height": 300,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "resizable": false,
+        "visible": true,
+        "shadow": false
       }
     ],
     "security": {

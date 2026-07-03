@@ -21,6 +21,7 @@ use plugin::PluginHandle;
 
 use crate::config::MetricEnabledState;
 use crate::error::AppError;
+use crate::monitor::taskbar::layout::LayoutSlot;
 use plugin::SafeMetricValue;
 
 // =====================================================================
@@ -33,6 +34,9 @@ pub struct PluginManager {
     /// 渲染顺序索引：key = `pluginId$metricId` → 在 metrics IndexMap 中的位置。
     /// 由 update_order 写入，collect 时短锁读取，避免每秒重建索引。
     order_index: Mutex<IndexMap<String, usize>>,
+    /// v2 插件文字对齐缓存：plugin_id → align_left。由 update_alignments 写入。
+    /// collect 时短锁读取，覆盖到每个 SafeMetricValue.align_left。
+    alignments: Mutex<IndexMap<String, bool>>,
 }
 
 impl PluginManager {
@@ -49,6 +53,7 @@ impl PluginManager {
             plugins,
             load_errors: error_strings,
             order_index: Mutex::new(IndexMap::new()),
+            alignments: Mutex::new(IndexMap::new()),
         })
     }
 
@@ -65,11 +70,19 @@ impl PluginManager {
     /// 从所有插件各 collect 一次，按 metrics 的 key 顺序排序后返回。
     /// 直接使用每个插件缓存的 mask，不读取 metric_enabled，避免每秒查询。
     pub fn collect(&self) -> Vec<SafeMetricValue> {
+        // 0. 预取对齐配置（短锁），collect 中直接查 HashMap
+        let align_map = self.alignments.lock().unwrap().clone();
+
         // 1. 采集所有插件的 metric，同时记录每个 metric 的 key（pluginId$metricId）
         let mut keyed: Vec<(String, SafeMetricValue)> = Vec::new();
         for plugin in self.all_plugins() {
             let pid = plugin.info.id.as_str();
-            for mv in plugin.collect() {
+            let align_left = align_map.get(pid).copied().unwrap_or(false);
+            for mut mv in plugin.collect() {
+                // v2 值填充对齐配置（v1 不用，保持默认 false）
+                if mv.is_v2 {
+                    mv.align_left = align_left;
+                }
                 let key = MetricEnabledState::to_metric_key(pid, &mv.metric_id);
                 keyed.push((key, mv));
             }
@@ -81,6 +94,38 @@ impl PluginManager {
         drop(order);
 
         keyed.into_iter().map(|(_, mv)| mv).collect()
+    }
+
+    /// collect + 转换为 LayoutSlot 列表，供布局引擎直接使用。
+    ///
+    /// v2 插件每个指标返回 2 个值（top, bottom），配对为 Double（纵向 2 cell）。
+    /// v1 插件每个指标返回 1 个值，为 Single（1 cell）。
+    /// 排序后 v2 的连续 2 值自然相邻（同一 metric_id），直接配对。
+    pub fn collect_slots(&self) -> Vec<LayoutSlot> {
+        let values = self.collect();
+        let mut slots = Vec::with_capacity(values.len());
+        let mut i = 0;
+        while i < values.len() {
+            if values[i].is_v2 {
+                // v2：与下一个同 metric_id 的 v2 值配对（top + bottom）
+                let paired = i + 1 < values.len()
+                    && values[i + 1].is_v2
+                    && values[i].metric_id == values[i + 1].metric_id;
+                if paired {
+                    slots.push(LayoutSlot::Double(values[i].clone(), values[i + 1].clone()));
+                    i += 2;
+                } else {
+                    // 未配对的 v2 值（插件异常），降级为 Single
+                    slots.push(LayoutSlot::Single(values[i].clone()));
+                    i += 1;
+                }
+            } else {
+                // v1：Single
+                slots.push(LayoutSlot::Single(values[i].clone()));
+                i += 1;
+            }
+        }
+        slots
     }
 
     /// 根据用户的开关配置重算所有插件的 mask 并写入缓存。
@@ -99,6 +144,20 @@ impl PluginManager {
         for (i, (key, _)) in metrics.iter().enumerate() {
             idx.insert(key.clone(), i);
         }
+    }
+
+    /// 更新 v2 插件文字对齐缓存。由前端 set_plugin_alignment 命令调用。
+    pub fn update_alignments(&self, map: &IndexMap<String, bool>) {
+        let mut guard = self.alignments.lock().unwrap();
+        guard.clear();
+        for (k, v) in map.iter() {
+            guard.insert(k.clone(), *v);
+        }
+    }
+
+    /// 读取单个插件的对齐配置（供前端查询）
+    pub fn get_alignment(&self, plugin_id: &str) -> bool {
+        self.alignments.lock().unwrap().get(plugin_id).copied().unwrap_or(false)
     }
 }
 

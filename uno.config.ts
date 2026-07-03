@@ -39,5 +39,7 @@ export default defineConfig({
     'i-ion-toggle',
     'i-ion-color-palette-outline',
     'i-ion-information-circle-outline',
+    'i-ion-options-outline',
+    'i-ion-checkmark-outline',
   ],
 })

@@ -6,24 +6,55 @@ mod tray;
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use tauri::{Manager, State, WindowEvent};
+use tauri::{Emitter, Manager, State, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_dialog::DialogExt;
 use tray::create_tray;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, PostMessageW};
 
-use crate::config::{load_settings, save_settings_to_disk, DisplayState, MetricEnabledState};
+// VK_LBUTTON = 0x01（左鼠标键），windows 0.57 中是 VIRTUAL_KEY 结构体，
+// 这里直接用裸 i32 值传给 GetAsyncKeyState 更简洁。
+const VK_LBUTTON: i32 = 0x01;
+
+use crate::config::{load_settings, save_settings_to_disk, DisplayState, MetricEnabledState, PluginAlignments, PluginConfigs};
 use crate::error::AppError;
 use crate::monitor::init_taskbar_monitor;
 use crate::monitor::plugin_manager::PluginManager;
+use crate::monitor::plugin_manager::plugin::SafeConfigItem;
 
 #[tauri::command]
 fn greet(name: &str) -> String {
     format!("Hello, {}! You've been greeted from Rust!", name)
 }
 
-/// 前端友好的插件结构（含每个 metric 的开关快照）
+// ===== 桌宠鼠标穿透：Rust 后台巡逻犬 + AABB 碰撞盒 =====
+//
+// 原理：前端 setIgnoreCursorEvents(true) 后会收不到事件，无法检测鼠标移回。
+// 改为 Rust 后端主动轮询全局鼠标坐标（Win32 GetCursorPos + ScreenToClient），
+// 与前端上报的桌宠矩形做 AABB 碰撞：
+//   鼠标在桌宠矩形内 → setIgnoreCursorEvents(false) 接收点击
+//   鼠标在桌宠矩形外 → setIgnoreCursorEvents(true) 穿透到桌面
+//
+// 坐标系对齐（关键）：
+//   - 前端上报：逻辑像素，相对窗口客户区左上角（Canvas 坐标）
+//   - Win32 GetCursorPos：物理像素，屏幕全局坐标
+//   - ScreenToClient：物理像素，相对窗口客户区左上角
+//   - 转换：逻辑 × scale_factor = 物理，两者对齐后做 AABB
+
+/// 前端上报的桌宠矩形（逻辑像素，相对 pet 窗口客户区）+ 拖拽标志
+/// 拖拽中禁止穿透切换，否则窗口会从鼠标下"滑走"
+struct PetBounds(Mutex<(f64, f64, f64, f64, bool)>); // x, y, w, h, dragging
+
+#[tauri::command]
+fn update_pet_bounds(x: f64, y: f64, width: f64, height: f64, dragging: bool, state: State<PetBounds>) {
+    let mut b = state.0.lock().unwrap();
+    *b = (x, y, width, height, dragging);
+}
+
+/// 前端友好的插件结构（含每个 metric 的开关快照 + v2 配置项定义）
 #[derive(serde::Serialize)]
 struct PluginView {
     id: String,
@@ -31,7 +62,10 @@ struct PluginView {
     version: String,
     author: String,
     description: String,
+    abi_version: u32,
     metrics: Vec<MetricView>,
+    /// v2 插件的配置项 schema（v1 插件为空数组）
+    config_items: Vec<ConfigItemView>,
 }
 
 #[derive(serde::Serialize)]
@@ -40,6 +74,29 @@ struct MetricView {
     name: String,
     description: String,
     enabled: bool,
+}
+
+#[derive(serde::Serialize)]
+struct ConfigItemView {
+    key: String,
+    label: String,
+    kind: u32, // 0=text, 1=number, 2=select
+    default_value: String,
+    options: Vec<String>,
+    description: String,
+}
+
+impl From<&SafeConfigItem> for ConfigItemView {
+    fn from(c: &SafeConfigItem) -> Self {
+        Self {
+            key: c.key.clone(),
+            label: c.label.clone(),
+            kind: c.kind,
+            default_value: c.default_value.clone(),
+            options: c.options.clone(),
+            description: c.description.clone(),
+        }
+    }
 }
 
 /// 读取所有插件元信息，把 MetricEnabledState 的开关状态 join 进来
@@ -61,13 +118,21 @@ fn get_plugins(
                 MetricView { id: m.id.clone(), name: m.name.clone(), description: m.description.clone(), enabled }
             })
             .collect();
+        let config_items: Vec<ConfigItemView> = plugin
+            .info
+            .config_items
+            .iter()
+            .map(ConfigItemView::from)
+            .collect();
         plugin_vec.push(PluginView {
             id: plugin.info.id.clone(),
             name: plugin.info.name.clone(),
             version: plugin.info.version.clone(),
             author: plugin.info.author.clone(),
             description: plugin.info.description.clone(),
+            abi_version: plugin.info.abi_version,
             metrics,
+            config_items,
         });
     }
     Ok(plugin_vec)
@@ -100,6 +165,84 @@ fn set_metric_enabled(
     plugin_manager.update_masks(&state.metrics);
     plugin_manager.update_order(&state.metrics);
     drop(state);
+    save_settings_to_disk(&app)?;
+    Ok(())
+}
+
+// =====================================================================
+//  v2 插件配置相关命令（前端"插件配置"页用）
+// =====================================================================
+
+/// 读取所有 v2 插件的当前配置值：plugin_id → (config_key → value)
+/// 未在 settings.json 中显式保存的插件/键不会出现在返回值中，前端应回退到 default_value。
+#[tauri::command]
+fn get_plugin_configs(
+    plugin_configs: State<'_, Mutex<PluginConfigs>>,
+) -> Result<indexmap::IndexMap<String, indexmap::IndexMap<String, String>>, AppError> {
+    Ok(plugin_configs.lock().unwrap().plugins.clone())
+}
+
+/// 修改某个插件的某个配置项：更新 managed state → 推送给插件 → 落盘。
+/// 推送给插件后，插件下次 collect 即可使用新值（插件自行缓存）。
+#[tauri::command]
+fn set_plugin_config(
+    app: tauri::AppHandle,
+    plugin_configs: State<'_, Mutex<PluginConfigs>>,
+    plugin_manager: State<'_, Arc<PluginManager>>,
+    plugin_id: String,
+    key: String,
+    value: String,
+) -> Result<(), AppError> {
+    // 1. 更新 managed state
+    {
+        let mut cfg = plugin_configs.lock().unwrap();
+        cfg.plugins
+            .entry(plugin_id.clone())
+            .or_default()
+            .insert(key.clone(), value.clone());
+    }
+    // 2. 推送给插件（找不到插件或插件不支持 config_update 时静默忽略，
+    //    配置仍已落盘，下次启动时 init 阶段会重新推送）
+    for plugin in plugin_manager.all_plugins() {
+        if plugin.info.id == plugin_id {
+            plugin.push_config(&key, &value);
+            break;
+        }
+    }
+    // 3. 落盘（锁已释放）
+    save_settings_to_disk(&app)?;
+    Ok(())
+}
+
+// =====================================================================
+//  v2 插件文字对齐命令（宿主维护，不传给插件）
+// =====================================================================
+
+/// 读取所有 v2 插件的对齐配置：plugin_id → align_left（true=左, false=右）
+#[tauri::command]
+fn get_plugin_alignments(
+    plugin_alignments: State<'_, Mutex<PluginAlignments>>,
+) -> Result<indexmap::IndexMap<String, bool>, AppError> {
+    Ok(plugin_alignments.lock().unwrap().plugins.clone())
+}
+
+/// 设置某个 v2 插件的文字对齐方式：更新 managed state → 更新 PluginManager 缓存 → 落盘。
+/// 下一帧 collect 时自动生效，painter 根据 align_left 调整 TextOutW 位置。
+#[tauri::command]
+fn set_plugin_alignment(
+    app: tauri::AppHandle,
+    plugin_alignments: State<'_, Mutex<PluginAlignments>>,
+    plugin_manager: State<'_, Arc<PluginManager>>,
+    plugin_id: String,
+    align_left: bool,
+) -> Result<(), AppError> {
+    {
+        let mut a = plugin_alignments.lock().unwrap();
+        a.plugins.insert(plugin_id.clone(), align_left);
+    }
+    plugin_manager.update_alignments(
+        &plugin_alignments.lock().unwrap().plugins,
+    );
     save_settings_to_disk(&app)?;
     Ok(())
 }
@@ -239,9 +382,107 @@ pub fn run() {
         .setup(|app| {
             create_tray(app)?;
             let app_handle = app.handle();
-            let (display_state, metric_enabled_state) = load_settings(app_handle);
+            let (display_state, metric_enabled_state, plugin_configs, plugin_alignments) = load_settings(app_handle);
             app.manage(Mutex::new(display_state));
             app.manage(Mutex::new(metric_enabled_state));
+            app.manage(Mutex::new(plugin_configs));
+            app.manage(Mutex::new(plugin_alignments));
+
+            // 桌宠穿透：注册 PetBounds state
+            app.manage(PetBounds(Mutex::new((0.0, 0.0, 0.0, 0.0, false))));
+
+            // 🐶 启动 Rust 后台巡逻犬：每 30ms 检测鼠标与桌宠矩形碰撞，翻转穿透状态
+            // 用独立线程 + std::thread::sleep，避免依赖 tokio runtime 的 sleep API
+            // 坐标：Win32 GetCursorPos(屏幕物理) → ScreenToClient(窗口客户区物理)，
+            //       与前端上报的逻辑坐标 × scale_factor 对齐后做 AABB
+            // 拖拽中：前端上报 dragging=true，巡逻犬强制不穿透，保证 startDragging 持续接收事件
+            let patrol_handle = app_handle.clone();
+            std::thread::spawn(move || {
+                let mut currently_ignoring = false; // 当前是否已开启穿透
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+
+                    let pet_window = match patrol_handle.get_webview_window("pet") {
+                        Some(w) => w,
+                        None => continue,
+                    };
+
+                    // 取窗口 HWND（Tauri 内部 windows crate 版本可能不同，重新构造）
+                    let hwnd_raw = match pet_window.hwnd() {
+                        Ok(h) => h,
+                        Err(_) => continue,
+                    };
+                    let hwnd = HWND(hwnd_raw.0 as isize);
+
+                    // 1. Win32 获取鼠标屏幕坐标（物理像素，全局）
+                    let mut screen_pt = POINT::default();
+                    let cursor_ok = unsafe { GetCursorPos(&mut screen_pt) }.is_ok();
+                    if !cursor_ok { continue; }
+
+                    // 2. 转为窗口客户区坐标（物理像素，相对客户区左上角）
+                    let mut client_pt = screen_pt;
+                    let _ = unsafe { ScreenToClient(hwnd, &mut client_pt) };
+
+                    // 3. 读取前端上报的桌宠矩形（逻辑像素）+ scale_factor + 拖拽标志
+                    let pet_state = {
+                        let b = patrol_handle.state::<PetBounds>();
+                        let guard = b.0.lock().unwrap();
+                        *guard
+                    };
+                    let (log_x, log_y, log_w, log_h, dragging) = pet_state;
+                    let scale = pet_window.scale_factor().unwrap_or(1.0);
+                    let px = log_x * scale;
+                    let py = log_y * scale;
+                    let pw = log_w * scale;
+                    let ph = log_h * scale;
+
+                    // 拖拽状态可靠清除：原生 startDragging 后 JS mouseup 可能不触发（穿透/窗口外），
+                    // 用 Win32 GetAsyncKeyState(VK_LBUTTON) 检测左键物理状态：
+                    //   最高位 = 1 表示左键按下，0 表示已松开。
+                    // 检测到松开时自动清除 dragging 标志（写回 state），
+                    // 并 emit 事件通知前端 engine 调用 handleMouseUp 切换状态。
+                    let lbutton_down = unsafe { GetAsyncKeyState(VK_LBUTTON) } as u16 & 0x8000 != 0;
+                    let dragging = if dragging && !lbutton_down {
+                        // 左键已松开：清除拖拽标志并写回 state
+                        {
+                            let b = patrol_handle.state::<PetBounds>();
+                            let mut guard = b.0.lock().unwrap();
+                            guard.4 = false;
+                        }
+                        // 通知前端：拖拽已结束，调用 handleMouseUp 切换到 idle/fall
+                        let _ = patrol_handle.emit("pet-drag-released", ());
+                        false
+                    } else {
+                        dragging
+                    };
+
+                    // 拖拽中：强制不穿透，保证 startDragging 持续工作
+                    if dragging {
+                        if currently_ignoring {
+                            let _ = pet_window.set_ignore_cursor_events(false);
+                            currently_ignoring = false;
+                        }
+                        continue;
+                    }
+
+                    // 4. AABB 碰撞检测（鼠标客户区物理坐标 vs 桌宠物理矩形）
+                    let in_bounds = client_pt.x >= px as i32
+                        && client_pt.x <= (px + pw) as i32
+                        && client_pt.y >= py as i32
+                        && client_pt.y <= (py + ph) as i32;
+
+                    // 5. 状态翻转（去重，避免重复调 API）
+                    if in_bounds && currently_ignoring {
+                        // 进入桌宠：关闭穿透，接收点击
+                        let _ = pet_window.set_ignore_cursor_events(false);
+                        currently_ignoring = false;
+                    } else if !in_bounds && !currently_ignoring {
+                        // 离开桌宠：开启穿透
+                        let _ = pet_window.set_ignore_cursor_events(true);
+                        currently_ignoring = true;
+                    }
+                }
+            });
 
             // 初始化 plugin_manager 并作为 managed state 暴露给 commands
             let plugin_manager = match PluginManager::new(app_handle) {
@@ -258,6 +499,32 @@ pub fn run() {
                 }
             };
             app.manage(plugin_manager.clone());
+
+            // 启动时把已保存的 v2 插件配置推送给插件（插件 init 阶段没拿到配置，
+            // 这里补推一次，让插件 collect 时能用上用户上次设置的值）
+            {
+                let cfg_state = app_handle.state::<Mutex<PluginConfigs>>();
+                let cfg_guard = cfg_state.lock().unwrap();
+                // 收集需要推送的 (plugin_id, key, value) 三元组，避免在锁内调用 push_config
+                let mut to_push: Vec<(String, String, String)> = Vec::new();
+                for plugin in plugin_manager.all_plugins() {
+                    if let Some(kv) = cfg_guard.plugins.get(&plugin.info.id) {
+                        for (key, value) in kv.iter() {
+                            to_push.push((plugin.info.id.clone(), key.clone(), value.clone()));
+                        }
+                    }
+                }
+                drop(cfg_guard);
+                // 锁释放后再调用插件的 push_config（避免与可能的 DLL 内部回调用配置产生死锁）
+                for (pid, key, value) in to_push {
+                    for plugin in plugin_manager.all_plugins() {
+                        if plugin.info.id == pid {
+                            plugin.push_config(&key, &value);
+                            break;
+                        }
+                    }
+                }
+            }
 
             // 启动monitor线程
             let app_handle_for_monitor_thread = app_handle.clone();
@@ -290,12 +557,17 @@ pub fn run() {
             get_plugin_load_errors,
             get_metric_enabled,
             set_metric_enabled,
+            get_plugin_configs,
+            set_plugin_config,
+            get_plugin_alignments,
+            set_plugin_alignment,
             get_display_state,
             set_display_state,
             get_autostart_enabled,
             set_autostart_enabled,
             get_app_info,
-            open_config_dir
+            open_config_dir,
+            update_pet_bounds
         ])
         .run(tauri::generate_context!())
         .unwrap();

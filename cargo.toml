@@ -4,7 +4,8 @@ members = [
     "monitor_plugin_abi",
     "nvml_plugin",
     "sysinfo_plugin",
-    "amdgpu_plugin"
+    "amdgpu_plugin",
+    "weather_plugin"
 ]
 resolver = "2"
 
@@ -12,3 +13,4 @@ resolver = "2"
 [profile.release]
 lto = true
 strip = true
+panic = "abort"

@@ -8,13 +8,26 @@ export interface MetricView {
   enabled: boolean
 }
 
+// v2 插件自定义配置项（与后端 ConfigItemView 对齐）
+// kind: 0=text, 1=number, 2=select
+export interface ConfigItemView {
+  key: string
+  label: string
+  kind: number
+  default_value: string
+  options: string[]
+  description: string
+}
+
 export interface PluginView {
   id: string
   name: string
   version: string
   author: string
   description: string
+  abi_version: number
   metrics: MetricView[]
+  config_items: ConfigItemView[]
 }
 
 // ====== 类型定义（与后端 config.rs DisplayState 对齐） ======
@@ -91,6 +104,26 @@ export function getPlugins(): Promise<PluginView[]> {
   return invoke<PluginView[]>('get_plugins')
 }
 
+// 读取所有 v2 插件已保存的配置（plugin_id → config_key → value）
+export function getPluginConfigs(): Promise<Record<string, Record<string, string>>> {
+  return invoke<Record<string, Record<string, string>>>('get_plugin_configs')
+}
+
+// 修改单个插件配置项，后端会立即推送给插件并落盘
+export function setPluginConfig(pluginId: string, key: string, value: string): Promise<void> {
+  return invoke<void>('set_plugin_config', { pluginId, key, value })
+}
+
+// ====== v2 插件文字对齐（宿主维护，不传给插件）======
+// 返回 plugin_id → align_left（true=左对齐, false=右对齐）
+export function getPluginAlignments(): Promise<Record<string, boolean>> {
+  return invoke<Record<string, boolean>>('get_plugin_alignments')
+}
+
+export function setPluginAlignment(pluginId: string, alignLeft: boolean): Promise<void> {
+  return invoke<void>('set_plugin_alignment', { pluginId, alignLeft })
+}
+
 /// 查询插件加载阶段收集到的错误信息（DLL 找到了但加载失败，如依赖缺失/ABI 不匹配）
 export function getPluginLoadErrors(): Promise<string[]> {
   return invoke<string[]>('get_plugin_load_errors')
@@ -130,4 +163,18 @@ export function getAppInfo(): Promise<AppInfo> {
 // ---- 打开用户配置目录 ----
 export function openConfigDir(): Promise<void> {
   return invoke<void>('open_config_dir')
+}
+
+// ---- 桌宠：鼠标穿透控制（Rust 后台巡逻犬 + AABB 碰撞）----
+// 前端上报桌宠矩形（逻辑像素，相对 pet 窗口）+ 拖拽标志
+// Rust 每 30ms 用 Win32 GetCursorPos+ScreenToClient 检测鼠标位置翻转穿透
+// 拖拽中 dragging=true，巡逻犬强制不穿透，保证 startDragging 持续接收事件
+export function updatePetBounds(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  dragging: boolean,
+): Promise<void> {
+  return invoke<void>('update_pet_bounds', { x, y, width, height, dragging })
 }

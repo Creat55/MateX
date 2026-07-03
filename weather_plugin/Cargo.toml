@@ -1,0 +1,19 @@
+[package]
+name = "weather_plugin"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+monitor_plugin_abi = { path = "../monitor_plugin_abi" }
+ureq = { version = "2", features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+urlencoding = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+lto = true
+strip = true
+panic = "abort"
