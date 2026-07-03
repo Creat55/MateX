@@ -19,6 +19,7 @@
 
 use std::ffi::{c_char, CStr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use tauri::{AppHandle, Manager};
 
@@ -36,10 +37,14 @@ pub struct PluginHandle {
     library: Library,
     /// 插件元信息（id、name、version）
     pub info: SafePluginInfo,
-    /// collect 函数指针
-    collect_fn: unsafe extern "C" fn(*mut u32) -> *const MetricValue,
+    /// collect 函数指针（mask 位掩码 + count_out 输出数量）
+    collect_fn: unsafe extern "C" fn(u32, *mut u32) -> *const MetricValue,
     /// shutdown 函数指针（None 表示插件没有 shutdown）
     _shutdown_fn: Option<unsafe extern "C" fn()>,
+    /// 本插件的 metric 位掩码（bit i 对应 metrics_info()[i]）。
+    /// 由主程序在启动时或前端修改开关后通过 set_mask 写入，
+    /// 采集线程直接读取，避免每秒从 HashMap 重算。
+    mask: AtomicU32,
 }
 
 #[derive(Debug, Clone)]
@@ -165,7 +170,10 @@ impl PluginHandle {
     // =============================================================
     fn load(resource_dir: &std::path::Path, plugin_name: &str) -> Result<Option<Self>, AppError> {
         let path = Self::plugin_path(resource_dir, plugin_name);
-        let library = unsafe { Library::new(&path) }.map_err(|_| AppError::PluginError(format!("无法加载插件:{}", plugin_name)))?;
+        let library = unsafe { Library::new(&path) }.map_err(|e| {
+            // 把 libloading 的真实错误带出来，便于诊断（缺失依赖、架构不匹配等）
+            AppError::PluginError(format!("无法加载插件:{} | 原因:{} | 路径:{}", plugin_name, e, path.display()))
+        })?;
 
         // get_info（必须存在）
         let get_info_fn: Symbol<PluginGetInfoFn> = match unsafe { library.get(b"plugin_get_info") } {
@@ -215,6 +223,7 @@ impl PluginHandle {
             info: safe_info,
             collect_fn: collect_fn_ptr,
             _shutdown_fn: shutdown_fn_ptr,
+            mask: AtomicU32::new(0), // 启动后由 PluginManager::update_masks 写入
         }))
     }
 
@@ -227,17 +236,27 @@ impl PluginHandle {
 
     // =============================================================
     //  调用插件采集一次数据。
+    //  使用内部缓存的 mask（由 set_mask 写入），避免每秒从 HashMap 重算。
     // =============================================================
     pub fn collect(&self) -> Vec<SafeMetricValue> {
         let mut vec: Vec<SafeMetricValue> = vec![];
+        let mask = self.mask.load(Ordering::Relaxed);
+        if mask == 0 {
+            return vec; // 全部关闭，直接返回空，不调用 DLL
+        }
         let mut count: u32 = 0;
-        let ptr = unsafe { (self.collect_fn)(&mut count) };
+        let ptr = unsafe { (self.collect_fn)(mask, &mut count) };
         if !ptr.is_null() && count != 0 {
             for metric_value in unsafe { std::slice::from_raw_parts(ptr, count as usize) } {
                 vec.push(convert_metric_value(metric_value));
             }
         }
         vec
+    }
+
+    /// 设置本插件的 metric 位掩码（前端修改开关后由 PluginManager 调用）。
+    pub fn set_mask(&self, mask: u32) {
+        self.mask.store(mask, Ordering::Relaxed);
     }
 
     /// 拼接插件完整路径：resource_dir/plugin_name

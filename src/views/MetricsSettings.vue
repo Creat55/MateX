@@ -20,6 +20,9 @@ const loadErrors = ref<string[]>([])
 
 const dirty = computed(() => store.isDirty())
 
+/** 排序区只显示已勾选的 metric */
+const orderedEnabledKeys = computed(() => store.orderPending)
+
 onMounted(() => {
   store.load().catch((e) => {
     message.error(`加载插件失败：${e}`)
@@ -48,6 +51,14 @@ async function handleSave() {
 function handleReset() {
   store.reset()
   message.info('已撤销修改')
+}
+
+function handleMoveUp(key: string) {
+  store.moveUp(key)
+}
+
+function handleMoveDown(key: string) {
+  store.moveDown(key)
 }
 </script>
 
@@ -147,6 +158,56 @@ function handleReset() {
             </div>
           </NCard>
         </div>
+
+        <!-- 显示顺序排序区 -->
+        <NCard
+          v-if="!store.loading && store.plugins.length > 0"
+          title="显示顺序"
+          size="small"
+          class="card-shadow mt-4"
+        >
+          <p class="text-sm text-[var(--n-text-color-3)] mt-0 mb-3">
+            调整已启用指标在任务栏上的左右排列顺序（仅影响渲染顺序）
+          </p>
+          <NEmpty
+            v-if="orderedEnabledKeys.length === 0"
+            description="尚未勾选任何指标"
+            size="small"
+            class="py-8"
+          />
+          <div v-else class="flex flex-col gap-1">
+            <div
+              v-for="(key, idx) in orderedEnabledKeys"
+              :key="key"
+              class="flex items-center gap-3 py-1.5 px-3 rounded hover:bg-[var(--n-color-hover)] transition-colors"
+            >
+              <span class="text-xs text-[var(--n-text-color-3)] w-6 text-right">
+                {{ idx + 1 }}
+              </span>
+              <span class="text-sm flex-1 truncate">
+                {{ store.keyToLabel(key) }}
+              </span>
+              <NSpace size="small">
+                <NButton
+                  size="tiny"
+                  quaternary
+                  :disabled="idx === 0"
+                  @click="handleMoveUp(key)"
+                >
+                  ↑
+                </NButton>
+                <NButton
+                  size="tiny"
+                  quaternary
+                  :disabled="idx === orderedEnabledKeys.length - 1"
+                  @click="handleMoveDown(key)"
+                >
+                  ↓
+                </NButton>
+              </NSpace>
+            </div>
+          </div>
+        </NCard>
       </NSpin>
     </div>
   </div>

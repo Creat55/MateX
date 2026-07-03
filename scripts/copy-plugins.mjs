@@ -21,20 +21,19 @@ if (profile !== 'debug' && profile !== 'release') {
   process.exit(1)
 }
 
-const plugins = ['nvml_plugin', 'sysinfo_plugin']
 const ext = process.platform === 'win32' ? 'dll' : 'so'
-const srcDir = join(root, 'target', profile)
 const dstDir = join(root, 'src-tauri', 'resources')
-
 mkdirSync(dstDir, { recursive: true })
 
+const plugins = ['nvml_plugin', 'sysinfo_plugin', 'amdgpu_plugin']
+
 for (const name of plugins) {
-  const src = join(srcDir, `${name}.${ext}`)
+  const src = join(root, 'target', profile, `${name}.${ext}`)
   const dst = join(dstDir, `${name}.${ext}`)
   if (!existsSync(src)) {
     console.error(`[copy-plugins] 源文件不存在: ${src}，请先运行 cargo build`)
     process.exit(1)
   }
   copyFileSync(src, dst)
-  console.log(`[copy-plugins] ${src} → ${dst}`)
+  console.log(`[copy-plugins] ${name}.${ext} → resources/`)
 }

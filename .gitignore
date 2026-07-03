@@ -42,3 +42,6 @@ src-tauri/.config/
 *.exe
 *.dmg
 *.msi
+
+# 用户下载的 LibreHardwareMonitorLib 源码（未入库）
+/LibreHardwareMonitorLib/

@@ -91,6 +91,11 @@ export function getPlugins(): Promise<PluginView[]> {
   return invoke<PluginView[]>('get_plugins')
 }
 
+/// 查询插件加载阶段收集到的错误信息（DLL 找到了但加载失败，如依赖缺失/ABI 不匹配）
+export function getPluginLoadErrors(): Promise<string[]> {
+  return invoke<string[]>('get_plugin_load_errors')
+}
+
 export function getMetricEnabled(): Promise<Record<string, boolean>> {
   return invoke<Record<string, boolean>>('get_metric_enabled')
 }
@@ -120,4 +125,9 @@ export function setAutostartEnabled(enabled: boolean): Promise<void> {
 // ---- 应用信息 ----
 export function getAppInfo(): Promise<AppInfo> {
   return invoke<AppInfo>('get_app_info')
+}
+
+// ---- 打开用户配置目录 ----
+export function openConfigDir(): Promise<void> {
+  return invoke<void>('open_config_dir')
 }

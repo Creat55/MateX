@@ -8,8 +8,8 @@
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "setup:plugins:dev": "cargo build -p nvml_plugin -p sysinfo_plugin && node scripts/copy-plugins.mjs debug",
-    "setup:plugins:release": "cargo build -p nvml_plugin -p sysinfo_plugin --release && node scripts/copy-plugins.mjs release",
+    "setup:plugins:dev": "cargo build -p nvml_plugin -p sysinfo_plugin -p amdgpu_plugin && node scripts/copy-plugins.mjs debug",
+    "setup:plugins:release": "cargo build -p nvml_plugin -p sysinfo_plugin -p amdgpu_plugin --release && node scripts/copy-plugins.mjs release",
     "predev": "pnpm setup:plugins:dev",
     "prebuild": "pnpm setup:plugins:release"
   },

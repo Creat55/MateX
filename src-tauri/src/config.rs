@@ -1,5 +1,6 @@
-use std::{collections::HashMap, fs, path::PathBuf, sync::Mutex};
+use std::{fs, path::PathBuf, sync::Mutex};
 
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Result};
 
@@ -111,7 +112,11 @@ impl DisplayState {
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct MetricEnabledState {
-    pub metrics: HashMap<String, bool>,
+    /// metric 开关 + 渲染顺序。
+    /// 使用 IndexMap 而非 HashMap：key 的插入顺序即渲染顺序（从左到右），
+    /// 不再需要单独的 metric_order 字段。
+    /// 前端保存时需按"已启用项（用户排序）→ 未启用项"的顺序构建此对象。
+    pub metrics: IndexMap<String, bool>,
 }
 impl MetricEnabledState {
     pub fn to_metric_key(escaped_plugin: &str, escaped_metric: &str) -> String {
@@ -132,11 +137,28 @@ struct PersistenceState {
 
 // --------------- 操作函数----------------- //
 // 获取配置文件存放路径（自动适配 Win/Mac/Linux 系统的标准配置文件夹）
-fn get_config_path(app: &AppHandle) -> Result<PathBuf> {
+pub fn get_config_path(app: &AppHandle) -> Result<PathBuf> {
     let mut path = app.path().app_config_dir()?;
     fs::create_dir_all(&path)?; // 确保目录存在
     path.push("settings.json");
     Ok(path)
+}
+
+/// 旧配置文件的中间结构（仅用于迁移）。
+/// 旧版 metrics 是 HashMap（无序），另带 metric_order 数组指定渲染顺序。
+/// 新版 metrics 直接用 IndexMap，key 顺序即渲染顺序，metric_order 已废弃。
+#[derive(Deserialize)]
+struct LegacyMetricState {
+    #[serde(default)]
+    metrics: std::collections::HashMap<String, bool>,
+    #[serde(default)]
+    metric_order: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct LegacyPersistenceState {
+    display: DisplayState,
+    metric: LegacyMetricState,
 }
 
 // 从磁盘加载配置（如果不存在则返回 Default）
@@ -144,10 +166,30 @@ pub fn load_settings(app: &AppHandle) -> (DisplayState, MetricEnabledState) {
     let load_task = || -> Option<(DisplayState, MetricEnabledState)> {
         let path = get_config_path(app).ok()?;
         let content = fs::read_to_string(&path).ok()?;
-        let settings = serde_json::from_str::<PersistenceState>(&content).ok()?;
-        Some((settings.display, settings.metric))
+
+        // 1. 先尝试新格式解析
+        if let Ok(settings) = serde_json::from_str::<PersistenceState>(&content) {
+            return Some((settings.display, settings.metric));
+        }
+
+        // 2. 旧格式迁移：读出 HashMap + metric_order，按 metric_order 重排为 IndexMap
+        let legacy = serde_json::from_str::<LegacyPersistenceState>(&content).ok()?;
+        let mut ordered = IndexMap::new();
+        // 先按 metric_order 顺序插入（这些是用户排过序的已启用项）
+        for key in &legacy.metric.metric_order {
+            if let Some(&enabled) = legacy.metric.metrics.get(key) {
+                ordered.insert(key.clone(), enabled);
+            }
+        }
+        // 再插入未在 metric_order 中的剩余项（保持 HashMap 迭代顺序）
+        for (key, enabled) in &legacy.metric.metrics {
+            if !ordered.contains_key(key) {
+                ordered.insert(key.clone(), *enabled);
+            }
+        }
+        Some((legacy.display, MetricEnabledState { metrics: ordered }))
     };
-    // 文件不存在或解析失败，返回三个状态的默认值
+    // 文件不存在或解析失败，返回默认值
     load_task().unwrap_or_else(|| (DisplayState::default(), MetricEnabledState::default()))
 }
 

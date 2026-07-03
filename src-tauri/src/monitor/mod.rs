@@ -94,6 +94,15 @@ pub fn init_taskbar_monitor(app: &AppHandle, monitor: Arc<plugin_manager::Plugin
         save_settings_to_disk(app)?;
     }
 
+    // 3. 根据当前 metric_state 初始化每个插件的 mask 缓存 + 渲染顺序索引
+    //    采集线程直接读 mask / order_index，不再每秒查 HashMap
+    {
+        let metric_state = app.state::<Mutex<MetricEnabledState>>();
+        let guard = metric_state.lock().unwrap();
+        monitor.update_masks(&guard.metrics);
+        monitor.update_order(&guard.metrics);
+    }
+
     unsafe {
         // ---- Win32 窗口创建 ----
         let hmodule = GetModuleHandleW(None)?;
@@ -145,13 +154,12 @@ pub fn init_taskbar_monitor(app: &AppHandle, monitor: Arc<plugin_manager::Plugin
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(app_state) as isize); //把 AppState放进WndProc
 
         // ---- 启动数据采集线程 ----
-        //    每次 collect 前从 managed state 取最新开关快照，
-        //    这样前端 set_metric_enabled 后最多 1 秒内生效。
+        //    直接用插件缓存的 mask 采集，不读 metric_enabled state。
+        //    mask 由 set_metric_enabled 命令或启动时 init_taskbar_monitor 写入。
         //    采集完成后 PostMessage(WM_NEW_DATA) 主动通知窗口重绘——
         //    不再等下个 WM_TIMER，反应更快且只在数据变化时重绘（减少闪烁）。
         let monitor_data_bg = monitor_data.clone();
         let running_bg = running.clone();
-        let app_handle_bg = app.clone();
         let monitor_bg = monitor.clone();
 
         std::thread::spawn(move || {
@@ -159,12 +167,8 @@ pub fn init_taskbar_monitor(app: &AppHandle, monitor: Arc<plugin_manager::Plugin
             let mut next_tick = Instant::now();
 
             while running_bg.load(Ordering::Relaxed) {
-                let metric_enable = {
-                    let state = app_handle_bg.state::<Mutex<MetricEnabledState>>();
-                    let guard = state.lock().unwrap();
-                    guard.metrics.clone()
-                };
-                let items = monitor_bg.collect(&metric_enable);
+                // 直接用插件缓存的 mask，不读取 metric_enabled state（mask 由 set_metric_enabled 命令更新）
+                let items = monitor_bg.collect();
                 {
                     let mut data_guard = monitor_data_bg.lock().unwrap();
                     *data_guard = items;

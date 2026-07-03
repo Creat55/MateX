@@ -3,7 +3,8 @@ members = [
     "src-tauri",
     "monitor_plugin_abi",
     "nvml_plugin",
-    "sysinfo_plugin"
+    "sysinfo_plugin",
+    "amdgpu_plugin"
 ]
 resolver = "2"
 

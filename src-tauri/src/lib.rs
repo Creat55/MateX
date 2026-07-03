@@ -4,7 +4,6 @@ pub mod monitor;
 
 mod tray;
 
-use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use tauri::{Manager, State, WindowEvent};
@@ -58,8 +57,8 @@ fn get_plugins(
             .iter()
             .map(|m| {
                 let key = MetricEnabledState::to_metric_key(&plugin.info.id, &m.id);
-                let enabled = metric_enable_state.metrics.get(&key).unwrap();
-                MetricView { id: m.id.clone(), name: m.name.clone(), description: m.description.clone(), enabled: enabled.clone() }
+                let enabled = metric_enable_state.metrics.get(&key).copied().unwrap_or(false);
+                MetricView { id: m.id.clone(), name: m.name.clone(), description: m.description.clone(), enabled }
             })
             .collect();
         plugin_vec.push(PluginView {
@@ -74,22 +73,32 @@ fn get_plugins(
     Ok(plugin_vec)
 }
 
-/// 整体读 metric 开关（备用，前端一般用 get_plugins 一次性拿）
+/// 返回插件加载阶段收集到的错误信息（供前端弹窗展示）
+/// 用主动 invoke 查询，避免依赖事件监听时序（setup 阶段 emit 时前端可能还没注册 listener）
 #[tauri::command]
-fn get_metric_enabled(metric_state: State<'_, Mutex<MetricEnabledState>>) -> Result<HashMap<String, bool>, AppError> {
-    let metric_enable_state = &*metric_state.lock().unwrap();
-    Ok(metric_enable_state.metrics.clone())
+fn get_plugin_load_errors(plugin_manager: State<'_, Arc<PluginManager>>) -> Vec<String> {
+    plugin_manager.load_errors().clone()
 }
 
-/// 前端提交全部修改：整体替换 metrics map，落盘，返回成功
+/// 整体读 metric 开关（含渲染顺序——key 的顺序即渲染顺序）
+#[tauri::command]
+fn get_metric_enabled(metric_state: State<'_, Mutex<MetricEnabledState>>) -> Result<indexmap::IndexMap<String, bool>, AppError> {
+    Ok(metric_state.lock().unwrap().metrics.clone())
+}
+
+/// 前端提交全部修改：整体替换 metrics（含顺序），重算 mask + order_index，落盘
 #[tauri::command]
 fn set_metric_enabled(
     app: tauri::AppHandle,
     metric_state: State<'_, Mutex<MetricEnabledState>>,
-    metrics: HashMap<String, bool>,
+    plugin_manager: State<'_, Arc<PluginManager>>,
+    metrics: indexmap::IndexMap<String, bool>,
 ) -> Result<(), AppError> {
     let mut state = metric_state.lock().unwrap();
     state.metrics = metrics;
+    // 根据新数据重算所有插件的 mask + 渲染顺序索引（采集线程下次 tick 即生效）
+    plugin_manager.update_masks(&state.metrics);
+    plugin_manager.update_order(&state.metrics);
     drop(state);
     save_settings_to_disk(&app)?;
     Ok(())
@@ -200,6 +209,24 @@ fn get_app_info(app: tauri::AppHandle) -> AppInfo {
     }
 }
 
+/// 在资源管理器中打开用户配置文件 settings.json 所在目录。
+///
+/// 选择在 Rust 端用 explorer.exe 起子进程，而不是走 tauri_plugin_opener 的前端 API，
+/// 原因：opener 的 `open_path` / `reveal_item_in_dir` 命令都需要在 capabilities 里
+/// 显式授权，且调用链经过 IPC 比较绕；直接在 Rust 端 spawn 进程更简单、零额外权限。
+#[tauri::command]
+fn open_config_dir(app: tauri::AppHandle) -> Result<(), AppError> {
+    let config_path = crate::config::get_config_path(&app)?;
+    let dir = config_path
+        .parent()
+        .ok_or_else(|| AppError::BusinessLogic("无法获取配置目录".into()))?;
+    std::process::Command::new("explorer.exe")
+        .arg(dir)
+        .spawn()
+        .map_err(|e| AppError::BusinessLogic(format!("打开目录失败: {}", e)))?;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -260,13 +287,15 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             greet,
             get_plugins,
+            get_plugin_load_errors,
             get_metric_enabled,
             set_metric_enabled,
             get_display_state,
             set_display_state,
             get_autostart_enabled,
             set_autostart_enabled,
-            get_app_info
+            get_app_info,
+            open_config_dir
         ])
         .run(tauri::generate_context!())
         .unwrap();

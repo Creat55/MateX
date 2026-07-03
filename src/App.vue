@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, defineComponent, h, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   NConfigProvider,
@@ -10,11 +10,14 @@ import {
   NLayoutContent,
   NMenu,
   NButton,
+  NScrollbar,
   darkTheme,
+  useDialog,
   type MenuOption,
 } from 'naive-ui'
-import { h } from 'vue'
+import { listen } from '@tauri-apps/api/event'
 import { useThemeStore } from '@/stores/theme'
+import { getPluginLoadErrors } from '@/api'
 
 const themeStore = useThemeStore()
 const route = useRoute()
@@ -43,12 +46,64 @@ const activeKey = computed(() => route.path)
 function handleMenuSelect(key: string) {
   router.push(key)
 }
+
+// ============================================================
+//  全局事件监听组件（必须放在 NDialogProvider 内部才能用 useDialog）
+//  - 主动 invoke 查询插件加载错误（避免 setup 阶段 emit 时前端还没注册 listener）
+//  - 同时监听 plugin-load-error 事件作为补充
+//  - 用弹窗展示错误，方便用户看到根因
+// ============================================================
+const GlobalEventListener = defineComponent({
+  name: 'GlobalEventListener',
+  setup() {
+    const dialog = useDialog()
+    let unlisten: (() => void) | null = null
+    const shown = ref(false) // 避免重复弹窗
+
+    function showErrors(errors: string[]) {
+      if (errors.length === 0 || shown.value) return
+      shown.value = true
+      dialog.error({
+        title: `插件加载失败（${errors.length} 项）`,
+        content: () =>
+          h(
+            NScrollbar,
+            { style: 'max-height: 50vh; white-space: pre-wrap; word-break: break-all;' },
+            () => errors.map((e, i) => h('div', { style: 'margin-bottom: 8px;' }, `${i + 1}. ${e}`)),
+          ),
+        positiveText: '确定',
+        style: { width: '720px' },
+        onClose: () => { shown.value = false },
+        onPositiveClick: () => { shown.value = false },
+      })
+    }
+
+    onMounted(async () => {
+      // 主动查询（可靠，不依赖事件时序）
+      try {
+        const errors = await getPluginLoadErrors()
+        showErrors(errors)
+      } catch {
+        // 命令未注册或后端未就绪，忽略
+      }
+      // 监听后续事件（如热重载后重新 emit）
+      unlisten = await listen<string[]>('plugin-load-error', (event) => {
+        if (event.payload && event.payload.length > 0) {
+          showErrors(event.payload)
+        }
+      })
+    })
+    onUnmounted(() => unlisten?.())
+    return () => null // 不渲染任何内容
+  },
+})
 </script>
 
 <template>
   <NConfigProvider :theme="theme">
     <NMessageProvider>
       <NDialogProvider>
+        <GlobalEventListener />
         <NLayout has-sider class="h-screen">
           <NLayoutSider
             bordered
@@ -93,8 +148,32 @@ html, body, #app {
     Arial, "Microsoft YaHei", sans-serif;
 }
 
+/*
+ * body 背景色由 CSS 直接控制（不依赖 naive-ui 的 JS 主题切换），
+ * 避免 webview 默认白底在主题切换瞬间闪过。
+ * 颜色值与 naive-ui 的 baseColor 对齐。
+ */
+body {
+  background-color: #fff;
+  transition: background-color 0.2s ease;
+}
+.dark body {
+  background-color: #101014;
+}
+
 /* unocss 的 dark preset 用 .dark 类切换 */
 .dark {
   color-scheme: dark;
+}
+
+/*
+ * 主题切换防闪烁：切换瞬间给 <html> 加 .theme-transitioning 类，
+ * 该类下所有元素的 transition 全部禁用，让颜色变化是瞬时的。
+ * 下一帧由 JS 移除此类，恢复正常过渡动画。
+ */
+.theme-transitioning *,
+.theme-transitioning *::before,
+.theme-transitioning *::after {
+  transition: none !important;
 }
 </style>

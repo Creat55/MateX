@@ -2,20 +2,27 @@
 import { onMounted, ref } from 'vue'
 import {
   NCard,
-  NCheckbox,
+  NSwitch,
   NSpin,
-  NDescriptions,
-  NDescriptionsItem,
+  NButton,
+  NSpace,
   NTag,
   useMessage,
 } from 'naive-ui'
-import { getAppInfo, getAutostartEnabled, setAutostartEnabled, type AppInfo } from '@/api'
+import {
+  getAppInfo,
+  getAutostartEnabled,
+  setAutostartEnabled,
+  openConfigDir,
+  type AppInfo,
+} from '@/api'
 
 const message = useMessage()
 const info = ref<AppInfo | null>(null)
 const loading = ref(false)
 const autostart = ref(false)
 const autostartSaving = ref(false)
+const openingDir = ref(false)
 
 onMounted(async () => {
   loading.value = true
@@ -43,15 +50,29 @@ async function handleAutostartChange(v: boolean) {
     autostartSaving.value = false
   }
 }
+
+async function handleOpenConfigDir() {
+  openingDir.value = true
+  try {
+    await openConfigDir()
+    message.success('已打开配置目录')
+  } catch (e) {
+    message.error(`打开失败：${e}`)
+  } finally {
+    openingDir.value = false
+  }
+}
 </script>
 
 <template>
   <div class="flex flex-col h-full">
-    <!-- 顶部标题 + 操作区（与其它页一致） -->
+    <!-- 顶部标题区（与其它页保持一致） -->
     <div class="flex-between mb-4">
       <div>
         <h2 class="text-xl font-medium m-0">关于</h2>
-        <p class="text-sm text-[var(--n-text-color-3)] mt-1 mb-0">应用信息与启动设置</p>
+        <p class="text-sm text-[var(--n-text-color-3)] mt-1 mb-0">
+          应用信息与偏好设置
+        </p>
       </div>
     </div>
 
@@ -60,63 +81,68 @@ async function handleAutostartChange(v: boolean) {
       <NSpin :show="loading">
         <div class="max-w-2xl flex flex-col gap-4">
           <!-- ==================== 应用信息 ==================== -->
-          <NCard size="small" class="card-shadow">
+          <NCard size="small" class="card-shadow" :content-style="{ padding: '24px' }">
             <div class="hero">
-              <div class="hero-logo">📊</div>
+              <img src="/icon.png" alt="MateX" class="hero-logo" />
               <div class="hero-text">
                 <div class="hero-title">
-                  <span class="text-lg font-semibold">{{ info?.name ?? 'MateX' }}</span>
+                  <span class="hero-name">{{ info?.name ?? 'MateX' }}</span>
                   <NTag size="small" :bordered="false" type="info" round>
                     v{{ info?.version ?? '...' }}
                   </NTag>
                 </div>
-                <p class="hero-desc">{{ info?.description ?? '任务栏系统监控' }}</p>
+                <p class="hero-desc">
+                  {{ info?.description ?? '轻巧的任务栏系统监控' }}
+                </p>
+                <div v-if="info?.authors" class="hero-author">
+                  作者 · {{ info.authors }}
+                </div>
               </div>
             </div>
-
-            <NDescriptions label-placement="left" :column="1" bordered size="small" class="mt-4">
-              <NDescriptionsItem label="版本">
-                v{{ info?.version ?? '-' }}
-              </NDescriptionsItem>
-              <NDescriptionsItem label="作者">
-                {{ info?.authors ?? '-' }}
-              </NDescriptionsItem>
-              <NDescriptionsItem label="标识符">
-                <code class="identifier">{{ info?.identifier ?? '-' }}</code>
-              </NDescriptionsItem>
-            </NDescriptions>
           </NCard>
 
-          <!-- ==================== 启动设置 ==================== -->
-          <NCard title="启动设置" size="small" class="card-shadow">
-            <div class="autostart-row">
-              <div class="autostart-info">
-                <div class="autostart-title">开机自动启动</div>
-                <div class="autostart-desc">登录系统时自动启动 MateX</div>
+          <!-- ==================== 偏好设置 ==================== -->
+          <NCard title="偏好设置" size="small" class="card-shadow">
+            <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-title">开机自动启动</div>
+                <div class="setting-desc">登录系统时自动启动 MateX</div>
               </div>
-              <NCheckbox
-                :checked="autostart"
-                :disabled="autostartSaving || loading"
-                size="large"
-                @update:checked="handleAutostartChange"
+              <NSwitch
+                :value="autostart"
+                :loading="autostartSaving"
+                :disabled="loading"
+                @update:value="handleAutostartChange"
+              />
+            </div>
+          </NCard>
+
+          <!-- ==================== 配置文件 ==================== -->
+          <NCard title="配置文件" size="small" class="card-shadow">
+            <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-title">用户配置目录</div>
+                <div class="setting-desc">
+                  打开资源管理器并定位到 settings.json 所在目录，可手动备份或编辑配置
+                </div>
+              </div>
+              <NButton
+                type="primary"
+                ghost
+                :loading="openingDir"
+                @click="handleOpenConfigDir"
               >
-                {{ autostart ? '已启用' : '已关闭' }}
-              </NCheckbox>
+                打开目录
+              </NButton>
             </div>
           </NCard>
 
-          <!-- ==================== 技术栈 ==================== -->
-          <NCard title="技术栈" size="small" class="card-shadow">
-            <div class="flex flex-wrap gap-2">
-              <NTag size="small" :bordered="false" type="primary">Tauri 2</NTag>
-              <NTag size="small" :bordered="false" type="info">Rust</NTag>
-              <NTag size="small" :bordered="false" type="success">Vue 3</NTag>
-              <NTag size="small" :bordered="false" type="warning">naive-ui</NTag>
-              <NTag size="small" :bordered="false">Win32</NTag>
-              <NTag size="small" :bordered="false">GDI</NTag>
-              <NTag size="small" :bordered="false">UIA</NTag>
-            </div>
-          </NCard>
+          <!-- ==================== 页脚 ==================== -->
+          <div class="footer-text">
+            <NSpace align="center" justify="center" size="small">
+              <span>使用 Tauri · Rust · Vue 构建</span>
+            </NSpace>
+          </div>
         </div>
       </NSpin>
     </div>
@@ -127,47 +153,72 @@ async function handleAutostartChange(v: boolean) {
 .hero {
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 20px;
 }
 .hero-logo {
-  font-size: 40px;
-  line-height: 1;
+  width: 72px;
+  height: 72px;
   flex-shrink: 0;
+  border-radius: 14px;
+  object-fit: contain;
+  /* 微妙的阴影让 logo 在浅色/深色背景下都突出 */
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
+}
+.hero-text {
+  flex: 1;
+  min-width: 0;
 }
 .hero-title {
   display: flex;
   align-items: center;
   gap: 10px;
+  flex-wrap: wrap;
+}
+.hero-name {
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: 0.2px;
 }
 .hero-desc {
-  margin: 4px 0 0 0;
+  margin: 6px 0 0 0;
   font-size: 13px;
   color: var(--n-text-color-3);
+  line-height: 1.5;
 }
-.identifier {
-  font-size: 11px;
-  background: var(--n-color-hover);
-  padding: 2px 6px;
-  border-radius: 3px;
-  font-family: 'Consolas', 'Courier New', monospace;
+.hero-author {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--n-text-color-3);
+  opacity: 0.8;
 }
-.autostart-row {
+
+.setting-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
   padding: 4px 0;
 }
-.autostart-info {
+.setting-info {
   flex: 1;
+  min-width: 0;
 }
-.autostart-title {
+.setting-title {
   font-size: 14px;
   font-weight: 500;
 }
-.autostart-desc {
+.setting-desc {
   font-size: 12px;
   color: var(--n-text-color-3);
   margin-top: 4px;
+  line-height: 1.5;
+}
+
+.footer-text {
+  text-align: center;
+  font-size: 12px;
+  color: var(--n-text-color-3);
+  opacity: 0.7;
+  padding: 8px 0 4px;
 }
 </style>

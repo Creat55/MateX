@@ -1,0 +1,15 @@
+[package]
+name = "amdgpu_plugin"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+monitor_plugin_abi = { path = "../monitor_plugin_abi" }
+libloading = "0.8"
+
+[lib]
+crate-type = ["cdylib"]
+
+[profile.release]
+lto = true
+strip = true
