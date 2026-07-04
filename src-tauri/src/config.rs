@@ -4,11 +4,6 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Result};
 
-#[derive(Debug, Serialize, Deserialize, Default, Clone)]
-pub struct PathState {
-    data_dir: PathBuf,
-}
-
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct DisplayState {
@@ -114,7 +109,6 @@ impl DisplayState {
 pub struct MetricEnabledState {
     /// metric 开关 + 渲染顺序。
     /// 使用 IndexMap 而非 HashMap：key 的插入顺序即渲染顺序（从左到右），
-    /// 不再需要单独的 metric_order 字段。
     /// 前端保存时需按"已启用项（用户排序）→ 未启用项"的顺序构建此对象。
     pub metrics: IndexMap<String, bool>,
 }
@@ -181,9 +175,10 @@ struct LegacyPersistenceState {
     display: DisplayState,
     metric: LegacyMetricState,
     #[serde(default)]
-    plugin_configs: PluginConfigs,
-    #[serde(default)]
+    #[allow(dead_code)]
     plugin_alignments: PluginAlignments,
+    #[serde(default)]
+    plugin_configs: PluginConfigs,
 }
 
 // 从磁盘加载配置（如果不存在则返回 Default）
@@ -212,22 +207,11 @@ pub fn load_settings(app: &AppHandle) -> (DisplayState, MetricEnabledState, Plug
                 ordered.insert(key.clone(), *enabled);
             }
         }
-        Some((
-            legacy.display,
-            MetricEnabledState { metrics: ordered },
-            legacy.plugin_configs,
-            PluginAlignments::default(),
-        ))
+        Some((legacy.display, MetricEnabledState { metrics: ordered }, legacy.plugin_configs, PluginAlignments::default()))
     };
     // 文件不存在或解析失败，返回默认值
-    load_task().unwrap_or_else(|| {
-        (
-            DisplayState::default(),
-            MetricEnabledState::default(),
-            PluginConfigs::default(),
-            PluginAlignments::default(),
-        )
-    })
+    load_task()
+        .unwrap_or_else(|| (DisplayState::default(), MetricEnabledState::default(), PluginConfigs::default(), PluginAlignments::default()))
 }
 
 // 把内存中的 Tauri State 保存回磁盘
@@ -235,24 +219,11 @@ pub fn save_settings_to_disk(app: &AppHandle) -> Result<()> {
     // 1. 同时锁定状态，获取当前的数据快照
     let display_state = app.state::<Mutex<DisplayState>>().lock().unwrap().clone();
     let metric_state = app.state::<Mutex<MetricEnabledState>>().lock().unwrap().clone();
-    let plugin_configs = app
-        .state::<Mutex<PluginConfigs>>()
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-    let plugin_alignments = app
-        .state::<Mutex<PluginAlignments>>()
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
+    let plugin_configs = app.state::<Mutex<PluginConfigs>>().lock().map(|g| g.clone()).unwrap_or_default();
+    let plugin_alignments = app.state::<Mutex<PluginAlignments>>().lock().map(|g| g.clone()).unwrap_or_default();
 
     // 2. 组装成 DiskSettings
-    let settings = PersistenceState {
-        display: display_state,
-        metric: metric_state,
-        plugin_configs,
-        plugin_alignments,
-    };
+    let settings = PersistenceState { display: display_state, metric: metric_state, plugin_configs, plugin_alignments };
 
     // 3. 序列化并写入文件 (这里用了 pretty，让 JSON 格式化带缩进，便于排查问题)
     let path = get_config_path(app)?;

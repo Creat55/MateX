@@ -4,7 +4,7 @@ import {
   getPlugins,
   getPluginConfigs,
   setPluginConfig,
-  type PluginView,
+  type SafePluginInfo,
 } from '@/api'
 
 /**
@@ -20,7 +20,7 @@ import {
  *     → setValue 返回成功/失败，由组件层负责提示
  */
 export const usePluginConfigStore = defineStore('pluginConfig', () => {
-  const plugins = ref<PluginView[]>([])
+  const plugins = ref<SafePluginInfo[]>([])
   const configs = ref<Record<string, Record<string, string>>>({})
   const loading = ref(false)
   const saving = ref(false)

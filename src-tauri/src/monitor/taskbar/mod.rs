@@ -1,5 +1,5 @@
 // =====================================================================
-//  taskbar.rs
+//  taskbar/mod.rs
 //  ---------------------------------------------------------------------
 //  把"角色窗口"伪装成任务栏的一部分。
 //
@@ -44,6 +44,7 @@ mod win11;
 
 use std::sync::{Mutex, OnceLock, RwLock};
 
+use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
@@ -543,17 +544,18 @@ pub unsafe fn create_taskbar_window(hinstance: HINSTANCE, column_count: usize) -
     let p = params();
 
     // 优先用任务栏真实位置；找不到则 fallback
-    // 同时保留 taskbar_hwnd 用于 Owner 绑定（见下文 CreateWindowExW）
-    let (x, y, window_width, window_height, owner_hwnd) = if let Some((taskbar_hwnd, taskbar_rect)) = find_taskbar_and_rect() {
+    // ⚠ 不再绑定 Owner：认 Shell_TrayWnd 做 Owner 会干扰系统任务栏的 Z 序管理，
+    //   配合 SetWindowPos(HWND_TOPMOST) 会导致 Explorer 任务栏崩溃重启。
+    //   改为完全独立的 topmost 窗口，仅用位置计算对齐任务栏，不建立任何窗口关系。
+    let (x, y, window_width, window_height) = if let Some((taskbar_hwnd, taskbar_rect)) = find_taskbar_and_rect() {
         let taskbar_height = taskbar_rect.bottom - taskbar_rect.top;
         let edge = get_taskbar_edge(taskbar_hwnd, &taskbar_rect);
         let window_width = compute_window_width(Some(taskbar_hwnd), column_count);
         let window_height = taskbar_height - p.window_height_offset;
         let (x, y) = compute_position(taskbar_hwnd, &taskbar_rect, edge, window_width, window_height);
-        (x, y, window_width, window_height, taskbar_hwnd)
+        (x, y, window_width, window_height)
     } else {
-        let (x, y, window_width, window_height) = get_fallback_position(column_count);
-        (x, y, window_width, window_height, HWND::default())
+        get_fallback_position(column_count)
     };
 
     // ---- CreateWindowExW 参数解释 ----
@@ -564,19 +566,17 @@ pub unsafe fn create_taskbar_window(hinstance: HINSTANCE, column_count: usize) -
     //   WS_EX_TRANSPARENT  → 鼠标穿透，避免 UI 线程被 WM_NCHITTEST/WM_SETCURSOR
     //                        询问阻塞导致光标变 Loading 转圈（纯视觉 Overlay 不需要鼠标）
     //
-    //   ⚠ 不再使用 WS_EX_TOPMOST：改用 Owner 机制（见下）自动同步 Z 序。
+    //   ⚠ 不使用 WS_EX_TOPMOST：会让窗口进入 topmost 频段，暴力压住所有非 topmost 窗口，
+    //     连系统右键菜单都被压在下面，且与系统任务栏竞争 topmost 链会导致 Explorer 崩溃。
+    //     Z 序由 reposition_window 中的"精准插队"保证：插到 Shell_TrayWnd 的上一格。
     //
     // 窗口样式：
-    //   WS_POPUP         → 独立窗口（无父窗口、无标题栏）
+    //   WS_POPUP         → 独立窗口（无父窗口、无标题栏、无 Owner）
     //   WS_VISIBLE       → 立即可见
     //
-    // ★ Owner 机制（魔法绑定）：
-    //   对于 WS_POPUP 窗口，CreateWindowExW 的 hWndParent 参数被系统识别为
-    //   Owner（所有者）而非 Parent（父窗口）。认 Shell_TrayWnd 做大哥后：
-    //     1) Z 序自动同步：本窗口永远在任务栏正上方，但任务栏右键菜单会盖在上面
-    //     2) 隐藏自动同步：任务栏自动隐藏时本窗口瞬间跟着隐藏（无 500ms 延迟）
-    //     3) 坐标独立：依然是 POPUP，布局计算不受 XAML 影响
-    //   找不到 Shell_TrayWnd 时传 HWND::default() 表示无 Owner（fallback）。
+    // ★ hWndParent 传 NULL（HWND::default()）：
+    //   完全独立窗口，不与系统任务栏建立任何窗口关系（无 Owner）。
+    //   之前的 Owner 方案 + TOPMOST 会导致 Explorer 任务栏崩溃重启。
     //
     // 菜单：HMENU::default() 表示"无菜单"
     let hwnd = CreateWindowExW(
@@ -588,7 +588,7 @@ pub unsafe fn create_taskbar_window(hinstance: HINSTANCE, column_count: usize) -
         y,
         window_width,
         window_height,
-        owner_hwnd,
+        HWND::default(), // 无 Owner，完全独立
         HMENU::default(),
         hinstance,
         None,
@@ -600,6 +600,10 @@ pub unsafe fn create_taskbar_window(hinstance: HINSTANCE, column_count: usize) -
 
     // 设置透明色键：窗口上 RGB(0,0,0) 的像素变为透明
     let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0x00000000), 0, LWA_COLORKEY);
+
+    // 初始 Z 序：精准插队到 Shell_TrayWnd 上面（不用 HWND_TOPMOST，避免干扰系统）
+    let insert_after = compute_taskbar_insert_after();
+    let _ = SetWindowPos(hwnd, insert_after, x, y, window_width, window_height, SWP_NOACTIVATE);
 
     Ok(hwnd)
 }
@@ -668,18 +672,70 @@ pub unsafe fn reposition_window(hwnd: HWND, column_count: usize) -> bool {
     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
     if !need_update {
-        // 位置没变：不做任何事。
-        // Z 序由 Owner 机制自动维护（认 Shell_TrayWnd 做大哥后，本窗口永远在
-        // 任务栏正上方，但右键菜单会盖在上面），无需手动 SetWindowPos。
+        // 位置没变：检测 Z 序是否已正确，只有乱了才修复（避免每次都调 SetWindowPos 触发重绘闪烁）。
+        // 正确状态 = 本窗口紧挨在 Shell_TrayWnd 上面，
+        // 即 GetWindow(my_hwnd, GW_HWNDNEXT) == Shell_TrayWnd（本窗口下面一层就是任务栏）。
+        if is_zorder_correct(hwnd) {
+            return true;
+        }
+        // Z 序乱了：精准插队修复（插到 Shell_TrayWnd 的上一格）
+        let insert_after = compute_taskbar_insert_after();
+        let _ = SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
         return true;
     }
 
-    // 位置变了：设置位置 + 尺寸。
-    // 不再强制 Z 序（SWP_NOZORDER 保持当前 Z 序，由 Owner 机制管理）。
-    // hwndInsertAfter 传 HWND::default()（NULL）配合 SWP_NOZORDER 表示忽略 Z 序调整。
-    let _ = SetWindowPos(hwnd, HWND::default(), x, y, window_width, window_height, SWP_NOACTIVATE | SWP_NOZORDER);
+    // 位置变了：设置位置 + 尺寸 + Z 序（精准插队到任务栏上方）。
+    let insert_after = compute_taskbar_insert_after();
+    let _ = SetWindowPos(hwnd, insert_after, x, y, window_width, window_height, SWP_NOACTIVATE);
 
     true
+}
+
+/// 检测本窗口的 Z 序是否已正确：紧挨在 Shell_TrayWnd 上面。
+///
+/// 判定：GetWindow(my_hwnd, GW_HWNDNEXT) 返回 Z 序中本窗口下面一层的窗口，
+/// 如果它等于 Shell_TrayWnd，说明本窗口正好在任务栏正上方，Z 序正确。
+///
+/// 用于避免每次 500ms reposition 都调 SetWindowPos 修复 Z 序——
+/// Z 序没乱时跳过，防止无意义的重绘闪烁。
+fn is_zorder_correct(hwnd: HWND) -> bool {
+    unsafe {
+        let taskbar_hwnd = FindWindowW(w!("Shell_TrayWnd"), None);
+        if taskbar_hwnd.0 == 0 {
+            // 找不到任务栏：无法判定，保守返回 true（不修复，避免无意义操作）
+            return true;
+        }
+        // 本窗口下面一层应该正好是任务栏
+        let below = GetWindow(hwnd, GW_HWNDNEXT);
+        below == taskbar_hwnd
+    }
+}
+
+/// 计算 taskbar 窗口的 Z 序插入位置：紧挨在 Shell_TrayWnd 上面。
+///
+/// 原理：GetWindow(Shell_TrayWnd, GW_HWNDPREV) 返回 Z 序中紧挨在任务栏上面的窗口。
+/// - 若找到 → 把本窗口插到那个窗口的位置（Z 序上比任务栏高 1 层）
+/// - 若没找到（任务栏已是最高）→ 用 HWND_TOP 放到非 topmost 链顶部
+///
+/// 这样本窗口永远只比系统任务栏高 1 层：
+///   1) 不会被系统任务栏挡住
+///   2) 不会暴力压住所有顶层窗口（右键菜单等新弹出窗口会自然盖住本窗口）
+///   3) 不干扰系统 Z 序管理（不与系统任务栏竞争 topmost 链）
+fn compute_taskbar_insert_after() -> HWND {
+    unsafe {
+        let taskbar_hwnd = FindWindowW(w!("Shell_TrayWnd"), None);
+        if taskbar_hwnd.0 == 0 {
+            // 找不到任务栏：放非 topmost 链顶部（HWND_TOP）
+            return HWND_TOP;
+        }
+        // 取 Z 序中紧挨在任务栏上面的窗口
+        let prev = GetWindow(taskbar_hwnd, GW_HWNDPREV);
+        if prev.0 == 0 {
+            HWND_TOP
+        } else {
+            prev
+        }
+    }
 }
 
 /// 检测当前是否有全屏应用在前台运行。

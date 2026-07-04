@@ -1,5 +1,5 @@
 // =====================================================================
-//  monitor.rs
+//  plugin_manager/mod.rs
 //  ---------------------------------------------------------------------
 //  监控数据：自动发现插件 → 采集 → 泛型 MetricItem 列表 → 交付渲染。
 //
@@ -178,13 +178,3 @@ fn build_mask(plugin: &PluginHandle, metric_enabled: &IndexMap<String, bool>) ->
     }
     mask
 }
-
-// /// 数值 → 格式化文本。
-// /// 整数或 ≥1000 → 整数；其余 → 保留 1 位小数。
-// fn format_value(v: f64) -> String {
-//     if v.fract() == 0.0 || v.abs() >= 1000.0 {
-//         format!("{:.0}", v)
-//     } else {
-//         format!("{:.1}", v)
-//     }
-// }

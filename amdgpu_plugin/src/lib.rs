@@ -45,6 +45,9 @@ unsafe impl Send for CachedMetrics {}
 unsafe impl Sync for CachedMetrics {}
 
 struct CachedMetrics {
+    /// 宿主通过 as_ptr() 拿到的裸指针间接读取此 Vec，编译器看不到直接访问故报 dead_code。
+    /// 字段必须保留：保持 Vec 所有权，避免返回的裸指针悬空。
+    #[allow(dead_code)]
     metrics: Vec<MetricValue>,
 }
 

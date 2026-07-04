@@ -4,7 +4,7 @@ import {
   getPlugins,
   getMetricEnabled,
   setMetricEnabled,
-  type PluginView,
+  type SafePluginInfo,
 } from '@/api'
 
 /**
@@ -23,7 +23,7 @@ import {
  *   整体提交给后端 setMetric_enabled，一次调用同时更新开关 + 顺序。
  */
 export const useMetricStore = defineStore('metric', () => {
-  const plugins = ref<PluginView[]>([])
+  const plugins = ref<SafePluginInfo[]>([])
   const pending = ref<Record<string, boolean>>({})
   const orderPending = ref<string[]>([])
   const savedOrder = ref<string[]>([])

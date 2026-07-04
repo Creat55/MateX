@@ -16,7 +16,7 @@ import {
 } from 'naive-ui'
 import { usePluginConfigStore } from '@/stores/pluginConfig'
 import { getPluginAlignments, setPluginAlignment } from '@/api'
-import type { ConfigItemView } from '@/api'
+import type { SafeConfigItem } from '@/api'
 
 const store = usePluginConfigStore()
 const message = useMessage()
@@ -60,7 +60,7 @@ function draftKey(pluginId: string, key: string) {
   return `${pluginId}$${key}`
 }
 
-function getDraft(pluginId: string, item: ConfigItemView): string {
+function getDraft(pluginId: string, item: SafeConfigItem): string {
   const k = draftKey(pluginId, item.key)
   if (drafts[k] !== undefined) return drafts[k]
   return store.getValue(pluginId, item.key)
@@ -70,7 +70,7 @@ function setDraft(pluginId: string, key: string, value: string) {
   drafts[draftKey(pluginId, key)] = value
 }
 
-function selectOptions(item: ConfigItemView) {
+function selectOptions(item: SafeConfigItem) {
   return item.options.map((o) => ({ label: o, value: o }))
 }
 

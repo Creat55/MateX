@@ -1,16 +1,17 @@
 import { invoke } from '@tauri-apps/api/core'
 
-// ====== 类型定义（与后端 PluginView / MetricView 对齐） ======
-export interface MetricView {
+// ====== 类型定义（与后端 SafePluginInfo / SafeMetricInfo / SafeConfigItem 对齐） ======
+// 单人项目不搞前后端分离 View 层，前端直接消费后端 Safe* 结构。
+export interface SafeMetricInfo {
   id: string
   name: string
   description: string
   enabled: boolean
 }
 
-// v2 插件自定义配置项（与后端 ConfigItemView 对齐）
+// v2 插件自定义配置项
 // kind: 0=text, 1=number, 2=select
-export interface ConfigItemView {
+export interface SafeConfigItem {
   key: string
   label: string
   kind: number
@@ -19,15 +20,15 @@ export interface ConfigItemView {
   description: string
 }
 
-export interface PluginView {
+export interface SafePluginInfo {
   id: string
   name: string
   version: string
   author: string
   description: string
   abi_version: number
-  metrics: MetricView[]
-  config_items: ConfigItemView[]
+  metrics: SafeMetricInfo[]
+  config_items: SafeConfigItem[]
 }
 
 // ====== 类型定义（与后端 config.rs DisplayState 对齐） ======
@@ -100,8 +101,8 @@ export interface AppInfo {
 }
 
 // ====== API 封装 ======
-export function getPlugins(): Promise<PluginView[]> {
-  return invoke<PluginView[]>('get_plugins')
+export function getPlugins(): Promise<SafePluginInfo[]> {
+  return invoke<SafePluginInfo[]>('get_plugins')
 }
 
 // 读取所有 v2 插件已保存的配置（plugin_id → config_key → value）
@@ -124,7 +125,7 @@ export function setPluginAlignment(pluginId: string, alignLeft: boolean): Promis
   return invoke<void>('set_plugin_alignment', { pluginId, alignLeft })
 }
 
-/// 查询插件加载阶段收集到的错误信息（DLL 找到了但加载失败，如依赖缺失/ABI 不匹配）
+/** 查询插件加载阶段收集到的错误信息（DLL 找到了但加载失败，如依赖缺失/ABI 不匹配） */
 export function getPluginLoadErrors(): Promise<string[]> {
   return invoke<string[]>('get_plugin_load_errors')
 }

@@ -13,7 +13,7 @@ use monitor_plugin_abi::{
 use serde::Deserialize;
 use std::ffi::{CStr, CString, c_char};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 // ---------------------------------------------------------------------
 // 全局状态
@@ -296,20 +296,99 @@ fn try_fetch_async(city: &str) {
 
 /// 请求 wttr.in JSON API，失败返回 None
 /// 城市名会做 URL 编码以支持中文（如 "北京" → "%E5%8C%97%E4%BA%AC"）
-/// 超时设为 10 秒，避免后台线程卡死
+///
+/// 使用 Windows 系统自带的 WinHTTP API（winhttp.dll），不引入第三方 HTTP 库，
+/// 避免 ureq + tls 依赖让 DLL 体积增加 1.5MB。
+/// 超时设为 10 秒（连接/发送/接收各 10s），避免后台线程卡死。
 fn fetch_weather(city: &str) -> Option<WeatherCache> {
+    use windows::Win32::Networking::WinHttp::*;
+    use windows::core::PCWSTR;
+    use windows::core::w;
+
     let encoded = urlencoding::encode(city);
-    let url = format!("https://wttr.in/{}?format=j1&lang=zh", encoded);
-    match ureq::get(&url).timeout(Duration::from_secs(10)).call() {
-        Ok(resp) => match resp.into_json::<WttrResponse>() {
-            Ok(json) => Some(WeatherCache {
-                city: city.to_string(),
-                fetched_at: Instant::now(),
-                json,
-            }),
-            Err(_) => None,
-        },
-        Err(_) => None,
+    // URL: https://wttr.in/{city}?format=j1&lang=zh
+    let path = format!("/{}?format=j1&lang=zh", encoded);
+
+    // WinHTTP 需要宽字符串（UTF-16，以 \0 结尾）
+    let user_agent: Vec<u16> = "MatexWeather"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let host_wide: Vec<u16> = "wttr.in".encode_utf16().chain(std::iter::once(0)).collect();
+    let path_wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+
+    unsafe {
+        // 1. 创建 WinHTTP 会话（返回 HINTERNET = *mut c_void，NULL 表示失败）
+        let h_session = WinHttpOpen(
+            PCWSTR(user_agent.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if h_session.is_null() {
+            return None;
+        }
+        // 2. 设置超时：连接/发送/接收各 10 秒（resolve 用默认）
+        let _ = WinHttpSetTimeouts(h_session, 0, 10_000, 10_000, 10_000);
+        // 3. 连接服务器（端口 443 = HTTPS）
+        let h_connect = WinHttpConnect(h_session, PCWSTR(host_wide.as_ptr()), 443, 0);
+        if h_connect.is_null() {
+            return None;
+        }
+        // 4. 创建 HTTPS GET 请求
+        // WinHttpOpenRequest 第 5 参 = Referer（PCWSTR），第 6 参 = AcceptTypes（*const PCWSTR，以 NULL 结尾的指针数组）
+        // 传 PCWSTR::null() 和 std::ptr::null() 表示无 Referer、接受所有类型
+        let h_request = WinHttpOpenRequest(
+            h_connect,
+            w!("GET"),
+            PCWSTR(path_wide.as_ptr()),
+            w!("HTTP/1.1"),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE, // HTTPS
+        );
+        if h_request.is_null() {
+            return None;
+        }
+        // 5. 发送请求（返回 Result<()>，Err 表示失败）
+        if WinHttpSendRequest(h_request, None, None, 0, 0, 0).is_err() {
+            return None;
+        }
+        // 6. 接收响应（第 2 参是 *mut c_void，传 null_mut；返回 Result<()>）
+        if WinHttpReceiveResponse(h_request, std::ptr::null_mut()).is_err() {
+            return None;
+        }
+
+        // 7. 循环读取响应体
+        let mut body = Vec::<u8>::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let mut bytes_read: u32 = 0;
+            // WinHttpReadData 返回 Result<()>，Err 或 bytes_read == 0 表示读完
+            if WinHttpReadData(
+                h_request,
+                buf.as_mut_ptr() as *mut _,
+                buf.len() as u32,
+                &mut bytes_read,
+            )
+            .is_err()
+            {
+                break;
+            }
+            if bytes_read == 0 {
+                break;
+            }
+            body.extend_from_slice(&buf[..bytes_read as usize]);
+        }
+
+        // 8. 解析 JSON
+        let json: WttrResponse = serde_json::from_slice(&body).ok()?;
+        Some(WeatherCache {
+            city: city.to_string(),
+            fetched_at: Instant::now(),
+            json,
+        })
     }
 }
 
@@ -414,9 +493,9 @@ fn weekday_zh(w: chrono::Weekday) -> &'static str {
 /// wttr.in 官方把一天分为：早上(09-11) / 中午(12-17) / 傍晚(18-22) / 夜间(23-08)
 fn hour_to_period(hour: u32) -> &'static str {
     match hour {
-        9..=11 => "早上",
-        12..=17 => "中午",
-        18..=22 => "傍晚",
+        6..=11 => "上午",
+        12..=17 => "下午",
+        18..=20 => "傍晚",
         _ => "夜间",
     }
 }
@@ -465,7 +544,7 @@ struct CurrentCondition {
 }
 
 #[derive(Deserialize)]
-#[allow(non_snake_case)]
+#[allow(non_snake_case, dead_code)]
 struct WeatherDesc {
     value: String,
 }

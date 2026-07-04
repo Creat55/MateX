@@ -70,10 +70,9 @@ pub fn count_columns(slots: &[LayoutSlot]) -> usize {
                 if row != 0 {
                     // 半列留空，跳到下一列
                     cols += 1;
-                    row = 0;
                 }
                 cols += 1;
-                row = 0;
+                // Double 占整列后回到列首，row 保持 0
             }
         }
     }
@@ -135,7 +134,6 @@ pub fn build_metrics_grid(
                 if cur_row != 0 {
                     // 半列留空，跳到下一列
                     col += 1;
-                    cur_row = 0;
                 }
                 let x = offset_x + col * (cell_w + gap_x);
                 let y_top = offset_y;
@@ -145,7 +143,7 @@ pub fn build_metrics_grid(
                     bottom: Some(Rect { x, y: y_bot, w: cell_w, h: cell_h }),
                 });
                 col += 1;
-                cur_row = 0;
+                // Double 占整列后回到列首，cur_row 保持 0
             }
         }
     }

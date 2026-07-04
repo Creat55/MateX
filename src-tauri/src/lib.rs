@@ -22,13 +22,16 @@ const VK_LBUTTON: i32 = 0x01;
 use crate::config::{load_settings, save_settings_to_disk, DisplayState, MetricEnabledState, PluginAlignments, PluginConfigs};
 use crate::error::AppError;
 use crate::monitor::init_taskbar_monitor;
+use crate::monitor::plugin_manager::plugin::SafePluginInfo;
 use crate::monitor::plugin_manager::PluginManager;
-use crate::monitor::plugin_manager::plugin::SafeConfigItem;
 
-#[tauri::command]
-fn greet(name: &str) -> String {
-    format!("Hello, {}! You've been greeted from Rust!", name)
-}
+// =====================================================================
+//  Tauri Commands
+//  ---------------------------------------------------------------------
+//  本文件只放 Tauri command 入口 + 仅在本文件内使用的局部结构体。
+//  业务结构体集中放在 config.rs / plugin_manager/plugin.rs，避免散落。
+//  按功能分组：桌宠穿透 → 插件 → metric 开关 → v2 配置 → 对齐 → DisplayState → 自启 → 关于
+// =====================================================================
 
 // ===== 桌宠鼠标穿透：Rust 后台巡逻犬 + AABB 碰撞盒 =====
 //
@@ -44,8 +47,9 @@ fn greet(name: &str) -> String {
 //   - ScreenToClient：物理像素，相对窗口客户区左上角
 //   - 转换：逻辑 × scale_factor = 物理，两者对齐后做 AABB
 
-/// 前端上报的桌宠矩形（逻辑像素，相对 pet 窗口客户区）+ 拖拽标志
-/// 拖拽中禁止穿透切换，否则窗口会从鼠标下"滑走"
+/// 前端上报的桌宠矩形（逻辑像素，相对 pet 窗口客户区）+ 拖拽标志。
+/// 拖拽中禁止穿透切换，否则窗口会从鼠标下"滑走"。
+/// 仅在 lib.rs 内使用（update_pet_bounds 命令写、巡逻犬线程读），不外暴露。
 struct PetBounds(Mutex<(f64, f64, f64, f64, bool)>); // x, y, w, h, dragging
 
 #[tauri::command]
@@ -54,86 +58,26 @@ fn update_pet_bounds(x: f64, y: f64, width: f64, height: f64, dragging: bool, st
     *b = (x, y, width, height, dragging);
 }
 
-/// 前端友好的插件结构（含每个 metric 的开关快照 + v2 配置项定义）
-#[derive(serde::Serialize)]
-struct PluginView {
-    id: String,
-    name: String,
-    version: String,
-    author: String,
-    description: String,
-    abi_version: u32,
-    metrics: Vec<MetricView>,
-    /// v2 插件的配置项 schema（v1 插件为空数组）
-    config_items: Vec<ConfigItemView>,
-}
+// ===== 插件元信息 + metric 开关 =====
 
-#[derive(serde::Serialize)]
-struct MetricView {
-    id: String,
-    name: String,
-    description: String,
-    enabled: bool,
-}
-
-#[derive(serde::Serialize)]
-struct ConfigItemView {
-    key: String,
-    label: String,
-    kind: u32, // 0=text, 1=number, 2=select
-    default_value: String,
-    options: Vec<String>,
-    description: String,
-}
-
-impl From<&SafeConfigItem> for ConfigItemView {
-    fn from(c: &SafeConfigItem) -> Self {
-        Self {
-            key: c.key.clone(),
-            label: c.label.clone(),
-            kind: c.kind,
-            default_value: c.default_value.clone(),
-            options: c.options.clone(),
-            description: c.description.clone(),
-        }
-    }
-}
-
-/// 读取所有插件元信息，把 MetricEnabledState 的开关状态 join 进来
+/// 读取所有插件元信息，把 MetricEnabledState 的开关状态 join 进来。
+/// 直接复用 SafePluginInfo（已派生 Serialize），不再造额外的 View 层。
 #[tauri::command]
 fn get_plugins(
     plugin_manager: State<'_, Arc<PluginManager>>,
     metric_state: State<'_, Mutex<MetricEnabledState>>,
-) -> Result<Vec<PluginView>, AppError> {
+) -> Result<Vec<SafePluginInfo>, AppError> {
     let metric_enable_state = &*metric_state.lock().unwrap();
 
     let mut plugin_vec = Vec::new();
     for plugin in plugin_manager.all_plugins() {
-        let metrics = plugin
-            .metrics_info()
-            .iter()
-            .map(|m| {
-                let key = MetricEnabledState::to_metric_key(&plugin.info.id, &m.id);
-                let enabled = metric_enable_state.metrics.get(&key).copied().unwrap_or(false);
-                MetricView { id: m.id.clone(), name: m.name.clone(), description: m.description.clone(), enabled }
-            })
-            .collect();
-        let config_items: Vec<ConfigItemView> = plugin
-            .info
-            .config_items
-            .iter()
-            .map(ConfigItemView::from)
-            .collect();
-        plugin_vec.push(PluginView {
-            id: plugin.info.id.clone(),
-            name: plugin.info.name.clone(),
-            version: plugin.info.version.clone(),
-            author: plugin.info.author.clone(),
-            description: plugin.info.description.clone(),
-            abi_version: plugin.info.abi_version,
-            metrics,
-            config_items,
-        });
+        // 克隆元信息，把每个 metric 的 enabled 用 settings 中的实际值覆盖
+        let mut info: SafePluginInfo = plugin.info.clone();
+        for m in info.metrics.iter_mut() {
+            let key = MetricEnabledState::to_metric_key(&plugin.info.id, &m.id);
+            m.enabled = metric_enable_state.metrics.get(&key).copied().unwrap_or(false);
+        }
+        plugin_vec.push(info);
     }
     Ok(plugin_vec)
 }
@@ -196,10 +140,7 @@ fn set_plugin_config(
     // 1. 更新 managed state
     {
         let mut cfg = plugin_configs.lock().unwrap();
-        cfg.plugins
-            .entry(plugin_id.clone())
-            .or_default()
-            .insert(key.clone(), value.clone());
+        cfg.plugins.entry(plugin_id.clone()).or_default().insert(key.clone(), value.clone());
     }
     // 2. 推送给插件（找不到插件或插件不支持 config_update 时静默忽略，
     //    配置仍已落盘，下次启动时 init 阶段会重新推送）
@@ -220,9 +161,7 @@ fn set_plugin_config(
 
 /// 读取所有 v2 插件的对齐配置：plugin_id → align_left（true=左, false=右）
 #[tauri::command]
-fn get_plugin_alignments(
-    plugin_alignments: State<'_, Mutex<PluginAlignments>>,
-) -> Result<indexmap::IndexMap<String, bool>, AppError> {
+fn get_plugin_alignments(plugin_alignments: State<'_, Mutex<PluginAlignments>>) -> Result<indexmap::IndexMap<String, bool>, AppError> {
     Ok(plugin_alignments.lock().unwrap().plugins.clone())
 }
 
@@ -240,9 +179,7 @@ fn set_plugin_alignment(
         let mut a = plugin_alignments.lock().unwrap();
         a.plugins.insert(plugin_id.clone(), align_left);
     }
-    plugin_manager.update_alignments(
-        &plugin_alignments.lock().unwrap().plugins,
-    );
+    plugin_manager.update_alignments(&plugin_alignments.lock().unwrap().plugins);
     save_settings_to_disk(&app)?;
     Ok(())
 }
@@ -292,12 +229,7 @@ fn set_display_state(
     let hwnd_raw = monitor::MONITOR_HWND.load(Ordering::Relaxed);
     if hwnd_raw != 0 {
         unsafe {
-            let _ = PostMessageW(
-                HWND(hwnd_raw),
-                monitor::WM_DISPLAY_CHANGED,
-                WPARAM(0),
-                LPARAM(0),
-            );
+            let _ = PostMessageW(HWND(hwnd_raw), monitor::WM_DISPLAY_CHANGED, WPARAM(0), LPARAM(0));
         }
     }
     Ok(())
@@ -329,7 +261,7 @@ fn set_autostart_enabled(app: tauri::AppHandle, enabled: bool) -> Result<(), App
 //  应用信息相关命令（前端"关于"页用）
 // =====================================================================
 
-/// 前端友好的应用信息结构
+/// 前端友好的应用信息结构。仅在 lib.rs 的 get_app_info 命令内使用，不外暴露。
 #[derive(serde::Serialize)]
 struct AppInfo {
     name: String,
@@ -360,13 +292,8 @@ fn get_app_info(app: tauri::AppHandle) -> AppInfo {
 #[tauri::command]
 fn open_config_dir(app: tauri::AppHandle) -> Result<(), AppError> {
     let config_path = crate::config::get_config_path(&app)?;
-    let dir = config_path
-        .parent()
-        .ok_or_else(|| AppError::BusinessLogic("无法获取配置目录".into()))?;
-    std::process::Command::new("explorer.exe")
-        .arg(dir)
-        .spawn()
-        .map_err(|e| AppError::BusinessLogic(format!("打开目录失败: {}", e)))?;
+    let dir = config_path.parent().ok_or_else(|| AppError::BusinessLogic("无法获取配置目录".into()))?;
+    std::process::Command::new("explorer.exe").arg(dir).spawn().map_err(|e| AppError::BusinessLogic(format!("打开目录失败: {}", e)))?;
     Ok(())
 }
 
@@ -417,7 +344,9 @@ pub fn run() {
                     // 1. Win32 获取鼠标屏幕坐标（物理像素，全局）
                     let mut screen_pt = POINT::default();
                     let cursor_ok = unsafe { GetCursorPos(&mut screen_pt) }.is_ok();
-                    if !cursor_ok { continue; }
+                    if !cursor_ok {
+                        continue;
+                    }
 
                     // 2. 转为窗口客户区坐标（物理像素，相对客户区左上角）
                     let mut client_pt = screen_pt;
@@ -552,7 +481,6 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            greet,
             get_plugins,
             get_plugin_load_errors,
             get_metric_enabled,

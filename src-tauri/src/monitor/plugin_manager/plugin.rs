@@ -24,15 +24,16 @@ use std::ffi::{c_char, CStr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use serde::Serialize;
 use tauri::{AppHandle, Manager};
 
 use libloading::{Library, Symbol};
 
 use crate::error::AppError;
 use monitor_plugin_abi::{
-    ConfigItem, HostApi, MetricInfo, MetricValue, MetricValueV2, PluginAbiVersionFn, PluginCollectFn,
-    PluginCollectV2Fn, PluginConfigUpdateFn, PluginGetInfoFn, PluginGetInfoV2Fn, PluginInfo,
-    PluginInfoV2, PluginInitFn, PluginShutdownFn, ABI_VERSION_V1, ABI_VERSION_V2,
+    ConfigItem, HostApi, MetricInfo, MetricValue, MetricValueV2, PluginAbiVersionFn, PluginCollectFn, PluginCollectV2Fn,
+    PluginConfigUpdateFn, PluginGetInfoFn, PluginGetInfoV2Fn, PluginInfo, PluginInfoV2, PluginInitFn, PluginShutdownFn, ABI_VERSION_V1,
+    ABI_VERSION_V2,
 };
 
 /// 一个已加载的插件实例。
@@ -58,7 +59,7 @@ pub struct PluginHandle {
     mask: AtomicU32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SafePluginInfo {
     pub id: String,
     pub name: String,
@@ -66,12 +67,12 @@ pub struct SafePluginInfo {
     pub author: String,
     pub description: String,
     pub abi_version: u32,
-    pub metric_info_vec: Vec<SafeMetricInfo>,
+    pub metrics: Vec<SafeMetricInfo>,
     /// v2 插件的配置项定义（v1 插件为空 Vec）
     pub config_items: Vec<SafeConfigItem>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SafeMetricInfo {
     pub id: String,
     pub name: String,
@@ -79,7 +80,8 @@ pub struct SafeMetricInfo {
     pub enabled: bool,
 }
 
-#[derive(Debug, Clone)]
+/// v2 插件配置项定义（前端直接消费此结构，不再额外造 View 层）
+#[derive(Debug, Clone, Serialize)]
 pub struct SafeConfigItem {
     pub key: String,
     pub label: String,
@@ -121,9 +123,7 @@ impl PluginHandle {
         // 资源文件（bundle.resources: ["resources/*"]）在打包后位于 <安装目录>/resources/ 下。
         // 为覆盖所有情况，依次尝试多个候选目录，取第一个含 .dll 的。
         let resource_base = app.path().resource_dir().ok();
-        let exe_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf()));
 
         // 候选目录列表（按优先级排序）
         let mut candidates: Vec<std::path::PathBuf> = Vec::new();
@@ -145,28 +145,16 @@ impl PluginHandle {
                     && std::fs::read_dir(d)
                         .ok()
                         .map(|entries| {
-                            entries
-                                .filter_map(|e| e.ok())
-                                .any(|e| {
-                                    e.path()
-                                        .extension()
-                                        .and_then(|x| x.to_str())
-                                        .map_or(false, |x| x.eq_ignore_ascii_case(expected_ext))
-                                })
+                            entries.filter_map(|e| e.ok()).any(|e| {
+                                e.path().extension().and_then(|x| x.to_str()).map_or(false, |x| x.eq_ignore_ascii_case(expected_ext))
+                            })
                         })
                         .unwrap_or(false)
             })
             .cloned()
             .ok_or_else(|| {
-                let tried = candidates
-                    .iter()
-                    .map(|d| d.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                AppError::StartupFailed(format!(
-                    "未找到包含插件的资源目录。尝试过的路径: [{}]",
-                    tried
-                ))
+                let tried = candidates.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join("; ");
+                AppError::StartupFailed(format!("未找到包含插件的资源目录。尝试过的路径: [{}]", tried))
             })?;
 
         let entries = std::fs::read_dir(&scan_dir)?;
@@ -175,10 +163,7 @@ impl PluginHandle {
         let mut errors: Vec<AppError> = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
-            let is_plugin = path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .map_or(false, |ext| ext.eq_ignore_ascii_case(expected_ext));
+            let is_plugin = path.extension().and_then(|ext| ext.to_str()).map_or(false, |ext| ext.eq_ignore_ascii_case(expected_ext));
             if !is_plugin {
                 continue;
             }
@@ -218,10 +203,7 @@ impl PluginHandle {
         match abi_version {
             ABI_VERSION_V1 => Self::load_v1(library, plugin_name),
             ABI_VERSION_V2 => Self::load_v2(library, plugin_name),
-            _ => Err(AppError::PluginError(format!(
-                "插件 {} 不支持的 ABI 版本: {}",
-                plugin_name, abi_version
-            ))),
+            _ => Err(AppError::PluginError(format!("插件 {} 不支持的 ABI 版本: {}", plugin_name, abi_version))),
         }
     }
 
@@ -246,10 +228,7 @@ impl PluginHandle {
             match rc {
                 1 => { /* 成功，继续 */ }
                 0 => return Ok(None),
-                _ => return Err(AppError::PluginError(format!(
-                    "初始化插件失败:{} (code={})",
-                    plugin_name, rc
-                ))),
+                _ => return Err(AppError::PluginError(format!("初始化插件失败:{} (code={})", plugin_name, rc))),
             }
         }
 
@@ -260,9 +239,7 @@ impl PluginHandle {
             };
             *sym
         };
-        let shutdown_fn_ptr: Option<PluginShutdownFn> = unsafe {
-            library.get::<PluginShutdownFn>(b"plugin_shutdown").ok().map(|sym| *sym)
-        };
+        let shutdown_fn_ptr: Option<PluginShutdownFn> = unsafe { library.get::<PluginShutdownFn>(b"plugin_shutdown").ok().map(|sym| *sym) };
 
         Ok(Some(Self {
             library,
@@ -297,10 +274,7 @@ impl PluginHandle {
             match rc {
                 1 => { /* 成功，继续 */ }
                 0 => return Ok(None),
-                _ => return Err(AppError::PluginError(format!(
-                    "初始化插件失败:{} (code={})",
-                    plugin_name, rc
-                ))),
+                _ => return Err(AppError::PluginError(format!("初始化插件失败:{} (code={})", plugin_name, rc))),
             }
         }
 
@@ -312,12 +286,9 @@ impl PluginHandle {
             *sym
         };
         // config_update（v2 可选；存在时宿主在用户改配置后推送）
-        let config_update_fn: Option<PluginConfigUpdateFn> = unsafe {
-            library.get::<PluginConfigUpdateFn>(b"plugin_config_update").ok().map(|sym| *sym)
-        };
-        let shutdown_fn_ptr: Option<PluginShutdownFn> = unsafe {
-            library.get::<PluginShutdownFn>(b"plugin_shutdown").ok().map(|sym| *sym)
-        };
+        let config_update_fn: Option<PluginConfigUpdateFn> =
+            unsafe { library.get::<PluginConfigUpdateFn>(b"plugin_config_update").ok().map(|sym| *sym) };
+        let shutdown_fn_ptr: Option<PluginShutdownFn> = unsafe { library.get::<PluginShutdownFn>(b"plugin_shutdown").ok().map(|sym| *sym) };
 
         Ok(Some(Self {
             library,
@@ -335,7 +306,7 @@ impl PluginHandle {
     //  获取插件的 MetricInfo 列表（用于检查 enabled 等元数据）。
     // =============================================================
     pub fn metrics_info(&self) -> &Vec<SafeMetricInfo> {
-        &self.info.metric_info_vec
+        &self.info.metrics
     }
 
     /// 是否为 v2 插件（有 config_items、cell_text 模式）
@@ -440,7 +411,7 @@ unsafe fn convert_plugin_info_v1(raw: &PluginInfo) -> SafePluginInfo {
         author: ffi_str(raw.author),
         description: ffi_str(raw.description),
         abi_version: ABI_VERSION_V1,
-        metric_info_vec: metrics,
+        metrics,
         config_items: Vec::new(),
     }
 }
@@ -463,7 +434,7 @@ unsafe fn convert_plugin_info_v2(raw: &PluginInfoV2) -> SafePluginInfo {
         author: ffi_str(raw.author),
         description: ffi_str(raw.description),
         abi_version: ABI_VERSION_V2,
-        metric_info_vec: metrics,
+        metrics,
         config_items: configs,
     }
 }
@@ -475,12 +446,7 @@ unsafe fn convert_metric_infos(ptr: *const MetricInfo, count: u32) -> Vec<SafeMe
     }
     unsafe { std::slice::from_raw_parts(ptr, count as usize) }
         .iter()
-        .map(|m| SafeMetricInfo {
-            id: ffi_str(m.id),
-            name: ffi_str(m.name),
-            description: ffi_str(m.description),
-            enabled: m.enabled,
-        })
+        .map(|m| SafeMetricInfo { id: ffi_str(m.id), name: ffi_str(m.name), description: ffi_str(m.description), enabled: m.enabled })
         .collect()
 }
 
@@ -504,7 +470,7 @@ unsafe fn convert_config_item(raw: &ConfigItem) -> SafeConfigItem {
     }
 }
 
-pub fn convert_metric_value_v1(raw_value: &MetricValue) -> SafeMetricValue {
+fn convert_metric_value_v1(raw_value: &MetricValue) -> SafeMetricValue {
     SafeMetricValue {
         metric_id: unsafe { ffi_str(raw_value.metric_id) },
         label: unsafe { ffi_str(raw_value.label) },
@@ -518,7 +484,7 @@ pub fn convert_metric_value_v1(raw_value: &MetricValue) -> SafeMetricValue {
     }
 }
 
-pub fn convert_metric_value_v2(raw_value: &MetricValueV2) -> SafeMetricValue {
+fn convert_metric_value_v2(raw_value: &MetricValueV2) -> SafeMetricValue {
     SafeMetricValue {
         metric_id: unsafe { ffi_str(raw_value.metric_id) },
         label: String::new(), // v2 不用

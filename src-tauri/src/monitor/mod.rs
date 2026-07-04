@@ -1,5 +1,5 @@
 // =====================================================================
-//  taskbar_monitor.rs
+//  monitor/mod.rs
 //  ---------------------------------------------------------------------
 //  被 Tauri setup 调用的任务栏监控核心。
 //
@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Manager};
+use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -37,6 +38,8 @@ const WM_NEW_DATA: u32 = WM_USER + 4;
 const WM_FOREGROUND_CHANGED: u32 = WM_USER + 5;
 /// 前端 set_display_state 命令发来：DisplayState 已变更，需更新 renderer + 重定位 + 重绘。
 pub const WM_DISPLAY_CHANGED: u32 = WM_USER + 6;
+/// 系统任务栏位置/大小变化钩子发来：立即重新定位（任务栏隐藏/出现/移动）。
+const WM_TASKBAR_LOCATION_CHANGED: u32 = WM_USER + 7;
 const REPOSITION_INTERVAL_MS: u32 = 500;
 const ANIM_INTERVAL_MS: u32 = 500;
 const UPDATE_INTERVAL_MS: u64 = 1000;
@@ -90,7 +93,7 @@ pub fn init_taskbar_monitor(app: &AppHandle, monitor: Arc<plugin_manager::Plugin
     }
 
     // 2. 保存配置（此时 metric_state 锁已释放，可安全重入）
-    if modified == true {
+    if modified {
         save_settings_to_disk(app)?;
     }
 
@@ -229,10 +232,23 @@ pub fn init_taskbar_monitor(app: &AppHandle, monitor: Arc<plugin_manager::Plugin
             WINEVENT_OUTOFCONTEXT,
         );
 
+        // ---- 安装任务栏位置变化钩子 ----
+        // 监听 EVENT_OBJECT_LOCATIONCHANGE，回调中过滤 Shell_TrayWnd，
+        // 任务栏隐藏/出现/移动时立即触发 reposition，0 延迟（替代 500ms 轮询）。
+        let _hook2 = SetWinEventHook(
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            None,
+            Some(taskbar_location_changed_callback),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+
         // ---- 消息循环（本线程独占）----
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            TranslateMessage(&msg);
+            let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
@@ -312,6 +328,19 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             taskbar::reposition_window(hwnd, count);
             // 强制重绘（erase=true 清背景，避免残留）
             let _ = InvalidateRect(hwnd, None, true);
+            LRESULT(0)
+        }
+        // ---- 任务栏位置/大小变化钩子发来的通知 ----
+        // EVENT_OBJECT_LOCATIONCHANGE 监听到 Shell_TrayWnd 变化（隐藏/出现/移动），
+        // 立即重新定位 + 修复 Z 序（0 延迟，替代 500ms 轮询）。
+        WM_TASKBAR_LOCATION_CHANGED => {
+            let state = get_state(hwnd);
+            let count = state
+                .monitor_data
+                .lock()
+                .map(|d| taskbar::layout::count_columns(&d))
+                .unwrap_or(0);
+            taskbar::reposition_window(hwnd, count);
             LRESULT(0)
         }
         WM_TIMER => {
@@ -449,5 +478,26 @@ unsafe extern "system" fn foreground_changed_callback(
     let monitor_hwnd = HWND(MONITOR_HWND.load(Ordering::Relaxed));
     if monitor_hwnd.0 != 0 {
         let _ = PostMessageW(monitor_hwnd, WM_FOREGROUND_CHANGED, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// 任务栏位置/大小变化回调：EVENT_OBJECT_LOCATIONCHANGE 触发时，
+/// 过滤出 Shell_TrayWnd，立即通知窗口重新定位（0 延迟跟随任务栏隐藏/出现）。
+unsafe extern "system" fn taskbar_location_changed_callback(
+    _h_win_event_hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _dw_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    // 只关心 Shell_TrayWnd（系统任务栏）的位置变化
+    let taskbar_hwnd = FindWindowW(w!("Shell_TrayWnd"), None);
+    if hwnd.0 != 0 && hwnd == taskbar_hwnd {
+        let monitor_hwnd = HWND(MONITOR_HWND.load(Ordering::Relaxed));
+        if monitor_hwnd.0 != 0 {
+            let _ = PostMessageW(monitor_hwnd, WM_TASKBAR_LOCATION_CHANGED, WPARAM(0), LPARAM(0));
+        }
     }
 }
