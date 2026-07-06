@@ -19,7 +19,7 @@ use tauri::{AppHandle, Emitter};
 
 use plugin::PluginHandle;
 
-use crate::config::MetricEnabledState;
+use crate::config::{MetricEnabledState, PluginConfigs};
 use crate::error::AppError;
 use crate::monitor::taskbar::layout::LayoutSlot;
 use plugin::SafeMetricValue;
@@ -146,18 +146,16 @@ impl PluginManager {
         }
     }
 
-    /// 更新 v2 插件文字对齐缓存。由前端 set_plugin_alignment 命令调用。
-    pub fn update_alignments(&self, map: &IndexMap<String, bool>) {
+    /// 更新 v2 插件文字对齐缓存。从 PluginConfigs 读取每个插件的对齐值，
+    /// 转为 bool（align_left）缓存，collect 时短锁读取覆盖到 SafeMetricValue。
+    /// 由启动时 init_taskbar_monitor 和前端 set_plugin_alignment 命令调用。
+    pub fn update_alignments(&self, configs: &PluginConfigs) {
         let mut guard = self.alignments.lock().unwrap();
         guard.clear();
-        for (k, v) in map.iter() {
-            guard.insert(k.clone(), *v);
+        for plugin in self.all_plugins() {
+            let pid = plugin.info.id.as_str();
+            guard.insert(pid.to_string(), configs.alignment_of(pid));
         }
-    }
-
-    /// 读取单个插件的对齐配置（供前端查询）
-    pub fn get_alignment(&self, plugin_id: &str) -> bool {
-        self.alignments.lock().unwrap().get(plugin_id).copied().unwrap_or(false)
     }
 }
 

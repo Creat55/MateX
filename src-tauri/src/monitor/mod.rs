@@ -23,7 +23,7 @@ use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{save_settings_to_disk, DisplayState, MetricEnabledState};
@@ -106,11 +106,11 @@ pub fn init_taskbar_monitor(app: &AppHandle, monitor: Arc<plugin_manager::Plugin
         monitor.update_order(&guard.metrics);
     }
 
-    // 3b. 初始化 v2 插件文字对齐缓存
+    // 3b. 初始化 v2 插件文字对齐缓存（对齐合并到 PluginConfigs 里，不再有单独 state）
     {
-        let align_state = app.state::<Mutex<crate::config::PluginAlignments>>();
-        let guard = align_state.lock().unwrap();
-        monitor.update_alignments(&guard.plugins);
+        let cfg_state = app.state::<Mutex<crate::config::PluginConfigs>>();
+        let guard = cfg_state.lock().unwrap();
+        monitor.update_alignments(&guard);
     }
 
     unsafe {
@@ -311,20 +311,11 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         // monitor 线程这里只需：拉最新 DisplayState → 更新 renderer → 重新定位 → 重绘。
         WM_DISPLAY_CHANGED => {
             let state = get_state(hwnd);
-            let new_display = state
-                .app
-                .state::<Mutex<DisplayState>>()
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_default();
+            let new_display = state.app.state::<Mutex<DisplayState>>().lock().map(|g| g.clone()).unwrap_or_default();
             // 更新渲染器持有的 DisplayState（影响字体/颜色/单元格尺寸）
             state.renderer.display = new_display;
             // 重新定位（taskbar params 已在命令里更新，LAST_RECT 已清空，会强制 SetWindowPos）
-            let count = state
-                .monitor_data
-                .lock()
-                .map(|d| taskbar::layout::count_columns(&d))
-                .unwrap_or(0);
+            let count = state.monitor_data.lock().map(|d| taskbar::layout::count_columns(&d)).unwrap_or(0);
             taskbar::reposition_window(hwnd, count);
             // 强制重绘（erase=true 清背景，避免残留）
             let _ = InvalidateRect(hwnd, None, true);
@@ -335,11 +326,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         // 立即重新定位 + 修复 Z 序（0 延迟，替代 500ms 轮询）。
         WM_TASKBAR_LOCATION_CHANGED => {
             let state = get_state(hwnd);
-            let count = state
-                .monitor_data
-                .lock()
-                .map(|d| taskbar::layout::count_columns(&d))
-                .unwrap_or(0);
+            let count = state.monitor_data.lock().map(|d| taskbar::layout::count_columns(&d)).unwrap_or(0);
             taskbar::reposition_window(hwnd, count);
             LRESULT(0)
         }
@@ -349,11 +336,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             } else if wparam.0 == WM_REPOSITION_TIMER {
                 // 从 monitor_data 算当前 metric 数量，让宽度随启用的 metric 动态变化
                 let state = get_state(hwnd);
-                let count = state
-                    .monitor_data
-                    .lock()
-                    .map(|d| taskbar::layout::count_columns(&d))
-                    .unwrap_or(0);
+                let count = state.monitor_data.lock().map(|d| taskbar::layout::count_columns(&d)).unwrap_or(0);
                 taskbar::reposition_window(hwnd, count);
             }
             LRESULT(0)
@@ -368,11 +351,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         // ---- 系统显示参数变化（分辨率/DPI/多显示器）----
         WM_DISPLAYCHANGE => {
             let state = get_state(hwnd);
-            let count = state
-                .monitor_data
-                .lock()
-                .map(|d| taskbar::layout::count_columns(&d))
-                .unwrap_or(0);
+            let count = state.monitor_data.lock().map(|d| taskbar::layout::count_columns(&d)).unwrap_or(0);
             taskbar::reposition_window(hwnd, count);
             let _ = InvalidateRect(hwnd, None, true);
             LRESULT(0)
@@ -383,11 +362,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             let _ = DefWindowProcW(hwnd, msg, wparam, lparam);
             // 设置变化可能影响任务栏可见性，立即重新定位（含显隐判断）
             let state = get_state(hwnd);
-            let count = state
-                .monitor_data
-                .lock()
-                .map(|d| taskbar::layout::count_columns(&d))
-                .unwrap_or(0);
+            let count = state.monitor_data.lock().map(|d| taskbar::layout::count_columns(&d)).unwrap_or(0);
             taskbar::reposition_window(hwnd, count);
             LRESULT(0)
         }
@@ -429,8 +404,8 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
 /// 指纹 = (slots.len, 所有 cell_text 哈希, 所有 level 之和, 最后一个 value bits)
 /// v2 插件 value 恒为 0，靠 cell_text 哈希区分变化；v1 插件 cell_text 为 None 不影响哈希。
 fn data_fingerprint(slots: &[LayoutSlot]) -> (usize, u64, u64, u64) {
-    use std::hash::{Hash, Hasher};
     use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
     let len = slots.len();
     let mut hasher = DefaultHasher::new();
     let mut level_sum: u64 = 0;
@@ -441,13 +416,17 @@ fn data_fingerprint(slots: &[LayoutSlot]) -> (usize, u64, u64, u64) {
             LayoutSlot::Double(t, b) => (t, Some(b)),
         };
         // top
-        if let Some(t) = &top.cell_text { t.hash(&mut hasher); }
+        if let Some(t) = &top.cell_text {
+            t.hash(&mut hasher);
+        }
         hasher.write_u8(0);
         level_sum += top.level as u64;
         last_val_bits = top.value.to_bits();
         // bottom（Double 时）
         if let Some(b) = bottom {
-            if let Some(t) = &b.cell_text { t.hash(&mut hasher); }
+            if let Some(t) = &b.cell_text {
+                t.hash(&mut hasher);
+            }
             hasher.write_u8(0);
             level_sum += b.level as u64;
             last_val_bits = b.value.to_bits();
