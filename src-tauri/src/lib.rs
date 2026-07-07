@@ -238,7 +238,7 @@ fn set_display_state(
     let hwnd_raw = monitor::MONITOR_HWND.load(Ordering::Relaxed);
     if hwnd_raw != 0 {
         unsafe {
-            let _ = PostMessageW(HWND(hwnd_raw), monitor::WM_DISPLAY_CHANGED, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(HWND(hwnd_raw), monitor::wm::WM_DISPLAY_CHANGED, WPARAM(0), LPARAM(0));
         }
     }
     Ok(())

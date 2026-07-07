@@ -37,8 +37,7 @@
 //     失败则用 fallback；恢复后下一次 tick 又能正常贴回任务栏。
 // =====================================================================
 
-pub mod layout;
-pub mod painter;
+pub mod engine;
 mod win10;
 mod win11;
 
@@ -171,10 +170,10 @@ fn get_dpi(taskbar_hwnd: Option<HWND>) -> u32 {
 /// 按列数动态计算窗口宽度（物理像素，已含 DPI 缩放）。
 ///
 /// 公式：`padding + cols × cell_width + (cols-1) × gap_x + padding`（全按 DPI 缩放）
-///   - cols = 实际列数（由 layout::count_columns 算出，非 slot 数）
+///   - cols = 实际列数（由 engine::layout::count_columns 算出，非 tile 数）
 ///   - cell_width / gap_x / padding 来自 TaskbarParams（源自 DisplayState）
 ///
-/// 与 painter::draw_stats 用同一组 DisplayState 值，保证窗口宽度与 grid 宽度一致。
+/// 与 D2dRenderer 用同一组 DisplayState 值，保证窗口宽度与 grid 宽度一致。
 ///
 /// `taskbar_hwnd`：用于取 DPI；None 时用系统 DPI。
 /// column_count=0 时返回 FALLBACK_WINDOW_WIDTH。
@@ -598,8 +597,9 @@ pub unsafe fn create_taskbar_window(hinstance: HINSTANCE, column_count: usize) -
         return Err(windows::core::Error::from_win32());
     }
 
-    // 设置透明色键：窗口上 RGB(0,0,0) 的像素变为透明
-    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0x00000000), 0, LWA_COLORKEY);
+    // ★ 不再设置色键（SetLayeredWindowAttributes + LWA_COLORKEY）：
+    //   D2D 渲染器通过 UpdateLayeredWindow(ULW_ALPHA) 实现逐像素 alpha 透明，
+    //   色键方案会让抗锯齿文字带黑边。WS_EX_LAYERED 保留，由 D2dRenderer.present 管理上屏。
 
     // 初始 Z 序：精准插队到 Shell_TrayWnd 上面（不用 HWND_TOPMOST，避免干扰系统）
     let insert_after = compute_taskbar_insert_after();

@@ -13,16 +13,16 @@
 
 pub mod plugin;
 
-use std::sync::Mutex;
 use indexmap::IndexMap;
+use std::sync::Mutex;
 use tauri::{AppHandle, Emitter};
 
 use plugin::PluginHandle;
 
 use crate::config::{MetricEnabledState, PluginConfigs};
 use crate::error::AppError;
-use crate::monitor::taskbar::layout::LayoutSlot;
-use plugin::SafeMetricValue;
+use crate::monitor::taskbar::engine::{Align, Tile};
+use plugin::SafeMetricValueEnum;
 
 // =====================================================================
 //  PluginManager：插件数据的聚合器。
@@ -49,12 +49,7 @@ impl PluginManager {
             eprintln!("[plugin-manager] {}", e);
         }
         let _ = app_handle.emit("plugin-load-error", &error_strings);
-        Ok(Self {
-            plugins,
-            load_errors: error_strings,
-            order_index: Mutex::new(IndexMap::new()),
-            alignments: Mutex::new(IndexMap::new()),
-        })
+        Ok(Self { plugins, load_errors: error_strings, order_index: Mutex::new(IndexMap::new()), alignments: Mutex::new(IndexMap::new()) })
     }
 
     /// 返回加载阶段收集到的错误信息（供前端弹窗展示）
@@ -69,21 +64,24 @@ impl PluginManager {
 
     /// 从所有插件各 collect 一次，按 metrics 的 key 顺序排序后返回。
     /// 直接使用每个插件缓存的 mask，不读取 metric_enabled，避免每秒查询。
-    pub fn collect(&self) -> Vec<SafeMetricValue> {
+    pub fn collect(&self) -> Vec<SafeMetricValueEnum> {
         // 0. 预取对齐配置（短锁），collect 中直接查 HashMap
         let align_map = self.alignments.lock().unwrap().clone();
 
         // 1. 采集所有插件的 metric，同时记录每个 metric 的 key（pluginId$metricId）
-        let mut keyed: Vec<(String, SafeMetricValue)> = Vec::new();
+        let mut keyed: Vec<(String, SafeMetricValueEnum)> = Vec::new();
         for plugin in self.all_plugins() {
             let pid = plugin.info.id.as_str();
-            let align_left = align_map.get(pid).copied().unwrap_or(false);
             for mut mv in plugin.collect() {
                 // v2 值填充对齐配置（v1 不用，保持默认 false）
-                if mv.is_v2 {
-                    mv.align_left = align_left;
-                }
-                let key = MetricEnabledState::to_metric_key(pid, &mv.metric_id);
+                let key = match &mut mv {
+                    SafeMetricValueEnum::V1(v) => MetricEnabledState::to_metric_key(pid, &v.metric_id),
+                    SafeMetricValueEnum::V2(v) => {
+                        let align_left = align_map.get(pid).copied().unwrap_or(false);
+                        v.align_left = align_left;
+                        MetricEnabledState::to_metric_key(pid, &v.metric_id)
+                    }
+                };
                 keyed.push((key, mv));
             }
         }
@@ -96,36 +94,28 @@ impl PluginManager {
         keyed.into_iter().map(|(_, mv)| mv).collect()
     }
 
-    /// collect + 转换为 LayoutSlot 列表，供布局引擎直接使用。
+    /// collect + 转换为 Tile 列表，供排版渲染引擎直接使用。
     ///
-    /// v2 插件每个指标返回 2 个值（top, bottom），配对为 Double（纵向 2 cell）。
-    /// v1 插件每个指标返回 1 个值，为 Single（1 cell）。
-    /// 排序后 v2 的连续 2 值自然相邻（同一 metric_id），直接配对。
-    pub fn collect_slots(&self) -> Vec<LayoutSlot> {
+    /// v1 metric → 1 个 1×1 Tile，content = V1Text（label/value/unit）
+    /// v2 metric → 1 个 m×n Tile（grid 来自插件 PluginInfoV2.grids），
+    ///             content = V2Text（cells 数组，align 来自 PluginConfigs）
+    pub fn collect_tiles(&self) -> Vec<Tile> {
         let values = self.collect();
-        let mut slots = Vec::with_capacity(values.len());
-        let mut i = 0;
-        while i < values.len() {
-            if values[i].is_v2 {
-                // v2：与下一个同 metric_id 的 v2 值配对（top + bottom）
-                let paired = i + 1 < values.len()
-                    && values[i + 1].is_v2
-                    && values[i].metric_id == values[i + 1].metric_id;
-                if paired {
-                    slots.push(LayoutSlot::Double(values[i].clone(), values[i + 1].clone()));
-                    i += 2;
-                } else {
-                    // 未配对的 v2 值（插件异常），降级为 Single
-                    slots.push(LayoutSlot::Single(values[i].clone()));
-                    i += 1;
-                }
-            } else {
-                // v1：Single
-                slots.push(LayoutSlot::Single(values[i].clone()));
-                i += 1;
+        let mut tiles = Vec::with_capacity(values.len());
+        for mv in values {
+            match mv {
+                SafeMetricValueEnum::V1(v) => tiles.push(
+                    Tile::v1(v.label, v.value, v.decimals, v.unit, v.level),
+                ),
+                SafeMetricValueEnum::V2(v) => tiles.push(Tile::v2(
+                    v.cells,
+                    v.grid,
+                    if v.align_left { Align::Left } else { Align::Right },
+                    v.level,
+                )),
             }
         }
-        slots
+        tiles
     }
 
     /// 根据用户的开关配置重算所有插件的 mask 并写入缓存。

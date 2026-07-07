@@ -31,10 +31,15 @@ use libloading::{Library, Symbol};
 
 use crate::error::AppError;
 use monitor_plugin_abi::{
-    ConfigItem, HostApi, MetricInfo, MetricValue, MetricValueV2, PluginAbiVersionFn, PluginCollectFn, PluginCollectV2Fn,
+    ConfigItem, GridRequest, HostApi, MetricInfo, MetricValue, MetricValueV2, PluginAbiVersionFn, PluginCollectFn, PluginCollectV2Fn,
     PluginConfigUpdateFn, PluginGetInfoFn, PluginGetInfoV2Fn, PluginInfo, PluginInfoV2, PluginInitFn, PluginShutdownFn, ABI_VERSION_V1,
     ABI_VERSION_V2,
 };
+
+pub enum PluginCollectFnPtr {
+    V1(PluginCollectFn),
+    V2(PluginCollectV2Fn),
+}
 
 /// 一个已加载的插件实例。
 pub struct PluginHandle {
@@ -45,18 +50,19 @@ pub struct PluginHandle {
     pub info: SafePluginInfo,
     /// ABI 版本（1 或 2），决定 collect 走哪条路径
     abi_version: u32,
-    /// v1 collect 函数指针（abi_version==1 时存在）
-    collect_v1_fn: Option<unsafe extern "C" fn(u32, *mut u32) -> *const MetricValue>,
-    /// v2 collect 函数指针（abi_version==2 时存在）
-    collect_v2_fn: Option<unsafe extern "C" fn(u32, *mut u32) -> *const MetricValueV2>,
+    /// collect 函数指针（枚举，根据 abi_version 分派）
+    collect_fn: PluginCollectFnPtr,
     /// v2 配置推送函数指针（仅 v2 插件有）
-    config_update_fn: Option<unsafe extern "C" fn(*const c_char, *const c_char) -> bool>,
+    config_update_fn: Option<PluginConfigUpdateFn>,
     /// shutdown 函数指针（None 表示插件没有 shutdown）
-    _shutdown_fn: Option<unsafe extern "C" fn()>,
+    _shutdown_fn: Option<PluginShutdownFn>,
     /// 本插件的 metric 位掩码（bit i 对应 metrics_info()[i]）。
     /// 由主程序在启动时或前端修改开关后通过 set_mask 写入，
     /// 采集线程直接读取，避免每秒从 HashMap 重算。
     mask: AtomicU32,
+    /// v2 每个 metric 的网格申请（metric_id → GridRequest）。
+    /// v1 插件为空 map；collect 时按 metric_id 查表填入 SafeMetricValueV2.grid。
+    grids: std::collections::HashMap<String, GridRequest>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -92,20 +98,32 @@ pub struct SafeConfigItem {
 }
 
 #[derive(Debug, Clone)]
-pub struct SafeMetricValue {
+pub struct SafeMetricValueV1 {
     pub metric_id: String,
     pub label: String,
     pub value: f64,
     pub decimals: u32, // 显示小数位 转换成Safe的时候会加入这个字段
     pub unit: String,
     pub level: u32,
-    /// v2 专用：整个单元格文本（支持 emoji）。Some 时 painter 直接渲染此字段，忽略 label/value/unit。
-    pub cell_text: Option<String>,
-    /// 标记 v2 插件返回的值（用于布局配对：v2 每个指标返回 2 值 = top+bottom）
-    pub is_v2: bool,
-    /// v2 专用：文字是否左对齐。true=左对齐，false=右对齐（默认）。
-    /// 由宿主根据 PluginAlignments 配置填充，painter 据此调整 TextOutW 的 x 坐标。
+}
+#[derive(Debug, Clone)]
+pub struct SafeMetricValueV2 {
+    pub metric_id: String,
+    pub level: u32,
+    /// v2 网格申请（1×1 / 1×2 / 2×1 / 2×2）。由 PluginHandle 从 PluginInfoV2.grids 读取并填入。
+    pub grid: GridRequest,
+    /// v2 cell 文本数组。数量语义见 monitor_plugin_abi::MetricValueV2 文档：
+    ///   len == rows*cols → 每格一段；len == rows 且 cols==2 → 每行横跨；
+    ///   len == 1 → 整 tile 横跨；其他 → 降级取前 N 条。
+    pub cells: Vec<String>,
+    /// 文字是否左对齐。true=左对齐，false=右对齐（默认）。
+    /// 由宿主根据 PluginConfigs 对齐配置填充，渲染器据此调整文本 x 坐标。
     pub align_left: bool,
+}
+#[derive(Debug, Clone)]
+pub enum SafeMetricValueEnum {
+    V1(SafeMetricValueV1),
+    V2(SafeMetricValueV2),
 }
 
 impl PluginHandle {
@@ -245,11 +263,11 @@ impl PluginHandle {
             library,
             info: safe_info,
             abi_version: ABI_VERSION_V1,
-            collect_v1_fn: Some(collect_v1_fn),
-            collect_v2_fn: None,
+            collect_fn: PluginCollectFnPtr::V1(collect_v1_fn),
             config_update_fn: None,
             _shutdown_fn: shutdown_fn_ptr,
             mask: AtomicU32::new(0),
+            grids: std::collections::HashMap::new(),
         }))
     }
 
@@ -290,15 +308,19 @@ impl PluginHandle {
             unsafe { library.get::<PluginConfigUpdateFn>(b"plugin_config_update").ok().map(|sym| *sym) };
         let shutdown_fn_ptr: Option<PluginShutdownFn> = unsafe { library.get::<PluginShutdownFn>(b"plugin_shutdown").ok().map(|sym| *sym) };
 
+        // 读取每个 metric 的网格申请（grids 数组与 metrics 平行，长度 = metric_count）
+        // 构造 metric_id → GridRequest 映射，供 collect 时填入 SafeMetricValueV2.grid。
+        let grids = unsafe { read_grids_map(raw_info) };
+
         Ok(Some(Self {
             library,
             info: safe_info,
             abi_version: ABI_VERSION_V2,
-            collect_v1_fn: None,
-            collect_v2_fn: Some(collect_v2_fn),
+            collect_fn: PluginCollectFnPtr::V2(collect_v2_fn),
             config_update_fn,
             _shutdown_fn: shutdown_fn_ptr,
             mask: AtomicU32::new(0),
+            grids,
         }))
     }
 
@@ -337,36 +359,33 @@ impl PluginHandle {
     //  使用内部缓存的 mask（由 set_mask 写入），避免每秒从 HashMap 重算。
     //  按 abi_version 走 v1/v2 不同路径，v2 时把 cell_text 包进 SafeMetricValue。
     // =============================================================
-    pub fn collect(&self) -> Vec<SafeMetricValue> {
-        let mut vec: Vec<SafeMetricValue> = vec![];
+    pub fn collect(&self) -> Vec<SafeMetricValueEnum> {
+        let mut vec: Vec<SafeMetricValueEnum> = vec![];
         let mask = self.mask.load(Ordering::Relaxed);
         if mask == 0 {
             return vec; // 全部关闭，直接返回空，不调用 DLL
         }
         let mut count: u32 = 0;
 
-        if self.abi_version == ABI_VERSION_V1 {
-            // v1 路径
-            let fn_ptr = match self.collect_v1_fn {
-                Some(f) => f,
-                None => return vec,
-            };
-            let ptr = unsafe { fn_ptr(mask, &mut count) };
-            if !ptr.is_null() && count != 0 {
-                for mv in unsafe { std::slice::from_raw_parts(ptr, count as usize) } {
-                    vec.push(convert_metric_value_v1(mv));
+        match self.collect_fn {
+            PluginCollectFnPtr::V1(fn_ptr) => {
+                // v1 路径
+                let v_ptr = unsafe { fn_ptr(mask, &mut count) };
+                if !v_ptr.is_null() && count != 0 {
+                    for mv in unsafe { std::slice::from_raw_parts(v_ptr, count as usize) } {
+                        vec.push(convert_metric_value_v1(mv));
+                    }
                 }
             }
-        } else {
-            // v2 路径
-            let fn_ptr = match self.collect_v2_fn {
-                Some(f) => f,
-                None => return vec,
-            };
-            let ptr = unsafe { fn_ptr(mask, &mut count) };
-            if !ptr.is_null() && count != 0 {
-                for mv in unsafe { std::slice::from_raw_parts(ptr, count as usize) } {
-                    vec.push(convert_metric_value_v2(mv));
+            PluginCollectFnPtr::V2(fn_ptr) => {
+                // v2 路径：按 metric_id 查表填入 grid
+                let v_ptr = unsafe { fn_ptr(mask, &mut count) };
+                if !v_ptr.is_null() && count != 0 {
+                    for mv in unsafe { std::slice::from_raw_parts(v_ptr, count as usize) } {
+                        let mid = unsafe { ffi_str(mv.metric_id) };
+                        let grid = self.grids.get(&mid).copied().unwrap_or(GridRequest { rows: 2, cols: 1 });
+                        vec.push(convert_metric_value_v2(mv, grid));
+                    }
                 }
             }
         }
@@ -470,30 +489,60 @@ unsafe fn convert_config_item(raw: &ConfigItem) -> SafeConfigItem {
     }
 }
 
-fn convert_metric_value_v1(raw_value: &MetricValue) -> SafeMetricValue {
-    SafeMetricValue {
+fn convert_metric_value_v1(raw_value: &MetricValue) -> SafeMetricValueEnum {
+    SafeMetricValueEnum::V1(SafeMetricValueV1 {
         metric_id: unsafe { ffi_str(raw_value.metric_id) },
         label: unsafe { ffi_str(raw_value.label) },
         unit: unsafe { ffi_str(raw_value.unit) },
         decimals: raw_value.decimals,
         value: raw_value.value,
         level: raw_value.level,
-        cell_text: None, // v1 无 cell_text
-        is_v2: false,
-        align_left: false, // v1 不用对齐
-    }
+    })
 }
 
-fn convert_metric_value_v2(raw_value: &MetricValueV2) -> SafeMetricValue {
-    SafeMetricValue {
+fn convert_metric_value_v2(raw_value: &MetricValueV2, grid: GridRequest) -> SafeMetricValueEnum {
+    let cells = unsafe { read_cstring_array(raw_value.cells) };
+    SafeMetricValueEnum::V2(SafeMetricValueV2 {
         metric_id: unsafe { ffi_str(raw_value.metric_id) },
-        label: String::new(), // v2 不用
-        unit: String::new(),  // v2 不用
-        decimals: 0,          // v2 不用
-        value: 0.0,           // v2 不用
         level: raw_value.level,
-        cell_text: Some(unsafe { ffi_str(raw_value.cell_text) }),
-        is_v2: true,
-        align_left: false, // 默认右对齐，由 collect_slots 根据 PluginAlignments 覆盖
+        grid,
+        cells,
+        align_left: false, // 默认右对齐，由 PluginManager::collect 根据 PluginConfigs 覆盖
+    })
+}
+
+/// 读取 v2 插件 PluginInfoV2.grids 数组，构造 metric_id → GridRequest 映射。
+/// grids 与 metrics 平行（同长度 = metric_count），按索引对应。
+unsafe fn read_grids_map(raw: &PluginInfoV2) -> std::collections::HashMap<String, GridRequest> {
+    let mut map = std::collections::HashMap::new();
+    if raw.grids.is_null() || raw.metrics.is_null() || raw.metric_count == 0 {
+        return map;
     }
+    let metrics_slice = unsafe { std::slice::from_raw_parts(raw.metrics, raw.metric_count as usize) };
+    let grids_slice = unsafe { std::slice::from_raw_parts(raw.grids, raw.metric_count as usize) };
+    for (m, g) in metrics_slice.iter().zip(grids_slice.iter()) {
+        let mid = unsafe { ffi_str(m.id) };
+        // 约束 rows/cols ∈ {1,2}；非法值兜底为 2×1（旧 v2 默认行为）
+        let rows = if g.rows == 1 || g.rows == 2 { g.rows } else { 2 };
+        let cols = if g.cols == 1 || g.cols == 2 { g.cols } else { 1 };
+        map.insert(mid, GridRequest { rows, cols });
+    }
+    map
+}
+
+/// 读取 NULL 结尾的 `*const *const c_char` 数组为 Vec<String>。
+/// 空指针或首个元素即 NULL 时返回空 Vec。
+unsafe fn read_cstring_array(ptr: *const *const c_char) -> Vec<String> {
+    let mut out = Vec::new();
+    if ptr.is_null() {
+        return out;
+    }
+    let mut p = ptr;
+    unsafe {
+        while !(*p).is_null() {
+            out.push(ffi_str(*p));
+            p = p.add(1);
+        }
+    }
+    out
 }

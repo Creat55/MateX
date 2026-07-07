@@ -1,0 +1,192 @@
+// =====================================================================
+//  taskbar/engine/mod.rs
+//  ---------------------------------------------------------------------
+//  排版 + 渲染引擎的公共类型定义。
+//
+//  设计目标：
+//    1. layout 层纯逻辑、零图形依赖 —— 可单测、可复用。
+//    2. render 层 trait 抽象 —— 当前 D2D 实现，v3 可接插件自绘后端。
+//    3. 数据流单向：PluginManager.collect → Vec<Tile> → layout →
+//       Vec<PlacedTile>（Scene）→ Renderer.render → 像素 → Compositor 上屏。
+//
+//  版本模型：
+//    v1 metric → 1 个 1×1 Tile，content = V1Text（label/value/unit）
+//    v2 metric → 1 个 m×n Tile（m,n∈{1,2}），content = V2Text（cells 数组）
+//    v3（未来）→ Tile content = Custom，插件通过 C ABI 拿 render target 自绘
+//
+//  快速上手：
+//  ```
+//  use crate::monitor::taskbar::engine::{Tile, Align, layout::{self, LayoutInput}};
+//  use monitor_plugin_abi::GridRequest;
+//
+//  // 1. 构造瓦片（v1 用 Tile::v1，v2 用 Tile::v2 + GridRequest 常量）
+//  let tiles = vec![
+//      Tile::v1("CPU", 65.3, 1, "%", 0),
+//      Tile::v2(vec!["北京".into(), "28°C ☀".into()], GridRequest::CELL_2X1, Align::Left, 0),
+//  ];
+//
+//  // 2. 排版（纯逻辑，可单测）
+//  let scene = layout::layout(LayoutInput {
+//      tiles: &tiles,
+//      area_w: 400, area_h: 40,
+//      cell_w: 96, cell_h: 18,
+//      gap_x: 4, gap_y: 2,
+//  });
+//
+//  // 3. 渲染（D2D 实现负责排版 + 绘制 + UpdateLayeredWindow 上屏）
+//  //    renderer.render(&tiles)?;
+//  ```
+// =====================================================================
+
+pub mod layout;
+pub mod render;
+
+use monitor_plugin_abi::GridRequest;
+
+/// 像素矩形（屏幕物理坐标）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PixelRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl PixelRect {
+    pub fn right(&self) -> i32 {
+        self.x + self.w
+    }
+    pub fn bottom(&self) -> i32 {
+        self.y + self.h
+    }
+}
+
+/// 颜色（sRGB，0-255），由 DisplayState 的 hex 解析而来。
+#[derive(Debug, Clone, Copy)]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Color {
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b, a: 255 }
+    }
+    pub const fn transparent() -> Self {
+        Self { r: 0, g: 0, b: 0, a: 0 }
+    }
+}
+
+/// 文本对齐方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Align {
+    Left,
+    Right,
+}
+
+/// 一个待排版的瓦片：插件一个 metric 的全部显示信息。
+#[derive(Debug, Clone)]
+pub struct Tile {
+    /// 排序/去重 key：`pluginId$metricId`。来自 MetricEnabledState 的顺序。
+    pub key: String,
+    /// 网格申请。v1 恒为 1×1；v2 来自插件 PluginInfoV2.grids。
+    pub grid: GridRequest,
+    /// 渲染内容。
+    pub content: TileContent,
+}
+
+impl Tile {
+    /// 构造 v1 瓦片（1×1，label + value + unit 三段式）。
+    ///
+    /// `decimals` 决定 value 的显示小数位；`level` 用于颜色分级（0=正常）。
+    pub fn v1(label: impl Into<String>, value: f64, decimals: u32, unit: impl Into<String>, level: u32) -> Self {
+        Self {
+            key: String::new(),
+            grid: GridRequest::CELL_1X1,
+            content: TileContent::V1Text {
+                label: label.into(),
+                value,
+                decimals,
+                unit: unit.into(),
+                level,
+            },
+        }
+    }
+
+    /// 构造 v2 瓦片（m×n，cells 数组整文本模式，支持 emoji）。
+    ///
+    /// `grid` 应来自插件 `PluginInfoV2.grids`；`align` 由宿主 PluginConfigs 决定；
+    /// `cells` 长度决定横跨合并方式（见 [`TileContent::V2Text`] 文档）。
+    pub fn v2(cells: Vec<String>, grid: GridRequest, align: Align, level: u32) -> Self {
+        Self {
+            key: String::new(),
+            grid,
+            content: TileContent::V2Text { cells, align, level },
+        }
+    }
+
+    /// 设置排序 key（builder 风格，链式调用）。
+    #[inline]
+    pub fn with_key(mut self, key: impl Into<String>) -> Self {
+        self.key = key.into();
+        self
+    }
+}
+
+/// 瓦片内容：决定渲染器怎么画。
+#[derive(Debug, Clone)]
+pub enum TileContent {
+    /// v1：宿主按 label / value / unit 三段式渲染。
+    V1Text {
+        label: String,
+        value: f64,
+        decimals: u32,
+        unit: String,
+        level: u32,
+    },
+    /// v2：宿主按 cells 数组渲染，每个 cell 一段文本（支持 emoji）。
+    /// align 由宿主 PluginConfigs 决定，不传给插件。
+    V2Text {
+        cells: Vec<String>,
+        align: Align,
+        level: u32,
+    },
+    /// v3（预留）：插件自绘。渲染器把 render target 子区域交给插件。
+    /// 当前未实现，渲染器遇到此变体会跳过。
+    #[allow(dead_code)]
+    Custom {
+        render_fn: usize, // 函数指针占位，v3 落地时换成真实签名
+    },
+}
+
+impl Tile {
+    /// 该 tile 的告警 level（用于颜色分级）。v3 Custom 返回 0。
+    pub fn level(&self) -> u32 {
+        match &self.content {
+            TileContent::V1Text { level, .. } => *level,
+            TileContent::V2Text { level, .. } => *level,
+            TileContent::Custom { .. } => 0,
+        }
+    }
+}
+
+/// 排版结果：一个 tile 在屏幕上的位置 + 实际显示格 rects。
+#[derive(Debug, Clone)]
+pub struct PlacedTile {
+    pub content: TileContent,
+    /// 整个 tile 的外框（含内部 gap）。
+    pub rect: PixelRect,
+    /// 实际显示格 rects：数量 = 显示段数（可能因横跨合并）。
+    /// 渲染器按此 rects 顺序画对应 cells 文本（V2Text）或单段文本（V1Text 固定 1 段）。
+    pub cell_rects: Vec<PixelRect>,
+}
+
+/// 一帧渲染场景：所有已排版的瓦片 + 尺寸信息。
+#[derive(Debug, Clone, Default)]
+pub struct Scene {
+    pub tiles: Vec<PlacedTile>,
+    pub width: i32,
+    pub height: i32,
+}

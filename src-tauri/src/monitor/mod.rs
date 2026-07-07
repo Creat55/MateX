@@ -13,6 +13,7 @@
 
 pub mod plugin_manager;
 pub mod taskbar;
+pub mod wm;
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,26 +23,23 @@ use tauri::{AppHandle, Manager};
 use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{save_settings_to_disk, DisplayState, MetricEnabledState};
 use crate::error::AppError;
-use crate::monitor::taskbar::layout::LayoutSlot;
+use crate::monitor::taskbar::engine::render::d2d::D2dRenderer;
+use crate::monitor::taskbar::engine::render::Renderer;
+use crate::monitor::taskbar::engine::{Tile, TileContent};
+use crate::monitor::wm::*;
 
-const WM_REPOSITION_TIMER: usize = (WM_USER + 2) as usize;
-const WM_ANIM_TIMER: usize = (WM_USER + 3) as usize;
-/// 采集线程写完新数据后 PostMessage 给窗口，触发立即重绘（不等下次 tick）。
-const WM_NEW_DATA: u32 = WM_USER + 4;
-/// 前台窗口变化钩子发来：需要立即重新定位（含全屏检测）。
-const WM_FOREGROUND_CHANGED: u32 = WM_USER + 5;
-/// 前端 set_display_state 命令发来：DisplayState 已变更，需更新 renderer + 重定位 + 重绘。
-pub const WM_DISPLAY_CHANGED: u32 = WM_USER + 6;
-/// 系统任务栏位置/大小变化钩子发来：立即重新定位（任务栏隐藏/出现/移动）。
-const WM_TASKBAR_LOCATION_CHANGED: u32 = WM_USER + 7;
+// 重新定位间隔（毫秒）：500ms。
 const REPOSITION_INTERVAL_MS: u32 = 500;
+// 动画更新间隔（毫秒）：500ms。
 const ANIM_INTERVAL_MS: u32 = 500;
+// 重绘间隔（毫秒）：1000ms。
 const UPDATE_INTERVAL_MS: u64 = 1000;
 
 /// 全局存储 monitor 窗口 HWND，供 WinEvent 钩子回调（系统线程）和
@@ -52,11 +50,11 @@ pub static MONITOR_HWND: AtomicIsize = AtomicIsize::new(0);
 //  AppState
 // =====================================================================
 struct AppState {
-    monitor_data: Arc<Mutex<Vec<LayoutSlot>>>,
-    renderer: taskbar::painter::GdiRenderer,
+    monitor_data: Arc<Mutex<Vec<Tile>>>,
+    renderer: D2dRenderer,
     running: Arc<AtomicBool>,
     /// 上一次重绘时的数据指纹：用于判断新数据是否真的变化，避免无意义重绘（闪烁）。
-    /// 指纹 = (slots.len, 所有 cell_text 哈希, 所有 level 之和, 最后一个 value bits)
+    /// 指纹 = (tiles.len, 所有文本哈希, 所有 level 之和, 最后一个 value bits)
     last_data_fingerprint: Mutex<(usize, u64, u64, u64)>,
     /// 上一次的全屏状态：用于 WM_FOREGROUND_CHANGED 时判断是否真的发生变化。
     /// 只有全屏状态变化时才 ShowWindow，避免每次切窗口都调 reposition（UIA 慢）。
@@ -114,6 +112,17 @@ pub fn init_taskbar_monitor(app: &AppHandle, monitor: Arc<plugin_manager::Plugin
     }
 
     unsafe {
+        // ---- 初始化 COM（D2D / DirectWrite factory 必需）----
+        // 必须在创建 ID2D1Factory / IDWriteFactory 之前调用。
+        // S_OK = 首次初始化，S_FALSE = 已初始化（忽略），RPC_E_CHANGED_MODE = 线程模式冲突（报错）。
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+            return Err(AppError::BusinessLogic(format!(
+                "CoInitializeEx 失败: 0x{:08X}",
+                hr.0 as u32
+            )));
+        }
+
         // ---- Win32 窗口创建 ----
         let hmodule = GetModuleHandleW(None)?;
         let hinstance = HINSTANCE(hmodule.0);
@@ -167,18 +176,33 @@ pub fn init_taskbar_monitor(app: &AppHandle, monitor: Arc<plugin_manager::Plugin
         // 存 HWND 到全局，供 WinEvent 钩子回调 PostMessage 用
         MONITOR_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
 
-        let monitor_data: Arc<Mutex<Vec<LayoutSlot>>> = Arc::new(Mutex::new(Vec::new()));
+        let monitor_data: Arc<Mutex<Vec<Tile>>> = Arc::new(Mutex::new(Vec::new()));
         let running = Arc::new(AtomicBool::new(true));
 
+        // D2D 渲染器：需要 hwnd 查 DPI + 通过 UpdateLayeredWindow 上屏到此窗口。
+        // 创建后立即 resize 一次，让 render target / DIB section 就绪。
+        let renderer = D2dRenderer::new(hwnd, display_state)?;
         let app_state = Box::new(AppState {
             monitor_data: monitor_data.clone(),
-            renderer: taskbar::painter::GdiRenderer::new(display_state),
+            renderer,
             running: running.clone(),
             last_data_fingerprint: Mutex::new((0, 0, 0, 0)),
             last_fullscreen: AtomicBool::new(false),
             app: app.clone(),
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(app_state) as isize); //把 AppState放进WndProc
+
+        // 初始化 D2D 渲染器尺寸（用窗口客户区尺寸），让 render target / DIB section 就绪
+        {
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let w = (rc.right - rc.left) as u32;
+            let h = (rc.bottom - rc.top) as u32;
+            if w > 0 && h > 0 {
+                let state = get_state(hwnd);
+                let _ = state.renderer.resize(w, h);
+            }
+        }
 
         // ---- 启动数据采集线程 ----
         //    直接用插件缓存的 mask 采集，不读 metric_enabled state。
@@ -195,10 +219,10 @@ pub fn init_taskbar_monitor(app: &AppHandle, monitor: Arc<plugin_manager::Plugin
 
             while running_bg.load(Ordering::Relaxed) {
                 // 直接用插件缓存的 mask，不读取 metric_enabled state（mask 由 set_metric_enabled 命令更新）
-                let slots = monitor_bg.collect_slots();
+                let tiles = monitor_bg.collect_tiles();
                 {
                     let mut data_guard = monitor_data_bg.lock().unwrap();
-                    *data_guard = slots;
+                    *data_guard = tiles;
                 }
                 // 主动通知窗口：有新数据了，立即重绘（不等下次 tick）
                 let _ = PostMessageW(hwnd, WM_NEW_DATA, WPARAM(0), LPARAM(0));
@@ -259,29 +283,36 @@ pub fn init_taskbar_monitor(app: &AppHandle, monitor: Arc<plugin_manager::Plugin
 //  window_proc（运行在 monitor 线程上）
 // =====================================================================
 pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // 窗口创建过程中（WM_NCCREATE / WM_CREATE / 早期 WM_SIZE 等）GWLP_USERDATA 尚未设置，
+    // 此时所有需要 state 的消息一律走默认处理，避免 get_state 解引用空指针。
+    // WM_NCDESTROY 会把 GWLP_USERDATA 清 0，之后的消息同样安全走默认。
+    if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0 {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
     match msg {
         // ---- 采集线程发来的"新数据已就绪"通知 ----
-        // 立即重绘（不等定时器），但只在数据指纹变化时才 InvalidateRect，
-        // 避免每秒无意义重绘导致的闪烁。
+        // D2D 主动 present 模式：数据指纹变化时直接调 renderer.render 上屏，
+        // 不再走 InvalidateRect → WM_PAINT 路径（分层窗口不接收 WM_PAINT）。
         WM_NEW_DATA => {
             let state = get_state(hwnd);
-            let need_redraw = state
-                .monitor_data
-                .lock()
-                .map(|d| {
-                    // 指纹 = (数量, 最后一个 value 的 bits, 所有 level 之和)
+            let (need_redraw, tiles) = match state.monitor_data.lock() {
+                Ok(d) => {
                     let fp = data_fingerprint(&d);
-                    let mut last = state.last_data_fingerprint.lock().unwrap();
-                    if *last != fp {
-                        *last = fp;
-                        true
-                    } else {
-                        false
-                    }
-                })
-                .unwrap_or(false);
+                    let need = {
+                        let mut last = state.last_data_fingerprint.lock().unwrap();
+                        if *last != fp {
+                            *last = fp;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    (need, d.clone())
+                }
+                Err(_) => (false, Vec::new()),
+            };
             if need_redraw {
-                let _ = InvalidateRect(hwnd, None, false);
+                let _ = state.renderer.render(&tiles);
             }
             LRESULT(0)
         }
@@ -308,17 +339,18 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         }
         // ---- 前端 set_display_state 命令发来的通知 ----
         // DisplayState 已被前端修改并落盘 + taskbar params 已更新 + LAST_RECT 已清空。
-        // monitor 线程这里只需：拉最新 DisplayState → 更新 renderer → 重新定位 → 重绘。
+        // monitor 线程这里：拉最新 DisplayState → 更新 renderer → 重新定位 → 强制重绘。
         WM_DISPLAY_CHANGED => {
             let state = get_state(hwnd);
             let new_display = state.app.state::<Mutex<DisplayState>>().lock().map(|g| g.clone()).unwrap_or_default();
             // 更新渲染器持有的 DisplayState（影响字体/颜色/单元格尺寸）
-            state.renderer.display = new_display;
+            state.renderer.set_display(new_display);
             // 重新定位（taskbar params 已在命令里更新，LAST_RECT 已清空，会强制 SetWindowPos）
-            let count = state.monitor_data.lock().map(|d| taskbar::layout::count_columns(&d)).unwrap_or(0);
+            let count = state.monitor_data.lock().map(|d| taskbar::engine::layout::count_columns(&d)).unwrap_or(0);
             taskbar::reposition_window(hwnd, count);
-            // 强制重绘（erase=true 清背景，避免残留）
-            let _ = InvalidateRect(hwnd, None, true);
+            // 强制重绘：set_display 可能改了颜色/字体，必须立即刷新
+            let tiles = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
+            let _ = state.renderer.render(&tiles);
             LRESULT(0)
         }
         // ---- 任务栏位置/大小变化钩子发来的通知 ----
@@ -326,17 +358,20 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         // 立即重新定位 + 修复 Z 序（0 延迟，替代 500ms 轮询）。
         WM_TASKBAR_LOCATION_CHANGED => {
             let state = get_state(hwnd);
-            let count = state.monitor_data.lock().map(|d| taskbar::layout::count_columns(&d)).unwrap_or(0);
+            let count = state.monitor_data.lock().map(|d| taskbar::engine::layout::count_columns(&d)).unwrap_or(0);
             taskbar::reposition_window(hwnd, count);
             LRESULT(0)
         }
         WM_TIMER => {
             if wparam.0 == WM_ANIM_TIMER {
-                let _ = InvalidateRect(hwnd, None, false);
+                // 动画定时器：强制重绘（不检查指纹），让天气滚动等基于时间的动画流畅
+                let state = get_state(hwnd);
+                let tiles = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
+                let _ = state.renderer.render(&tiles);
             } else if wparam.0 == WM_REPOSITION_TIMER {
                 // 从 monitor_data 算当前 metric 数量，让宽度随启用的 metric 动态变化
                 let state = get_state(hwnd);
-                let count = state.monitor_data.lock().map(|d| taskbar::layout::count_columns(&d)).unwrap_or(0);
+                let count = state.monitor_data.lock().map(|d| taskbar::engine::layout::count_columns(&d)).unwrap_or(0);
                 taskbar::reposition_window(hwnd, count);
             }
             LRESULT(0)
@@ -351,9 +386,11 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         // ---- 系统显示参数变化（分辨率/DPI/多显示器）----
         WM_DISPLAYCHANGE => {
             let state = get_state(hwnd);
-            let count = state.monitor_data.lock().map(|d| taskbar::layout::count_columns(&d)).unwrap_or(0);
+            let count = state.monitor_data.lock().map(|d| taskbar::engine::layout::count_columns(&d)).unwrap_or(0);
             taskbar::reposition_window(hwnd, count);
-            let _ = InvalidateRect(hwnd, None, true);
+            // 分辨率/DPI 变化：强制重绘（reposition 会触发 WM_SIZE → resize + render）
+            let tiles = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
+            let _ = state.renderer.render(&tiles);
             LRESULT(0)
         }
         // ---- 全屏应用启动/退出时系统会广播此消息 ----
@@ -362,19 +399,32 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             let _ = DefWindowProcW(hwnd, msg, wparam, lparam);
             // 设置变化可能影响任务栏可见性，立即重新定位（含显隐判断）
             let state = get_state(hwnd);
-            let count = state.monitor_data.lock().map(|d| taskbar::layout::count_columns(&d)).unwrap_or(0);
+            let count = state.monitor_data.lock().map(|d| taskbar::engine::layout::count_columns(&d)).unwrap_or(0);
             taskbar::reposition_window(hwnd, count);
             LRESULT(0)
         }
+        // ---- 窗口尺寸变化（reposition 调 SetWindowPos 触发）----
+        // D2D render target / DIB section 依赖窗口尺寸，必须 resize 重建。
+        WM_SIZE => {
+            let state = get_state(hwnd);
+            let lparam_val = lparam.0 as u32;
+            let w = lparam_val & 0xFFFF;
+            let h = (lparam_val >> 16) & 0xFFFF;
+            if w > 0 && h > 0 {
+                let _ = state.renderer.resize(w, h);
+                // resize 后立即重绘当前数据
+                let tiles = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
+                let _ = state.renderer.render(&tiles);
+            }
+            LRESULT(0)
+        }
         WM_PAINT => {
+            // 分层窗口理论上不接收 WM_PAINT，作为防御性兜底：调 render 重绘
             let state = get_state(hwnd);
             let mut ps = PAINTSTRUCT::default();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            {
-                if let Ok(slots) = state.monitor_data.lock() {
-                    state.renderer.paint(hwnd, hdc, &slots);
-                }
-            }
+            let _ = BeginPaint(hwnd, &mut ps);
+            let tiles = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
+            let _ = state.renderer.render(&tiles);
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -401,35 +451,35 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
 }
 
 /// 计算数据指纹：用于判断数据是否真的变化，避免无意义重绘。
-/// 指纹 = (slots.len, 所有 cell_text 哈希, 所有 level 之和, 最后一个 value bits)
-/// v2 插件 value 恒为 0，靠 cell_text 哈希区分变化；v1 插件 cell_text 为 None 不影响哈希。
-fn data_fingerprint(slots: &[LayoutSlot]) -> (usize, u64, u64, u64) {
+/// 指纹 = (tiles.len, 所有文本/对齐哈希, 所有 level 之和, 最后一个 value bits)
+/// v2 插件靠 cells 哈希区分变化；v1 插件靠 label/value/decimals/unit 哈希。
+fn data_fingerprint(tiles: &[Tile]) -> (usize, u64, u64, u64) {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
-    let len = slots.len();
+    let len = tiles.len();
     let mut hasher = DefaultHasher::new();
     let mut level_sum: u64 = 0;
     let mut last_val_bits: u64 = 0;
-    for slot in slots {
-        let (top, bottom) = match slot {
-            LayoutSlot::Single(v) => (v, None),
-            LayoutSlot::Double(t, b) => (t, Some(b)),
-        };
-        // top
-        if let Some(t) = &top.cell_text {
-            t.hash(&mut hasher);
-        }
-        hasher.write_u8(0);
-        level_sum += top.level as u64;
-        last_val_bits = top.value.to_bits();
-        // bottom（Double 时）
-        if let Some(b) = bottom {
-            if let Some(t) = &b.cell_text {
-                t.hash(&mut hasher);
+    for tile in tiles {
+        match &tile.content {
+            TileContent::V1Text { label, value, decimals, unit, level } => {
+                label.hash(&mut hasher);
+                value.to_bits().hash(&mut hasher);
+                decimals.hash(&mut hasher);
+                unit.hash(&mut hasher);
+                hasher.write_u8(0);
+                level_sum += *level as u64;
+                last_val_bits = value.to_bits();
             }
-            hasher.write_u8(0);
-            level_sum += b.level as u64;
-            last_val_bits = b.value.to_bits();
+            TileContent::V2Text { cells, align, level } => {
+                cells.hash(&mut hasher);
+                align.hash(&mut hasher);
+                hasher.write_u8(0);
+                level_sum += *level as u64;
+            }
+            TileContent::Custom { .. } => {
+                hasher.write_u8(0);
+            }
         }
     }
     let text_hash = hasher.finish();

@@ -7,8 +7,8 @@
 
 use chrono::{Datelike, Local, Timelike};
 use monitor_plugin_abi::{
-    ABI_VERSION_V2, CONFIG_KIND_NUMBER, CONFIG_KIND_TEXT, ConfigItem, HostApi, MetricInfo,
-    MetricValueV2, PluginInfoV2,
+    ABI_VERSION_V2, CONFIG_KIND_NUMBER, CONFIG_KIND_TEXT, ConfigItem, GridRequest, HostApi,
+    MetricInfo, MetricValueV2, PluginInfoV2,
 };
 use serde::Deserialize;
 use std::ffi::{CStr, CString, c_char};
@@ -35,12 +35,13 @@ struct WeatherCache {
 }
 
 /// collect 返回字符串的所有权容器（指针需存活到下次 collect）
-/// v2 双 cell 模式下固定返回 2 个值（top + bottom），共享 metric_id "current"
+/// v2 新 ABI：1 个 metric 返回 1 条 MetricValueV2，cells 数组含 2 段文本（top + bottom）
 static CACHED_STRINGS: Mutex<Option<CachedStrings>> = Mutex::new(None);
 
 struct CachedStrings {
-    _strings: Vec<CString>,
-    _values: Vec<MetricValueV2>,
+    _strings: Vec<CString>,           // cell 文本所有权
+    _cell_ptrs: Vec<*const c_char>,   // cells 数组（NULL 结尾）
+    _value: MetricValueV2,            // 单条 metric value
 }
 unsafe impl Send for CachedStrings {}
 unsafe impl Sync for CachedStrings {}
@@ -64,14 +65,18 @@ fn has_bit(mask: u32, bit: u32) -> bool {
 // 静态元数据
 // ---------------------------------------------------------------------
 
-/// 本插件仅 1 个指标，但 collect 会返回 2 个 MetricValueV2（top + bottom cell）
-/// 宿主 collect_slots 会把同 metric_id 的连续 v2 值配对为 LayoutSlot::Double
+/// 本插件仅 1 个指标，collect 返回 1 条 MetricValueV2，cells 数组含 2 段文本（top + bottom）。
+/// 网格申请 2×1：占用 2 行 1 列（纵向 2 cell），宿主排版引擎据此分配空间。
 static METRIC_SETTINGS: [MetricInfo; 1] = [MetricInfo {
     id: c"current".as_ptr(),
     name: c"天气".as_ptr(),
     description: c"滚动显示当前天气/今日预报/明日预报".as_ptr(),
     enabled: true,
 }];
+
+/// 每个 metric 的网格申请（与 metrics 平行，长度 = metric_count）
+/// 2×1：纵向 2 cell，top 显示城市/星期或预报时段，bottom 显示温度/emoji
+static GRIDS: [GridRequest; 1] = [GridRequest::CELL_2X1];
 
 /// 配置项：城市（文本）+ 滚动间隔（数字）
 static CONFIG_ITEMS: [ConfigItem; 2] = [
@@ -114,6 +119,7 @@ pub unsafe extern "C" fn plugin_get_info() -> *const PluginInfoV2 {
         metrics: METRIC_SETTINGS.as_ptr(),
         config_count: CONFIG_ITEMS.len() as u32,
         configs: CONFIG_ITEMS.as_ptr(),
+        grids: GRIDS.as_ptr(),
     };
     &INFO
 }
@@ -221,40 +227,40 @@ pub unsafe extern "C" fn plugin_collect(mask: u32, count_out: *mut u32) -> *cons
     let idx = (elapsed_ms / interval_ms) as usize % pages.len();
     let (top_text, bottom_text) = &pages[idx];
 
-    // 5. 组装 2 个 MetricValueV2（共享 metric_id "current"）
+    // 5. 组装 1 个 MetricValueV2，cells = [top, bottom, NULL]
+    //    v2 新 ABI：每 metric 返回 1 条，cells 数组含全部格文本（NULL 结尾）
     let mut strings: Vec<CString> = Vec::new();
-    let mut values: Vec<MetricValueV2> = Vec::new();
+    let mut cell_ptrs: Vec<*const c_char> = Vec::new();
 
     let top_cstr = CString::new(top_text.as_str()).unwrap();
-    let top_ptr = top_cstr.as_ptr();
+    cell_ptrs.push(top_cstr.as_ptr());
     strings.push(top_cstr);
-    values.push(MetricValueV2 {
-        metric_id: c"current".as_ptr(),
-        cell_text: top_ptr,
-        level: 0,
-    });
 
-    // bottom 空字符串时也占位（保证 collect_slots 能配对为 Double）
+    // bottom 空字符串时也占位（保证 cells 数量 = 2，对应 2×1 网格的满格布局）
     let bot_cstr = CString::new(bottom_text.as_str()).unwrap();
-    let bot_ptr = bot_cstr.as_ptr();
+    cell_ptrs.push(bot_cstr.as_ptr());
     strings.push(bot_cstr);
-    values.push(MetricValueV2 {
+
+    cell_ptrs.push(std::ptr::null()); // NULL 结尾
+
+    let value = MetricValueV2 {
         metric_id: c"current".as_ptr(),
-        cell_text: bot_ptr,
+        cells: cell_ptrs.as_ptr(),
         level: 0,
-    });
+    };
 
-    let count = values.len() as u32;
-    let ret_ptr = values.as_ptr();
-
-    // 保持字符串所有权存活到下次 collect
+    // 保持字符串 + cells 数组 + value 存活到下次 collect
     let mut cs = CACHED_STRINGS.lock().unwrap_or_else(|e| e.into_inner());
     *cs = Some(CachedStrings {
         _strings: strings,
-        _values: values,
+        _cell_ptrs: cell_ptrs,
+        _value: value,
     });
 
-    unsafe { *count_out = count };
+    // 从缓存取 value 指针（确保指向存活对象，cs 守卫在函数返回时 drop，
+    // 但 CachedStrings 存在 static CACHED_STRINGS 中，下次 collect 才被替换）
+    let ret_ptr = &cs.as_ref().unwrap()._value as *const MetricValueV2;
+    unsafe { *count_out = 1 };
     ret_ptr
 }
 
