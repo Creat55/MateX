@@ -8,7 +8,7 @@
 use chrono::{Datelike, Local, Timelike};
 use monitor_plugin_abi::{
     ABI_VERSION_V2, CONFIG_KIND_NUMBER, CONFIG_KIND_TEXT, ConfigItem, GridRequest, HostApi,
-    MetricInfo, MetricValueV2, PluginInfoV2,
+    MetricValueV2, PluginInfoV2,
 };
 use serde::Deserialize;
 use std::ffi::{CStr, CString, c_char};
@@ -35,7 +35,7 @@ struct WeatherCache {
 }
 
 /// collect 返回字符串的所有权容器（指针需存活到下次 collect）
-/// v2 新 ABI：1 个 metric 返回 1 条 MetricValueV2，cells 数组含 2 段文本（top + bottom）
+/// v2 新 ABI：一个插件返回 1 条 MetricValueV2，cells 数组含 2 段文本（top + bottom）
 static CACHED_STRINGS: Mutex<Option<CachedStrings>> = Mutex::new(None);
 
 struct CachedStrings {
@@ -53,30 +53,22 @@ static ROTATION_EPOCH: OnceLock<Instant> = OnceLock::new();
 /// 后台请求锁：防止重复 spawn 请求线程（true=有请求正在进行）
 static FETCHING: Mutex<bool> = Mutex::new(false);
 
-// 指标位掩码：与 METRIC_SETTINGS 顺序一致（仅 1 个指标）
-const CURRENT: u32 = 0;
+// v2 mask 语义：bit 0 = 插件整体开关（host 层为 v2 插件构造 1 个伪 metric，
+// mask bit 0 即该伪 metric 的 enabled 状态）。1=启用，0=禁用。
+const PLUGIN_ENABLED_BIT: u32 = 0;
 
 #[inline]
-fn has_bit(mask: u32, bit: u32) -> bool {
-    mask & (1 << bit) != 0
+fn is_plugin_enabled(mask: u32) -> bool {
+    mask & (1 << PLUGIN_ENABLED_BIT) != 0
 }
 
 // ---------------------------------------------------------------------
 // 静态元数据
 // ---------------------------------------------------------------------
 
-/// 本插件仅 1 个指标，collect 返回 1 条 MetricValueV2，cells 数组含 2 段文本（top + bottom）。
-/// 网格申请 2×1：占用 2 行 1 列（纵向 2 cell），宿主排版引擎据此分配空间。
-static METRIC_SETTINGS: [MetricInfo; 1] = [MetricInfo {
-    id: c"current".as_ptr(),
-    name: c"天气".as_ptr(),
-    description: c"滚动显示当前天气/今日预报/明日预报".as_ptr(),
-    enabled: true,
-}];
-
-/// 每个 metric 的网格申请（与 metrics 平行，长度 = metric_count）
-/// 2×1：纵向 2 cell，top 显示城市/星期或预报时段，bottom 显示温度/emoji
-static GRIDS: [GridRequest; 1] = [GridRequest::CELL_2X1];
+/// 网格申请 2×1：占用 2 行 1 列（纵向 2 cell）。
+/// top 显示城市/星期或预报时段，bottom 显示温度/emoji。
+/// v2 新 ABI：单个 grid 字段，不再数组。
 
 /// 配置项：城市（文本）+ 滚动间隔（数字）
 static CONFIG_ITEMS: [ConfigItem; 2] = [
@@ -115,11 +107,9 @@ pub unsafe extern "C" fn plugin_get_info() -> *const PluginInfoV2 {
         version: c"0.5.0".as_ptr(),
         author: c"Creat.wu".as_ptr(),
         description: c"基于 wttr.in 的双 cell 滚动天气显示".as_ptr(),
-        metric_count: METRIC_SETTINGS.len() as u32,
-        metrics: METRIC_SETTINGS.as_ptr(),
         config_count: CONFIG_ITEMS.len() as u32,
         configs: CONFIG_ITEMS.as_ptr(),
-        grids: GRIDS.as_ptr(),
+        grid: GridRequest::CELL_2X1,
     };
     &INFO
 }
@@ -171,14 +161,12 @@ pub unsafe extern "C" fn plugin_config_update(key: *const c_char, value: *const 
     }
 }
 
+/// v2 collect：一个插件 = 一个整体输出，返回单个 MetricValueV2 指针。
+/// `mask` 的 bit 0 = 插件整体开关（1=启用，0=禁用，禁用时返回 null）。
+/// 返回 null 表示本帧无数据。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn plugin_collect(mask: u32, count_out: *mut u32) -> *const MetricValueV2 {
-    if count_out.is_null() {
-        return std::ptr::null();
-    }
-
-    if !has_bit(mask, CURRENT) {
-        unsafe { *count_out = 0 };
+pub unsafe extern "C" fn plugin_collect(mask: u32) -> *const MetricValueV2 {
+    if !is_plugin_enabled(mask) {
         return std::ptr::null();
     }
 
@@ -216,7 +204,6 @@ pub unsafe extern "C" fn plugin_collect(mask: u32, count_out: *mut u32) -> *cons
     };
 
     if pages.is_empty() {
-        unsafe { *count_out = 0 };
         return std::ptr::null();
     }
 
@@ -227,8 +214,8 @@ pub unsafe extern "C" fn plugin_collect(mask: u32, count_out: *mut u32) -> *cons
     let idx = (elapsed_ms / interval_ms) as usize % pages.len();
     let (top_text, bottom_text) = &pages[idx];
 
-    // 5. 组装 1 个 MetricValueV2，cells = [top, bottom, NULL]
-    //    v2 新 ABI：每 metric 返回 1 条，cells 数组含全部格文本（NULL 结尾）
+    // 5. 组装 MetricValueV2，cells = [top, bottom, NULL]
+    //    v2 新 ABI：一个插件返回 1 条，cells 数组含全部格文本（NULL 结尾）
     let mut strings: Vec<CString> = Vec::new();
     let mut cell_ptrs: Vec<*const c_char> = Vec::new();
 
@@ -244,7 +231,6 @@ pub unsafe extern "C" fn plugin_collect(mask: u32, count_out: *mut u32) -> *cons
     cell_ptrs.push(std::ptr::null()); // NULL 结尾
 
     let value = MetricValueV2 {
-        metric_id: c"current".as_ptr(),
         cells: cell_ptrs.as_ptr(),
         level: 0,
     };
@@ -259,9 +245,7 @@ pub unsafe extern "C" fn plugin_collect(mask: u32, count_out: *mut u32) -> *cons
 
     // 从缓存取 value 指针（确保指向存活对象，cs 守卫在函数返回时 drop，
     // 但 CachedStrings 存在 static CACHED_STRINGS 中，下次 collect 才被替换）
-    let ret_ptr = &cs.as_ref().unwrap()._value as *const MetricValueV2;
-    unsafe { *count_out = 1 };
-    ret_ptr
+    &cs.as_ref().unwrap()._value as *const MetricValueV2
 }
 
 #[unsafe(no_mangle)]

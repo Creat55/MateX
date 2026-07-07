@@ -185,11 +185,7 @@ pub fn layout(input: LayoutInput) -> Scene {
         placed_tiles.push(PlacedTile { content: tile.content.clone(), rect: tile_rect, cell_rects });
     }
 
-    Scene {
-        tiles: placed_tiles,
-        width: area_w,
-        height: area_h,
-    }
+    Scene { tiles: placed_tiles, width: area_w, height: area_h }
 }
 
 /// 由 tile 内容 + 外框 + 单元格尺寸，算实际显示格 rects。
@@ -272,12 +268,7 @@ fn grid_cell_rects(
 fn row_span_rects(tile_rect: PixelRect, rows: usize, cell_h: i32, gap_y: i32, span_w: i32) -> Vec<PixelRect> {
     let mut out = Vec::with_capacity(rows);
     for r in 0..rows {
-        out.push(PixelRect {
-            x: tile_rect.x,
-            y: tile_rect.y + r as i32 * (cell_h + gap_y),
-            w: span_w,
-            h: cell_h,
-        });
+        out.push(PixelRect { x: tile_rect.x, y: tile_rect.y + r as i32 * (cell_h + gap_y), w: span_w, h: cell_h });
     }
     out
 }
@@ -296,24 +287,10 @@ mod tests {
 
     fn v2_tile(key: &str, rows: u8, cols: u8, cells: Vec<&str>) -> Tile {
         let grid = GridRequest { rows, cols };
-        Tile::v2(
-            cells.into_iter().map(String::from).collect(),
-            grid,
-            Align::Left,
-            0,
-        )
-        .with_key(key)
+        Tile::v2(cells.into_iter().map(String::from).collect(), grid, Align::Left, 0).with_key(key)
     }
 
-    const INPUT: LayoutInput = LayoutInput {
-        tiles: &[],
-        area_w: 200,
-        area_h: 40,
-        cell_w: 96,
-        cell_h: 18,
-        gap_x: 4,
-        gap_y: 2,
-    };
+    const INPUT: LayoutInput = LayoutInput { tiles: &[], area_w: 200, area_h: 40, cell_w: 96, cell_h: 18, gap_x: 4, gap_y: 2 };
 
     fn build(tiles: &[Tile]) -> Scene {
         layout(LayoutInput { tiles, ..INPUT })
@@ -351,7 +328,7 @@ mod tests {
         // a @ (0,0)，c @ (0,1)，b @ (1, 0..1)
         assert_eq!(s.tiles[0].rect.x, s.tiles[2].rect.x); // a.x == c.x（同列）
         assert_ne!(s.tiles[0].rect.x, s.tiles[1].rect.x); // a.x != b.x（不同列）
-        // b 是 2×1，cell_rects 应为 2 个
+                                                          // b 是 2×1，cell_rects 应为 2 个
         assert_eq!(s.tiles[1].cell_rects.len(), 2);
     }
 

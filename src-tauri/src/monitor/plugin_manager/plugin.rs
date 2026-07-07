@@ -60,9 +60,9 @@ pub struct PluginHandle {
     /// 由主程序在启动时或前端修改开关后通过 set_mask 写入，
     /// 采集线程直接读取，避免每秒从 HashMap 重算。
     mask: AtomicU32,
-    /// v2 每个 metric 的网格申请（metric_id → GridRequest）。
-    /// v1 插件为空 map；collect 时按 metric_id 查表填入 SafeMetricValueV2.grid。
-    grids: std::collections::HashMap<String, GridRequest>,
+    /// 网格申请。
+    /// v1 恒为 1×1（每个 metric 一格）；v2 来自插件 PluginInfoV2.grid（单个）。
+    grid: GridRequest,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -108,9 +108,8 @@ pub struct SafeMetricValueV1 {
 }
 #[derive(Debug, Clone)]
 pub struct SafeMetricValueV2 {
-    pub metric_id: String,
     pub level: u32,
-    /// v2 网格申请（1×1 / 1×2 / 2×1 / 2×2）。由 PluginHandle 从 PluginInfoV2.grids 读取并填入。
+    /// v2 网格申请（1×1 / 1×2 / 2×1 / 2×2）。来自插件 PluginInfoV2.grid。
     pub grid: GridRequest,
     /// v2 cell 文本数组。数量语义见 monitor_plugin_abi::MetricValueV2 文档：
     ///   len == rows*cols → 每格一段；len == rows 且 cols==2 → 每行横跨；
@@ -267,7 +266,7 @@ impl PluginHandle {
             config_update_fn: None,
             _shutdown_fn: shutdown_fn_ptr,
             mask: AtomicU32::new(0),
-            grids: std::collections::HashMap::new(),
+            grid: GridRequest::CELL_1X1,
         }))
     }
 
@@ -296,7 +295,7 @@ impl PluginHandle {
             }
         }
 
-        // collect（v2 用 PluginCollectV2Fn，返回 MetricValueV2）
+        // collect（v2 用 PluginCollectV2Fn，返回单个 MetricValueV2 指针，无 count_out）
         let collect_v2_fn: PluginCollectV2Fn = {
             let sym: Symbol<PluginCollectV2Fn> = unsafe {
                 library.get(b"plugin_collect").map_err(|_| AppError::PluginError(format!("插件格式不匹配:{}", plugin_name)))?
@@ -308,9 +307,8 @@ impl PluginHandle {
             unsafe { library.get::<PluginConfigUpdateFn>(b"plugin_config_update").ok().map(|sym| *sym) };
         let shutdown_fn_ptr: Option<PluginShutdownFn> = unsafe { library.get::<PluginShutdownFn>(b"plugin_shutdown").ok().map(|sym| *sym) };
 
-        // 读取每个 metric 的网格申请（grids 数组与 metrics 平行，长度 = metric_count）
-        // 构造 metric_id → GridRequest 映射，供 collect 时填入 SafeMetricValueV2.grid。
-        let grids = unsafe { read_grids_map(raw_info) };
+        // v2 单个 grid（非法值兜底为 2×1，旧 v2 默认行为）
+        let grid = if raw_info.grid.is_valid() { raw_info.grid } else { GridRequest::CELL_2X1 };
 
         Ok(Some(Self {
             library,
@@ -320,7 +318,7 @@ impl PluginHandle {
             config_update_fn,
             _shutdown_fn: shutdown_fn_ptr,
             mask: AtomicU32::new(0),
-            grids,
+            grid,
         }))
     }
 
@@ -378,14 +376,11 @@ impl PluginHandle {
                 }
             }
             PluginCollectFnPtr::V2(fn_ptr) => {
-                // v2 路径：按 metric_id 查表填入 grid
-                let v_ptr = unsafe { fn_ptr(mask, &mut count) };
-                if !v_ptr.is_null() && count != 0 {
-                    for mv in unsafe { std::slice::from_raw_parts(v_ptr, count as usize) } {
-                        let mid = unsafe { ffi_str(mv.metric_id) };
-                        let grid = self.grids.get(&mid).copied().unwrap_or(GridRequest { rows: 2, cols: 1 });
-                        vec.push(convert_metric_value_v2(mv, grid));
-                    }
+                // v2 路径：一个插件返回单个 MetricValueV2 指针（无 count_out）
+                let v_ptr = unsafe { fn_ptr(mask) };
+                if !v_ptr.is_null() {
+                    let mv = unsafe { &*v_ptr };
+                    vec.push(convert_metric_value_v2(mv, self.grid));
                 }
             }
         }
@@ -435,9 +430,21 @@ unsafe fn convert_plugin_info_v1(raw: &PluginInfo) -> SafePluginInfo {
     }
 }
 
-/// 一次性将 FFI 的 PluginInfoV2 转为 SafePluginInfo
+/// 一次性将 FFI 的 PluginInfoV2 转为 SafePluginInfo。
+///
+/// v2 不再有 metric 概念，但 host 层为兼容前端开关 / mask / order 机制，
+/// 构造 1 个伪 metric（id = plugin_id, name = plugin.name）。
+/// 这样前端看到的 v2 插件就是一个单一开关，mask bit 0 即插件整体开关。
 unsafe fn convert_plugin_info_v2(raw: &PluginInfoV2) -> SafePluginInfo {
-    let metrics = unsafe { convert_metric_infos(raw.metrics, raw.metric_count) };
+    let pid = ffi_str(raw.id);
+    let pname = ffi_str(raw.name);
+    let pdesc = ffi_str(raw.description);
+    let metrics = vec![SafeMetricInfo {
+        id: pid.clone(),
+        name: pname,
+        description: pdesc,
+        enabled: true,
+    }];
     let configs = if raw.configs.is_null() || raw.config_count == 0 {
         Vec::new()
     } else {
@@ -447,7 +454,7 @@ unsafe fn convert_plugin_info_v2(raw: &PluginInfoV2) -> SafePluginInfo {
             .collect()
     };
     SafePluginInfo {
-        id: ffi_str(raw.id),
+        id: pid,
         name: ffi_str(raw.name),
         version: ffi_str(raw.version),
         author: ffi_str(raw.author),
@@ -503,31 +510,11 @@ fn convert_metric_value_v1(raw_value: &MetricValue) -> SafeMetricValueEnum {
 fn convert_metric_value_v2(raw_value: &MetricValueV2, grid: GridRequest) -> SafeMetricValueEnum {
     let cells = unsafe { read_cstring_array(raw_value.cells) };
     SafeMetricValueEnum::V2(SafeMetricValueV2 {
-        metric_id: unsafe { ffi_str(raw_value.metric_id) },
         level: raw_value.level,
         grid,
         cells,
         align_left: false, // 默认右对齐，由 PluginManager::collect 根据 PluginConfigs 覆盖
     })
-}
-
-/// 读取 v2 插件 PluginInfoV2.grids 数组，构造 metric_id → GridRequest 映射。
-/// grids 与 metrics 平行（同长度 = metric_count），按索引对应。
-unsafe fn read_grids_map(raw: &PluginInfoV2) -> std::collections::HashMap<String, GridRequest> {
-    let mut map = std::collections::HashMap::new();
-    if raw.grids.is_null() || raw.metrics.is_null() || raw.metric_count == 0 {
-        return map;
-    }
-    let metrics_slice = unsafe { std::slice::from_raw_parts(raw.metrics, raw.metric_count as usize) };
-    let grids_slice = unsafe { std::slice::from_raw_parts(raw.grids, raw.metric_count as usize) };
-    for (m, g) in metrics_slice.iter().zip(grids_slice.iter()) {
-        let mid = unsafe { ffi_str(m.id) };
-        // 约束 rows/cols ∈ {1,2}；非法值兜底为 2×1（旧 v2 默认行为）
-        let rows = if g.rows == 1 || g.rows == 2 { g.rows } else { 2 };
-        let cols = if g.cols == 1 || g.cols == 2 { g.cols } else { 1 };
-        map.insert(mid, GridRequest { rows, cols });
-    }
-    map
 }
 
 /// 读取 NULL 结尾的 `*const *const c_char` 数组为 Vec<String>。

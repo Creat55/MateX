@@ -105,13 +105,7 @@ impl Tile {
         Self {
             key: String::new(),
             grid: GridRequest::CELL_1X1,
-            content: TileContent::V1Text {
-                label: label.into(),
-                value,
-                decimals,
-                unit: unit.into(),
-                level,
-            },
+            content: TileContent::V1Text { label: label.into(), value, decimals, unit: unit.into(), level },
         }
     }
 
@@ -120,11 +114,7 @@ impl Tile {
     /// `grid` 应来自插件 `PluginInfoV2.grids`；`align` 由宿主 PluginConfigs 决定；
     /// `cells` 长度决定横跨合并方式（见 [`TileContent::V2Text`] 文档）。
     pub fn v2(cells: Vec<String>, grid: GridRequest, align: Align, level: u32) -> Self {
-        Self {
-            key: String::new(),
-            grid,
-            content: TileContent::V2Text { cells, align, level },
-        }
+        Self { key: String::new(), grid, content: TileContent::V2Text { cells, align, level } }
     }
 
     /// 设置排序 key（builder 风格，链式调用）。
@@ -139,20 +129,10 @@ impl Tile {
 #[derive(Debug, Clone)]
 pub enum TileContent {
     /// v1：宿主按 label / value / unit 三段式渲染。
-    V1Text {
-        label: String,
-        value: f64,
-        decimals: u32,
-        unit: String,
-        level: u32,
-    },
+    V1Text { label: String, value: f64, decimals: u32, unit: String, level: u32 },
     /// v2：宿主按 cells 数组渲染，每个 cell 一段文本（支持 emoji）。
     /// align 由宿主 PluginConfigs 决定，不传给插件。
-    V2Text {
-        cells: Vec<String>,
-        align: Align,
-        level: u32,
-    },
+    V2Text { cells: Vec<String>, align: Align, level: u32 },
     /// v3（预留）：插件自绘。渲染器把 render target 子区域交给插件。
     /// 当前未实现，渲染器遇到此变体会跳过。
     #[allow(dead_code)]

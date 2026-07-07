@@ -344,6 +344,11 @@ impl D2dRenderer {
     /// 关联函数（非 &self 方法）：避免 render() 中同时借用 self.target / self.brush /
     /// self.text_format_* 时与 self.display 的 split-borrow 冲突，从而省去每帧 4 次
     /// COM AddRef/Release（.clone()）。对高频重绘场景能减少同步开销。
+    ///
+    /// **裁剪（硬性规定）**：用 PushAxisAlignedClip 把绘制范围限制在 `rect` 内，
+    /// 保证 96px cell width 不超出、不换行。文字超长部分被裁掉，不会溢出到相邻 cell。
+    /// 用 D2D1_ANTIALIAS_MODE_ALIASED（非抗锯齿）做 clip——文字本身仍走 ClearType 抗锯齿，
+    /// clip 边缘用 aliased 即可，性能优于 AA clip。
     fn draw_text(
         target: &ID2D1DCRenderTarget,
         brush: &ID2D1SolidColorBrush,
@@ -359,14 +364,18 @@ impl D2dRenderer {
         }
         // 文本 → UTF-16（DrawText 接收 &[u16]，无需 NUL 结尾，长度由 len 决定）
         let wide: Vec<u16> = text.encode_utf16().collect();
-        let layout_rect = D2D_RECT_F {
+        let clip_rect = D2D_RECT_F {
             left: rect.x as f32,
             top: rect.y as f32,
             right: rect.right() as f32,
             bottom: rect.bottom() as f32,
         };
+        // layout_rect 与 clip_rect 相同：文字在 cell 内排版，超出部分被 clip 裁掉
+        let layout_rect = clip_rect;
         let format = if align_left { format_left } else { format_right };
         unsafe {
+            // PushAxisAlignedClip：开启裁剪栈（必须与 PopAxisAlignedClip 配对）
+            target.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_ALIASED);
             // SetColor 接收 *const D2D1_COLOR_F，&color 隐式协变
             brush.SetColor(&color);
             // DrawText: string=&[u16], layoutrect=*const D2D_RECT_F（& 自动协变）, 返回 ()
@@ -378,6 +387,8 @@ impl D2dRenderer {
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
+            // PopAxisAlignedClip：关闭当前裁剪层
+            target.PopAxisAlignedClip();
         }
     }
 }

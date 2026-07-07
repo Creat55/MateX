@@ -68,18 +68,20 @@ impl PluginManager {
         // 0. 预取对齐配置（短锁），collect 中直接查 HashMap
         let align_map = self.alignments.lock().unwrap().clone();
 
-        // 1. 采集所有插件的 metric，同时记录每个 metric 的 key（pluginId$metricId）
+        // 1. 采集所有插件的 metric，同时记录每个 metric 的 key
+        //    v1: pluginId$metricId（一个插件可多 metric）
+        //    v2: pluginId$pluginId（一个插件 = 一个整体，伪 metric_id = plugin_id）
         let mut keyed: Vec<(String, SafeMetricValueEnum)> = Vec::new();
         for plugin in self.all_plugins() {
             let pid = plugin.info.id.as_str();
             for mut mv in plugin.collect() {
-                // v2 值填充对齐配置（v1 不用，保持默认 false）
                 let key = match &mut mv {
                     SafeMetricValueEnum::V1(v) => MetricEnabledState::to_metric_key(pid, &v.metric_id),
                     SafeMetricValueEnum::V2(v) => {
                         let align_left = align_map.get(pid).copied().unwrap_or(false);
                         v.align_left = align_left;
-                        MetricEnabledState::to_metric_key(pid, &v.metric_id)
+                        // v2 无 metric_id 概念，用 plugin_id 作为伪 metric_id 拼 key
+                        MetricEnabledState::to_metric_key(pid, pid)
                     }
                 };
                 keyed.push((key, mv));
