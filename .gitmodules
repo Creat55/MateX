@@ -1,0 +1,6 @@
+[submodule "monitor_plugin_abi"]
+	path = monitor_plugin_abi
+	url = https://github.com/Creat55/monitor_plugin_abi.git
+[submodule "sysinfo_plugin"]
+	path = sysinfo_plugin
+	url = https://github.com/Creat55/sysinfo_plugin.git
