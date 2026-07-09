@@ -78,7 +78,7 @@ pub fn init_taskbar_monitor(app: &AppHandle, monitor: Arc<plugin_manager::Plugin
         let metric_state = app.state::<Mutex<MetricEnabledState>>();
         let mut metric_state = metric_state.lock().unwrap();
         for plugin in monitor.all_plugins() {
-            let plugin_id = &plugin.info.id;
+            let plugin_id = &plugin.info().id;
             for metric in plugin.metrics_info() {
                 let metric_id = &metric.id;
                 let key = MetricEnabledState::to_metric_key(plugin_id, metric_id);
@@ -154,11 +154,11 @@ pub fn init_taskbar_monitor(app: &AppHandle, monitor: Arc<plugin_manager::Plugin
             let mut v1_count = 0usize;
             let mut v2_count = 0usize;
             for plugin in monitor.all_plugins() {
-                let pid = plugin.info.id.as_str();
+                let pid = plugin.info().id.as_str();
                 for m in plugin.metrics_info() {
                     let key = MetricEnabledState::to_metric_key(pid, m.id.as_str());
                     if guard.metrics.get(&key).copied().unwrap_or(false) {
-                        if plugin.info.abi_version >= 2 {
+                        if plugin.info().abi_version >= 2 {
                             v2_count += 1;
                         } else {
                             v1_count += 1;
@@ -219,7 +219,7 @@ pub fn init_taskbar_monitor(app: &AppHandle, monitor: Arc<plugin_manager::Plugin
 
             while running_bg.load(Ordering::Relaxed) {
                 // 直接用插件缓存的 mask，不读取 metric_enabled state（mask 由 set_metric_enabled 命令更新）
-                let tiles = monitor_bg.collect_tiles();
+                let tiles = monitor_bg.fetch_tiles();
                 {
                     let mut data_guard = monitor_data_bg.lock().unwrap();
                     *data_guard = tiles;

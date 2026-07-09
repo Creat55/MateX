@@ -43,6 +43,8 @@ pub mod render;
 
 use monitor_plugin_abi::GridRequest;
 
+use crate::monitor::plugin_manager::plugin_handle::Metric;
+
 /// 像素矩形（屏幕物理坐标）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PixelRect {
@@ -152,6 +154,34 @@ impl Tile {
     }
 }
 
+// =====================================================================
+//  Renderable trait
+//  ---------------------------------------------------------------------
+//  把"数据 → Tile"的转换抽象出来。Metric（v1/v2 数据包装）实现此 trait，
+//  唯一的版本 match 发生在 render() 里，调用方拿到的是统一的 Tile。
+//
+//  分层意义：
+//    - PluginCollector::collect 返回 Vec<Metric>（原始数据，不掺渲染逻辑）
+//    - PluginManager 调 metric.render(&ctx) 得到 Tile
+//    - 渲染器只认 Tile，不关心数据来源
+// =====================================================================
+
+/// 渲染上下文：Metric 转成 Tile 需要的宿主侧信息（插件 id、网格、对齐）。
+#[derive(Debug, Clone, Copy)]
+pub struct RenderCtx<'a> {
+    /// 插件 id（用于构造排序 key `pluginId$metricId`）
+    pub plugin_id: &'a str,
+    /// 网格申请。v1 恒为 CELL_1X1；v2 来自 PluginInfoV2.grid
+    pub grid: GridRequest,
+    /// 文字对齐。v1 忽略；v2 由宿主 PluginConfigs 决定
+    pub align: Align,
+}
+
+/// 可渲染：把数据转换成 Tile。
+pub trait Renderable {
+    fn render(&self, ctx: &RenderCtx<'_>) -> Tile;
+}
+
 /// 排版结果：一个 tile 在屏幕上的位置 + 实际显示格 rects。
 #[derive(Debug, Clone)]
 pub struct PlacedTile {
@@ -169,4 +199,34 @@ pub struct Scene {
     pub tiles: Vec<PlacedTile>,
     pub width: i32,
     pub height: i32,
+}
+
+impl Renderable for Metric {
+    /// 把数据转换成 Tile。这里是唯一的版本 match。
+    /// v1：1×1 网格，label/value/unit 三段式。
+    /// v2：用 ctx.grid，cells 数组整文本，align 来自 ctx。
+    fn render(&self, ctx: &RenderCtx<'_>) -> Tile {
+        match self {
+            Metric::V1(v) => Tile {
+                key: MetricKey::new(ctx.plugin_id, &v.metric_id),
+                grid: GridRequest::CELL_1X1,
+                content: TileContent::V1Text { label: v.label.clone(), value: v.value, decimals: v.decimals, unit: v.unit.clone(), level: v.level },
+            },
+            Metric::V2(v) => Tile {
+                // v2 一个插件 = 一个整体，key = pluginId$pluginId
+                key: MetricKey::new(ctx.plugin_id, ctx.plugin_id),
+                grid: ctx.grid,
+                content: TileContent::V2Text { cells: v.cells.clone(), align: ctx.align, level: v.level },
+            },
+        }
+    }
+}
+/// metric key 拼接（pluginId$metricId），与 config.rs 的 MetricEnabledState::to_metric_key 对齐。
+/// 此处仅用于给 Tile.key 赋值，实际顺序/开关由 PluginManager 管理。
+struct MetricKey;
+
+impl MetricKey {
+    fn new(plugin_id: &str, metric_id: &str) -> String {
+        format!("{}${}", plugin_id, metric_id)
+    }
 }

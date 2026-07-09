@@ -2,8 +2,8 @@
 // 演示 v2 双 cell 模式 + 滚动：每页 top + bottom 两行，按间隔在多页间切换
 // 数据源：wttr.in JSON API（支持中文城市名）
 //
-// 重要：fetch_weather 在后台线程异步执行，collect 永不阻塞。
-// 首次缓存为空时返回"⏳ 加载中"占位，后台请求完成后下次 collect 自动用真实数据。
+// 重要：fetch_weather  fetch 永不阻塞。
+// 首次缓存为空时返回"⏳ 加载中"占位，后台请求完成后下次  fetch 自动用真实数据。
 
 use chrono::{Datelike, Local, Timelike};
 use monitor_plugin_abi::{
@@ -11,9 +11,13 @@ use monitor_plugin_abi::{
     MetricValueV2, PluginInfoV2,
 };
 use serde::Deserialize;
-use std::ffi::{CStr, CString, c_char};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::{Mutex, OnceLock};
+use std::thread::JoinHandle;
 use std::time::Instant;
+use windows::Win32::Networking::WinHttp::WinHttpCloseHandle;
+use windows::core::PCWSTR;
+use windows::core::w;
 
 // ---------------------------------------------------------------------
 // 全局状态
@@ -34,24 +38,25 @@ struct WeatherCache {
     json: WttrResponse,
 }
 
-/// collect 返回字符串的所有权容器（指针需存活到下次 collect）
+/// fetch 返回字符串的所有权容器（指针需存活到下次 fetch）
 /// v2 新 ABI：一个插件返回 1 条 MetricValueV2，cells 数组含 2 段文本（top + bottom）
 static CACHED_STRINGS: Mutex<Option<CachedStrings>> = Mutex::new(None);
 
 struct CachedStrings {
-    _strings: Vec<CString>,           // cell 文本所有权
-    _cell_ptrs: Vec<*const c_char>,   // cells 数组（NULL 结尾）
-    _value: MetricValueV2,            // 单条 metric value
+    _strings: Vec<CString>,         // cell 文本所有权
+    _cell_ptrs: Vec<*const c_char>, // cells 数组（NULL 结尾）
+    _value: MetricValueV2,          // 单条 metric value
 }
 unsafe impl Send for CachedStrings {}
 unsafe impl Sync for CachedStrings {}
 
-/// 滚动时钟基准（首次 collect 时初始化，永不重置）
+/// 滚动时钟基准（首次 fetch 时初始化，永不重置）
 /// 这样即使天气数据 10 分钟刷新一次，滚动位置也是连续的
 static ROTATION_EPOCH: OnceLock<Instant> = OnceLock::new();
 
-/// 后台请求锁：防止重复 spawn 请求线程（true=有请求正在进行）
-static FETCHING: Mutex<bool> = Mutex::new(false);
+/// 后台请求线程句柄：plugin_shutdown 时 join 等待退出，避免 DLL 卸载导致野指针崩溃。
+/// None = 当前无请求线程；Some(handle) = 有线程在跑（已退出但未 join 也算）。
+static FETCH_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 
 // v2 mask 语义：bit 0 = 插件整体开关（host 层为 v2 插件构造 1 个伪 metric，
 // mask bit 0 即该伪 metric 的 enabled 状态）。1=启用，0=禁用。
@@ -116,12 +121,12 @@ pub unsafe extern "C" fn plugin_get_info() -> *const PluginInfoV2 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn plugin_init(_host: *const HostApi) -> i32 {
-    let mut city = CITY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut city = CITY.lock().unwrap();
     if city.is_none() {
         *city = Some("Beijing".to_string());
     }
     drop(city);
-    let mut interval = INTERVAL_SEC.lock().unwrap_or_else(|e| e.into_inner());
+    let mut interval = INTERVAL_SEC.lock().unwrap();
     if interval.is_none() {
         *interval = Some(5);
     }
@@ -145,13 +150,13 @@ pub unsafe extern "C" fn plugin_config_update(key: *const c_char, value: *const 
     };
     match key_str {
         "city" => {
-            let mut city = CITY.lock().unwrap_or_else(|e| e.into_inner());
+            let mut city = CITY.lock().unwrap();
             *city = Some(value_str.to_string());
             true
         }
         "interval" => match value_str.parse::<u64>() {
             Ok(secs) if secs > 0 => {
-                let mut interval = INTERVAL_SEC.lock().unwrap_or_else(|e| e.into_inner());
+                let mut interval = INTERVAL_SEC.lock().unwrap();
                 *interval = Some(secs);
                 true
             }
@@ -161,29 +166,29 @@ pub unsafe extern "C" fn plugin_config_update(key: *const c_char, value: *const 
     }
 }
 
-/// v2 collect：一个插件 = 一个整体输出，返回单个 MetricValueV2 指针。
+/// v2 fetch：一个插件 = 一个整体输出，返回单个 MetricValueV2 指针。
 /// `mask` 的 bit 0 = 插件整体开关（1=启用，0=禁用，禁用时返回 null）。
 /// 返回 null 表示本帧无数据。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn plugin_collect(mask: u32) -> *const MetricValueV2 {
+pub unsafe extern "C" fn plugin_fetch(mask: u32) -> *const MetricValueV2 {
     if !is_plugin_enabled(mask) {
         return std::ptr::null();
     }
 
     // 1. 取当前城市 + 间隔
     let city = {
-        let guard = CITY.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = CITY.lock().unwrap();
         guard.clone().unwrap_or_else(|| "Beijing".to_string())
     };
     let interval_sec = {
-        let guard = INTERVAL_SEC.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = INTERVAL_SEC.lock().unwrap();
         guard.unwrap_or(5)
     };
 
     // 2. 判断是否需要刷新：city 变了或超过 10 分钟
-    //    异步触发后台请求，collect 永不阻塞
+    //    异步触发后台请求，fetch 永不阻塞
     let need_refresh = {
-        let guard = WEATHER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = WEATHER_CACHE.lock().unwrap();
         match guard.as_ref() {
             None => true,
             Some(c) => c.city != city || c.fetched_at.elapsed().as_secs() > 600,
@@ -196,7 +201,7 @@ pub unsafe extern "C" fn plugin_collect(mask: u32) -> *const MetricValueV2 {
     // 3. 构建所有页（每页 = (top, bottom) 两行文本）
     //    缓存为空时返回占位文本，不阻塞
     let pages: Vec<(String, String)> = {
-        let cache_guard = WEATHER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let cache_guard = WEATHER_CACHE.lock().unwrap();
         match cache_guard.as_ref() {
             None => vec![("⏳ 加载中".to_string(), String::new())],
             Some(cache) => build_pages(cache, &city),
@@ -207,7 +212,7 @@ pub unsafe extern "C" fn plugin_collect(mask: u32) -> *const MetricValueV2 {
         return std::ptr::null();
     }
 
-    // 4. 基于时间戳计算当前显示页（不受 collect 调用频率影响）
+    // 4. 基于时间戳计算当前显示页（不受 fetch 调用频率影响）
     let epoch = ROTATION_EPOCH.get_or_init(Instant::now);
     let elapsed_ms = epoch.elapsed().as_millis();
     let interval_ms = (interval_sec * 1000) as u128;
@@ -235,8 +240,8 @@ pub unsafe extern "C" fn plugin_collect(mask: u32) -> *const MetricValueV2 {
         level: 0,
     };
 
-    // 保持字符串 + cells 数组 + value 存活到下次 collect
-    let mut cs = CACHED_STRINGS.lock().unwrap_or_else(|e| e.into_inner());
+    // 保持字符串 + cells 数组 + value 存活到下次 fetch
+    let mut cs = CACHED_STRINGS.lock().unwrap();
     *cs = Some(CachedStrings {
         _strings: strings,
         _cell_ptrs: cell_ptrs,
@@ -244,44 +249,52 @@ pub unsafe extern "C" fn plugin_collect(mask: u32) -> *const MetricValueV2 {
     });
 
     // 从缓存取 value 指针（确保指向存活对象，cs 守卫在函数返回时 drop，
-    // 但 CachedStrings 存在 static CACHED_STRINGS 中，下次 collect 才被替换）
+    // 但 CachedStrings 存在 static CACHED_STRINGS 中，下次 fetch 才被替换）
     &cs.as_ref().unwrap()._value as *const MetricValueV2
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn plugin_shutdown() {
-    *CITY.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *INTERVAL_SEC.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *WEATHER_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *CACHED_STRINGS.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *FETCHING.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    *CITY.lock().unwrap() = None;
+    *INTERVAL_SEC.lock().unwrap() = None;
+    *WEATHER_CACHE.lock().unwrap() = None;
+    *CACHED_STRINGS.lock().unwrap() = None;
+    // 等待后台请求线程退出，避免 DLL 卸载后线程继续访问已释放内存导致野指针崩溃。
+    // join 会阻塞直到线程退出（fetch_weather 有 10s 超时，最多等 ~10s）。
+    if let Some(handle) = FETCH_THREAD.lock().unwrap().take() {
+        let _ = handle.join();
+    }
 }
 
 // ---------------------------------------------------------------------
 // 内部实现
 // ---------------------------------------------------------------------
 
-/// 异步请求天气：在后台线程执行，不阻塞 collect。
-/// 首次调用时 spawn 线程，后续调用如果已有请求在进行则跳过。
+/// 异步请求天气：在后台线程执行，不阻塞 fetch
+/// 首次调用时 spawn 线程；若上一个线程仍在跑则跳过（避免重复请求）。
+/// 线程句柄存 FETCH_THREAD，plugin_shutdown 时 join 等待退出。
 fn try_fetch_async(city: &str) {
-    // 检查是否已有请求在进行
-    let mut fetching = FETCHING.lock().unwrap_or_else(|e| e.into_inner());
-    if *fetching {
-        return;
+    let mut slot = FETCH_THREAD.lock().unwrap();
+    // 上一个线程还在跑（is_finished = false）：跳过本次请求
+    if let Some(h) = slot.as_ref() {
+        if !h.is_finished() {
+            return;
+        }
     }
-    *fetching = true;
-    drop(fetching);
+    // 上一个线程已退出但未 join：先 join 回收，避免资源泄漏
+    if let Some(h) = slot.take() {
+        let _ = h.join();
+    }
 
     let city_owned = city.to_string();
-    std::thread::spawn(move || {
+    let handle = std::thread::spawn(move || {
         let new_cache = fetch_weather(&city_owned);
         if let Some(c) = new_cache {
-            let mut guard = WEATHER_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = WEATHER_CACHE.lock().unwrap();
             *guard = Some(c);
         }
-        let mut fetching = FETCHING.lock().unwrap_or_else(|e| e.into_inner());
-        *fetching = false;
     });
+    *slot = Some(handle);
 }
 
 /// 请求 wttr.in JSON API，失败返回 None
@@ -290,25 +303,24 @@ fn try_fetch_async(city: &str) {
 /// 使用 Windows 系统自带的 WinHTTP API（winhttp.dll），不引入第三方 HTTP 库，
 /// 避免 ureq + tls 依赖让 DLL 体积增加 1.5MB。
 /// 超时设为 10 秒（连接/发送/接收各 10s），避免后台线程卡死。
+///
+/// 句柄管理：WinHttpOpen / WinHttpConnect / WinHttpOpenRequest 返回的 HINTERNET
+/// 用 SafeHandle 包装，Drop 自动调 WinHttpCloseHandle。无论函数从哪条路径返回，
+/// 三个句柄都会被安全释放，杜绝句柄泄漏。
 fn fetch_weather(city: &str) -> Option<WeatherCache> {
     use windows::Win32::Networking::WinHttp::*;
-    use windows::core::PCWSTR;
-    use windows::core::w;
 
     let encoded = urlencoding::encode(city);
     // URL: https://wttr.in/{city}?format=j1&lang=zh
     let path = format!("/{}?format=j1&lang=zh", encoded);
 
     // WinHTTP 需要宽字符串（UTF-16，以 \0 结尾）
-    let user_agent: Vec<u16> = "MatexWeather"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let host_wide: Vec<u16> = "wttr.in".encode_utf16().chain(std::iter::once(0)).collect();
-    let path_wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let user_agent = to_wide("MatexWeather");
+    let host_wide = to_wide("wttr.in");
+    let path_wide = to_wide(&path);
 
     unsafe {
-        // 1. 创建 WinHTTP 会话（返回 HINTERNET = *mut c_void，NULL 表示失败）
+        // 1. 创建 WinHTTP 会话（WinHttpOpen 返回 HINTERNET 裸指针，null 表示失败）
         let h_session = WinHttpOpen(
             PCWSTR(user_agent.as_ptr()),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
@@ -319,18 +331,20 @@ fn fetch_weather(city: &str) -> Option<WeatherCache> {
         if h_session.is_null() {
             return None;
         }
+        let h_session = SafeHandle::new(h_session);
         // 2. 设置超时：连接/发送/接收各 10 秒（resolve 用默认）
-        let _ = WinHttpSetTimeouts(h_session, 0, 10_000, 10_000, 10_000);
+        let _ = WinHttpSetTimeouts(h_session.raw(), 0, 10_000, 10_000, 10_000);
         // 3. 连接服务器（端口 443 = HTTPS）
-        let h_connect = WinHttpConnect(h_session, PCWSTR(host_wide.as_ptr()), 443, 0);
+        let h_connect = WinHttpConnect(h_session.raw(), PCWSTR(host_wide.as_ptr()), 443, 0);
         if h_connect.is_null() {
             return None;
         }
+        let h_connect = SafeHandle::new(h_connect);
         // 4. 创建 HTTPS GET 请求
         // WinHttpOpenRequest 第 5 参 = Referer（PCWSTR），第 6 参 = AcceptTypes（*const PCWSTR，以 NULL 结尾的指针数组）
         // 传 PCWSTR::null() 和 std::ptr::null() 表示无 Referer、接受所有类型
         let h_request = WinHttpOpenRequest(
-            h_connect,
+            h_connect.raw(),
             w!("GET"),
             PCWSTR(path_wide.as_ptr()),
             w!("HTTP/1.1"),
@@ -341,14 +355,11 @@ fn fetch_weather(city: &str) -> Option<WeatherCache> {
         if h_request.is_null() {
             return None;
         }
-        // 5. 发送请求（返回 Result<()>，Err 表示失败）
-        if WinHttpSendRequest(h_request, None, None, 0, 0, 0).is_err() {
-            return None;
-        }
-        // 6. 接收响应（第 2 参是 *mut c_void，传 null_mut；返回 Result<()>）
-        if WinHttpReceiveResponse(h_request, std::ptr::null_mut()).is_err() {
-            return None;
-        }
+        let h_request = SafeHandle::new(h_request);
+        // 5. 发送请求
+        WinHttpSendRequest(h_request.raw(), None, None, 0, 0, 0).ok()?;
+        // 6. 接收响应
+        WinHttpReceiveResponse(h_request.raw(), std::ptr::null_mut()).ok()?;
 
         // 7. 循环读取响应体
         let mut body = Vec::<u8>::new();
@@ -357,7 +368,7 @@ fn fetch_weather(city: &str) -> Option<WeatherCache> {
             let mut bytes_read: u32 = 0;
             // WinHttpReadData 返回 Result<()>，Err 或 bytes_read == 0 表示读完
             if WinHttpReadData(
-                h_request,
+                h_request.raw(),
                 buf.as_mut_ptr() as *mut _,
                 buf.len() as u32,
                 &mut bytes_read,
@@ -372,13 +383,47 @@ fn fetch_weather(city: &str) -> Option<WeatherCache> {
             body.extend_from_slice(&buf[..bytes_read as usize]);
         }
 
-        // 8. 解析 JSON
+        // 8. 解析 JSON（SafeHandle 在函数返回时自动 close 全部句柄）
         let json: WttrResponse = serde_json::from_slice(&body).ok()?;
         Some(WeatherCache {
             city: city.to_string(),
             fetched_at: Instant::now(),
             json,
         })
+    }
+}
+
+/// 字符串 → UTF-16 + NUL 结尾（WinHTTP PCWSTR 需要的格式）
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// WinHTTP HINTERNET 的 RAII 包装器：Drop 自动调用 WinHttpCloseHandle。
+/// 保证无论从哪条路径返回，句柄都被释放，杜绝泄漏。
+/// windows 0.57 中 HINTERNET 即 `*mut c_void`，不再导出类型别名。
+struct SafeHandle(*mut c_void);
+
+impl SafeHandle {
+    /// 从 WinHttpOpen/Connect/OpenRequest 的返回值构造。
+    /// 调用方应在外层完成 null 检查后再传入。
+    unsafe fn new(handle: *mut c_void) -> Self {
+        debug_assert!(!handle.is_null(), "SafeHandle 收到 null HINTERNET");
+        Self(handle)
+    }
+
+    /// 取裸句柄供后续 API 调用使用
+    fn raw(&self) -> *mut c_void {
+        self.0
+    }
+}
+
+impl Drop for SafeHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = WinHttpCloseHandle(self.0);
+            }
+        }
     }
 }
 
@@ -479,7 +524,7 @@ fn weekday_zh(w: chrono::Weekday) -> &'static str {
     }
 }
 
-/// 本地小时数 → 中文时段名（与 wttr.in 官方 4 时段对齐）
+/// 本地小时数 → 中文时段名
 /// wttr.in 官方把一天分为：早上(09-11) / 中午(12-17) / 傍晚(18-22) / 夜间(23-08)
 fn hour_to_period(hour: u32) -> &'static str {
     match hour {
@@ -495,18 +540,38 @@ fn hourly_time_to_hour(time: &str) -> u32 {
     time.parse::<u32>().unwrap_or(0) / 100
 }
 
-/// weatherCode -> emoji（按 wttr.in 编码表）
+/// 依据您整理的精细化码表转换的 Emoji 映射函数
 fn weather_code_to_emoji(code: &str) -> &'static str {
     match code {
-        "113" => "☀️",
-        "116" => "⛅",
-        "119" | "122" => "☁️",
-        "143" | "248" | "260" => "🌫️",
-        "176" | "263" | "266" | "281" | "284" | "293" | "296" | "299" | "302" | "305" | "308"
-        | "311" => "🌧️",
-        "179" | "182" | "185" | "227" | "230" | "320" | "323" | "326" | "329" | "332" | "335"
-        | "338" | "350" | "353" | "356" | "359" | "362" | "365" | "368" | "371" => "❄️",
-        "200" | "386" | "389" | "392" | "395" => "⛈️",
+        // ☀️ 晴朗与多云
+        "113" => "☀️",         // 晴天
+        "116" => "⛅",         // 晴间多云
+        "119" | "122" => "☁️", // 多云 / 阴天
+
+        // 🌫️ 雾与特殊现象
+        "143" | "248" => "🌫️", // 雾
+        "260" => "🥶",         // 冻雾
+
+        // 🌧️ 降雨与毛毛雨
+        "176" | "353" => "🌦️", // 附近零星小雨 / 小阵雨
+        "263" | "266" | "293" | "296" | "299" | "302" | "305" | "308" | "356" | "359" => "🌧️",
+
+        // 🌨️ 降雪与冻雨
+        "179" | "323" | "326" | "329" | "332" | "368" | "371" => "🌨️", // 零星雪/轻中雪/阵雪 (329为标准中雪编码)
+        "185" | "281" | "284" => "🥶",                                 // 冻毛毛雨
+        "227" | "230" => "🌬️",                                         // 吹雪 / 暴风雪
+        "311" | "314" => "🌧️",                                         // 冻雨
+        "335" | "338" => "❄️",                                         // 大雪 / 暴雪
+
+        // 🌧️ 冰雹与雨夹雪
+        "182" | "317" | "320" | "362" | "365" => "🌨️", // 雨夹雪
+        "350" | "374" | "377" => "🧊",                 // 冰雹 / 冰粒
+
+        // ⛈️ 雷暴天气
+        "200" => "🌩️",                         // 可能有雷暴
+        "386" | "389" | "392" | "395" => "⛈️", // 雷阵雨 / 雷阵雪
+
+        // 默认兜底
         _ => "🌤️",
     }
 }
@@ -514,10 +579,11 @@ fn weather_code_to_emoji(code: &str) -> &'static str {
 // ---------------------------------------------------------------------
 // serde 数据结构（wttr.in JSON 响应）
 // 字段名需与 JSON key 完全一致，故保留非 snake_case 命名
+// 仅保留渲染需要的字段，其余字段靠 serde 默认忽略（#[serde(default)] + 无对应字段自动跳过）
 // ---------------------------------------------------------------------
 
 #[derive(Deserialize)]
-#[allow(non_snake_case, dead_code)]
+#[allow(non_snake_case)]
 struct WttrResponse {
     current_condition: Vec<CurrentCondition>,
     #[serde(default)]
@@ -525,35 +591,23 @@ struct WttrResponse {
 }
 
 #[derive(Deserialize)]
-#[allow(non_snake_case, dead_code)]
+#[allow(non_snake_case)]
 struct CurrentCondition {
     temp_C: String,
     weatherCode: String,
-    weatherDesc: Vec<WeatherDesc>,
-    humidity: String,
 }
 
 #[derive(Deserialize)]
-#[allow(non_snake_case, dead_code)]
-struct WeatherDesc {
-    value: String,
-}
-
-#[derive(Deserialize)]
-#[allow(non_snake_case, dead_code)]
+#[allow(non_snake_case)]
 struct DayForecast {
-    date: String,
-    mintempC: String,
-    maxtempC: String,
     #[serde(default)]
     hourly: Vec<HourlyForecast>,
 }
 
 #[derive(Deserialize)]
-#[allow(non_snake_case, dead_code)]
+#[allow(non_snake_case)]
 struct HourlyForecast {
     time: String, // "0", "300", "1200" 等
     tempC: String,
     weatherCode: String,
-    weatherDesc: Vec<WeatherDesc>,
 }

@@ -379,12 +379,15 @@ impl D2dRenderer {
             // SetColor 接收 *const D2D1_COLOR_F，&color 隐式协变
             brush.SetColor(&color);
             // DrawText: string=&[u16], layoutrect=*const D2D_RECT_F（& 自动协变）, 返回 ()
+            // ENABLE_COLOR_FONT：启用颜色字体（emoji 等彩色字形按原色渲染，不再被单色画笔覆盖）
+            //   DirectWrite 字体回退会自动用 "Segoe UI Emoji" 渲染 emoji 字符，
+            //   但必须显式启用此选项才会走彩色字形路径。
             target.DrawText(
                 &wide,
                 format,
                 &layout_rect,
                 brush,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
             // PopAxisAlignedClip：关闭当前裁剪层

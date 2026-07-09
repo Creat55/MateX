@@ -1,49 +1,50 @@
 // =====================================================================
 //  plugin_manager/mod.rs
 //  ---------------------------------------------------------------------
-//  监控数据：自动发现插件 → 采集 → 泛型 MetricItem 列表 → 交付渲染。
+//  监控数据：自动发现插件 → 采集 → Tile 列表 → 交付渲染。
 //
 //  主程序不预设任何指标（不区分 CPU/GPU/内存/网络）。
-//  插件提供什么，就显示什么——label + value + unit。
+//  插件提供什么，就显示什么。
+//
+//  架构：PluginManager 持有 Vec<Box<dyn PluginCollector>>，
+//  collect_tiles 直接调 trait 方法的 collect_tiles 拿 Tile，不再有中间 enum。
 //
 //  显示开关：
 //   - JSON 配置 metric_enabled 有值时以 JSON 为准
 //   - 没有时以插件 MetricInfo.enabled 为准（首次启动时自动写入 JSON）
 // =====================================================================
 
-pub mod plugin;
+pub mod plugin_handle;
 
 use indexmap::IndexMap;
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter};
 
-use plugin::PluginHandle;
+use plugin_handle::PluginHandle;
 
 use crate::config::{MetricEnabledState, PluginConfigs};
 use crate::error::AppError;
-use crate::monitor::taskbar::engine::{Align, Tile};
-use plugin::SafeMetricValueEnum;
+use crate::monitor::taskbar::engine::{Align, RenderCtx, Renderable, Tile};
 
 // =====================================================================
 //  PluginManager：插件数据的聚合器。
 // =====================================================================
 pub struct PluginManager {
-    plugins: Vec<PluginHandle>,
+    plugins: Vec<Box<dyn PluginHandle>>,
     /// 加载阶段收集到的错误（DLL 找到了但加载失败，如依赖缺失/ABI 不匹配）
     load_errors: Vec<String>,
     /// 渲染顺序索引：key = `pluginId$metricId` → 在 metrics IndexMap 中的位置。
-    /// 由 update_order 写入，collect 时短锁读取，避免每秒重建索引。
+    /// 由 update_order fetch 时短锁读取，避免每秒重建索引。
     order_index: Mutex<IndexMap<String, usize>>,
     /// v2 插件文字对齐缓存：plugin_id → align_left。由 update_alignments 写入。
-    /// collect 时短锁读取，覆盖到每个 SafeMetricValue.align_left。
+    /// fetch 时短锁读取，传给插件的 fetch_tiles。
     alignments: Mutex<IndexMap<String, bool>>,
 }
 
 impl PluginManager {
     /// 自动扫描 resource 目录，加载所有合法插件 DLL。
     pub fn new(app_handle: &AppHandle) -> Result<Self, AppError> {
-        let (plugins, errors) = PluginHandle::discover_all(app_handle)?;
-        // 把加载失败的真实原因打印到 stderr，便于 dev 模式诊断
+        let (plugins, errors) = <dyn PluginHandle>::discover_all(app_handle)?;
         let error_strings: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
         for e in &error_strings {
             eprintln!("[plugin-manager] {}", e);
@@ -58,33 +59,25 @@ impl PluginManager {
     }
 
     /// 返回所有插件列表
-    pub fn all_plugins(&self) -> &Vec<PluginHandle> {
+    pub fn all_plugins(&self) -> &Vec<Box<dyn PluginHandle>> {
         &self.plugins
     }
 
-    /// 从所有插件各 collect 一次，按 metrics 的 key 顺序排序后返回。
-    /// 直接使用每个插件缓存的 mask，不读取 metric_enabled，避免每秒查询。
-    pub fn collect(&self) -> Vec<SafeMetricValueEnum> {
-        // 0. 预取对齐配置（短锁），collect 中直接查 HashMap
+    /// 从所有插件各 fetch 一次原始数据，通过 Renderable::render 转成 Tile，
+    /// 按渲染顺序排序后返回。
+    pub fn fetch_tiles(&self) -> Vec<Tile> {
+        // 0. 预取对齐配置（短锁）
         let align_map = self.alignments.lock().unwrap().clone();
 
-        // 1. 采集所有插件的 metric，同时记录每个 metric 的 key
-        //    v1: pluginId$metricId（一个插件可多 metric）
-        //    v2: pluginId$pluginId（一个插件 = 一个整体，伪 metric_id = plugin_id）
-        let mut keyed: Vec<(String, SafeMetricValueEnum)> = Vec::new();
-        for plugin in self.all_plugins() {
-            let pid = plugin.info.id.as_str();
-            for mut mv in plugin.collect() {
-                let key = match &mut mv {
-                    SafeMetricValueEnum::V1(v) => MetricEnabledState::to_metric_key(pid, &v.metric_id),
-                    SafeMetricValueEnum::V2(v) => {
-                        let align_left = align_map.get(pid).copied().unwrap_or(false);
-                        v.align_left = align_left;
-                        // v2 无 metric_id 概念，用 plugin_id 作为伪 metric_id 拼 key
-                        MetricEnabledState::to_metric_key(pid, pid)
-                    }
-                };
-                keyed.push((key, mv));
+        // 1. 采集所有插件的 Metric，渲染成 Tile，同时记录 key 用于排序
+        let mut keyed: Vec<(String, Tile)> = Vec::new();
+        for plugin in &self.plugins {
+            let pid = plugin.id();
+            let align_left = align_map.get(pid).copied().unwrap_or(false);
+            let ctx = RenderCtx { plugin_id: pid, grid: plugin.grid(), align: if align_left { Align::Left } else { Align::Right } };
+            for metric in plugin.fetch() {
+                let tile = metric.render(&ctx);
+                keyed.push((tile.key.clone(), tile));
             }
         }
 
@@ -93,38 +86,14 @@ impl PluginManager {
         keyed.sort_by_key(|(k, _)| order.get(k).copied().unwrap_or(usize::MAX));
         drop(order);
 
-        keyed.into_iter().map(|(_, mv)| mv).collect()
-    }
-
-    /// collect + 转换为 Tile 列表，供排版渲染引擎直接使用。
-    ///
-    /// v1 metric → 1 个 1×1 Tile，content = V1Text（label/value/unit）
-    /// v2 metric → 1 个 m×n Tile（grid 来自插件 PluginInfoV2.grids），
-    ///             content = V2Text（cells 数组，align 来自 PluginConfigs）
-    pub fn collect_tiles(&self) -> Vec<Tile> {
-        let values = self.collect();
-        let mut tiles = Vec::with_capacity(values.len());
-        for mv in values {
-            match mv {
-                SafeMetricValueEnum::V1(v) => tiles.push(
-                    Tile::v1(v.label, v.value, v.decimals, v.unit, v.level),
-                ),
-                SafeMetricValueEnum::V2(v) => tiles.push(Tile::v2(
-                    v.cells,
-                    v.grid,
-                    if v.align_left { Align::Left } else { Align::Right },
-                    v.level,
-                )),
-            }
-        }
-        tiles
+        keyed.into_iter().map(|(_, t)| t).collect()
     }
 
     /// 根据用户的开关配置重算所有插件的 mask 并写入缓存。
     /// 启动时和前端 set_metric_enabled 后调用。
     pub fn update_masks(&self, metric_enabled: &IndexMap<String, bool>) {
-        for plugin in self.all_plugins() {
-            plugin.set_mask(build_mask(plugin, metric_enabled));
+        for plugin in &self.plugins {
+            plugin.set_mask(build_mask(plugin.as_ref(), metric_enabled));
         }
     }
 
@@ -139,13 +108,13 @@ impl PluginManager {
     }
 
     /// 更新 v2 插件文字对齐缓存。从 PluginConfigs 读取每个插件的对齐值，
-    /// 转为 bool（align_left）缓存，collect 时短锁读取覆盖到 SafeMetricValue。
+    /// 转为 bool（align_left）缓存，fetch 时短锁读取传给 fetch_tiles。
     /// 由启动时 init_taskbar_monitor 和前端 set_plugin_alignment 命令调用。
     pub fn update_alignments(&self, configs: &PluginConfigs) {
         let mut guard = self.alignments.lock().unwrap();
         guard.clear();
-        for plugin in self.all_plugins() {
-            let pid = plugin.info.id.as_str();
+        for plugin in &self.plugins {
+            let pid = plugin.id();
             guard.insert(pid.to_string(), configs.alignment_of(pid));
         }
     }
@@ -154,13 +123,13 @@ impl PluginManager {
 /// 根据用户的开关配置构建位掩码。
 /// bit i 对应 plugin.metrics_info()[i]，1=启用，0=禁用。
 /// 顺序以插件 METRIC_SETTINGS 传过来时的顺序为准。
-fn build_mask(plugin: &PluginHandle, metric_enabled: &IndexMap<String, bool>) -> u32 {
+fn build_mask(plugin: &dyn PluginHandle, metric_enabled: &IndexMap<String, bool>) -> u32 {
     let mut mask: u32 = 0;
     for (i, m) in plugin.metrics_info().iter().enumerate() {
         if i >= u32::BITS as usize {
             break; // u32 最多 32 位，超出忽略
         }
-        let key = MetricEnabledState::to_metric_key(plugin.info.id.as_str(), m.id.as_str());
+        let key = MetricEnabledState::to_metric_key(plugin.id(), m.id.as_str());
         let enabled = metric_enabled.get(&key).unwrap_or(&false);
         if *enabled {
             mask |= 1 << i;

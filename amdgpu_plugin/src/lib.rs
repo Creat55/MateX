@@ -3,7 +3,7 @@
 // 思路与 nvml_plugin 完全对齐：
 //   - 用户态 API（atiadlxx.dll 随 AMD 驱动安装，无需 UAC）
 //   - 通过 libloading 动态加载，符号未找到时优雅降级
-//   - 严格遵循 plugin_init / plugin_collect / plugin_shutdown 生命周期
+//   - 严格遵循 plugin_init / plugin_fetch / plugin_shutdown 生命周期
 //
 // 采集的指标（4 项，对齐 nvml_plugin 中能稳定拿到的子集）：
 //   - usage       GPU 使用率（Overdrive5 CurrentActivity.iActivityPercent）
@@ -19,8 +19,8 @@
 // 结构体字段保留原名以便和 SDK 文档/adl_structures.h 一一对照排查问题
 #![allow(non_snake_case)]
 
-use monitor_plugin_abi::{HostApi, MetricInfo, MetricValue, PluginInfo};
 use libloading::Library;
+use monitor_plugin_abi::{HostApi, MetricInfo, MetricValue, PluginInfo};
 use std::sync::Mutex;
 
 pub const ABI_VERSION: u32 = 1;
@@ -106,10 +106,10 @@ struct AdapterInfo {
 #[derive(Default)]
 struct ADLPMActivity {
     iSize: i32,
-    iEngineClock: i32,      // 10 kHz
-    iMemoryClock: i32,      // 10 kHz
-    iVddc: i32,             // mV
-    iActivityPercent: i32,  // 0-100
+    iEngineClock: i32,     // 10 kHz
+    iMemoryClock: i32,     // 10 kHz
+    iVddc: i32,            // mV
+    iActivityPercent: i32, // 0-100
     iCurrentPerformanceLevel: i32,
     iMaximumBusVoltage: i32,
     iMaximumBusCurrent: i32,
@@ -121,16 +121,16 @@ struct ADLPMActivity {
 #[derive(Default)]
 struct ADLTemperature {
     iSize: i32,
-    iTemperature: i32,  // 千分之一度（除以 1000 得到 °C）
+    iTemperature: i32, // 千分之一度（除以 1000 得到 °C）
 }
 
 /// ADL Memory Info（Overdrive5 MemoryInfo）
 #[repr(C)]
 #[derive(Default)]
 struct ADLMemoryInfo {
-    iMemorySize: i32,         // bytes
-    iMemoryBandwidth: i32,    // MB/s
-    iMaximumBandwidth: i32,   // MB/s
+    iMemorySize: i32,       // bytes
+    iMemoryBandwidth: i32,  // MB/s
+    iMaximumBandwidth: i32, // MB/s
     iReserved: i32,
 }
 
@@ -228,10 +228,11 @@ pub unsafe extern "C" fn plugin_init(_host: *const HostApi) -> i32 {
 
     // 2. 获取初始化阶段需要的函数符号
     //    DLL 存在但符号缺失 = 驱动异常/版本不兼容，返回 -1（失败）
-    let main_control_create: AdlMainControlCreateFn = match unsafe { lib.get(b"ADL_Main_Control_Create\0") } {
-        Ok(s) => *s,
-        Err(_) => return -1,
-    };
+    let main_control_create: AdlMainControlCreateFn =
+        match unsafe { lib.get(b"ADL_Main_Control_Create\0") } {
+            Ok(s) => *s,
+            Err(_) => return -1,
+        };
     let adapter_number_of_adapters_get: AdlAdapterNumberOfAdaptersGetFn =
         match unsafe { lib.get(b"ADL_Adapter_NumberOfAdapters_Get\0") } {
             Ok(s) => *s,
@@ -242,10 +243,11 @@ pub unsafe extern "C" fn plugin_init(_host: *const HostApi) -> i32 {
             Ok(s) => *s,
             Err(_) => return -1,
         };
-    let adapter_active_get: AdlAdapterActiveGetFn = match unsafe { lib.get(b"ADL_Adapter_Active_Get\0") } {
-        Ok(s) => *s,
-        Err(_) => return -1,
-    };
+    let adapter_active_get: AdlAdapterActiveGetFn =
+        match unsafe { lib.get(b"ADL_Adapter_Active_Get\0") } {
+            Ok(s) => *s,
+            Err(_) => return -1,
+        };
 
     // 3. 初始化 ADL（第二个参数 1 = ADL_TRUE，初始化后枚举适配器）
     //    失败直接返回，不调 Destroy（没 Create 成功不需要 Destroy）
@@ -277,7 +279,10 @@ pub unsafe extern "C" fn plugin_init(_host: *const HostApi) -> i32 {
     // 找第一个活动的 AMD 适配器（vendor ID 0x1002 = AMD/ATI）
     // 兜底用名字匹配，避免某些驱动 vendor ID 缺失
     let adapters: &[AdapterInfo] = unsafe {
-        std::slice::from_raw_parts(info_buf.as_ptr() as *const AdapterInfo, adapter_count as usize)
+        std::slice::from_raw_parts(
+            info_buf.as_ptr() as *const AdapterInfo,
+            adapter_count as usize,
+        )
     };
     let mut active_index: i32 = -1;
     for adapter in adapters {
@@ -302,7 +307,7 @@ pub unsafe extern "C" fn plugin_init(_host: *const HostApi) -> i32 {
         return 0; // 无活跃 AMD GPU（静默跳过）
     }
 
-    // 5. 保存状态（collect 时通过 &Library 重新 get symbol，libloading 已缓存符号查找结果）
+    // 5. 保存状态（fetch 时通过 &Library 重新 get symbol，libloading 已缓存符号查找结果）
     *state_guard = Some(AmdGpuState {
         _lib: lib,
         adapter_index: active_index,
@@ -314,7 +319,9 @@ pub unsafe extern "C" fn plugin_init(_host: *const HostApi) -> i32 {
 /// 调用 ADL_Main_Control_Destroy（如果符号存在），用于 init 失败路径清理
 fn call_destroy(lib: &Library) {
     if let Ok(sym) = unsafe { lib.get::<AdlMainControlDestroyFn>(b"ADL_Main_Control_Destroy\0") } {
-        unsafe { (*sym)(); }
+        unsafe {
+            (*sym)();
+        }
     }
 }
 
@@ -322,7 +329,7 @@ fn call_destroy(lib: &Library) {
 /// 各指标独立调用 ADL API，被关闭的项不发起调用，节省开销。
 /// 单个指标失败不影响其它指标（fail-soft，返回 0 不如直接跳过该 metric）。
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn plugin_collect(mask: u32, count_out: *mut u32) -> *const MetricValue {
+pub unsafe extern "C" fn plugin_fetch(mask: u32, count_out: *mut u32) -> *const MetricValue {
     if count_out.is_null() {
         return std::ptr::null();
     }
@@ -343,7 +350,9 @@ pub unsafe extern "C" fn plugin_collect(mask: u32, count_out: *mut u32) -> *cons
 
     // bit 0: usage（Overdrive5 CurrentActivity）
     if has_bit(mask, USAGE) {
-        if let Ok(sym) = unsafe { lib.get::<AdlOverdrive5CurrentActivityGetFn>(b"ADL_Overdrive5_CurrentActivity_Get\0") } {
+        if let Ok(sym) = unsafe {
+            lib.get::<AdlOverdrive5CurrentActivityGetFn>(b"ADL_Overdrive5_CurrentActivity_Get\0")
+        } {
             let fn_ptr = *sym;
             let mut activity = ADLPMActivity {
                 iSize: std::mem::size_of::<ADLPMActivity>() as i32,
@@ -366,7 +375,9 @@ pub unsafe extern "C" fn plugin_collect(mask: u32, count_out: *mut u32) -> *cons
 
     // bit 1: temp（Overdrive5 Temperature，第二个参数 0 = ADL_TEMPERATURE_SENSOR_GPU）
     if has_bit(mask, TEMP) {
-        if let Ok(sym) = unsafe { lib.get::<AdlOverdrive5TemperatureGetFn>(b"ADL_Overdrive5_Temperature_Get\0") } {
+        if let Ok(sym) =
+            unsafe { lib.get::<AdlOverdrive5TemperatureGetFn>(b"ADL_Overdrive5_Temperature_Get\0") }
+        {
             let fn_ptr = *sym;
             let mut temp = ADLTemperature {
                 iSize: std::mem::size_of::<ADLTemperature>() as i32,
@@ -388,7 +399,9 @@ pub unsafe extern "C" fn plugin_collect(mask: u32, count_out: *mut u32) -> *cons
 
     // bit 2: mem_total（Overdrive5 MemoryInfo.iMemorySize，转 GB）
     if has_bit(mask, MEM_TOTAL) {
-        if let Ok(sym) = unsafe { lib.get::<AdlOverdrive5MemoryInfoGetFn>(b"ADL_Overdrive5_MemoryInfo_Get\0") } {
+        if let Ok(sym) =
+            unsafe { lib.get::<AdlOverdrive5MemoryInfoGetFn>(b"ADL_Overdrive5_MemoryInfo_Get\0") }
+        {
             let fn_ptr = *sym;
             let mut mem_info = ADLMemoryInfo::default();
             if unsafe { fn_ptr(adapter_index, &mut mem_info) } == 0 {
@@ -411,7 +424,9 @@ pub unsafe extern "C" fn plugin_collect(mask: u32, count_out: *mut u32) -> *cons
     // bit 3: power（Overdrive6 CurrentPower，返回 0.01W 单位）
     // 第二个参数 0 = ADL_OD6_CURRENT_POWER
     if has_bit(mask, POWER) {
-        if let Ok(sym) = unsafe { lib.get::<AdlOverdrive6CurrentPowerGetFn>(b"ADL_Overdrive6_CurrentPower_Get\0") } {
+        if let Ok(sym) = unsafe {
+            lib.get::<AdlOverdrive6CurrentPowerGetFn>(b"ADL_Overdrive6_CurrentPower_Get\0")
+        } {
             let fn_ptr = *sym;
             let mut power: i32 = 0;
             if unsafe { fn_ptr(adapter_index, 0, &mut power) } == 0 {

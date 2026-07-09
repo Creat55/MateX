@@ -6,6 +6,7 @@ mod patrol;
 mod tray;
 
 use indexmap::IndexMap;
+use monitor_plugin_abi::ABI_VERSION_V2;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use tauri::{Manager, State, WindowEvent};
@@ -19,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use crate::config::{load_settings, save_settings_to_disk, DisplayState, MetricEnabledState, PluginConfigs};
 use crate::error::AppError;
 use crate::monitor::init_taskbar_monitor;
-use crate::monitor::plugin_manager::plugin::SafePluginInfo;
+use crate::monitor::plugin_manager::plugin_handle::SafePluginInfo;
 use crate::monitor::plugin_manager::PluginManager;
 
 // =====================================================================
@@ -60,18 +61,15 @@ fn update_pet_bounds(x: f64, y: f64, width: f64, height: f64, dragging: bool, st
 /// 读取所有插件元信息，把 MetricEnabledState 的开关状态 join 进来。
 /// 直接复用 SafePluginInfo（已派生 Serialize），不再造额外的 View 层。
 #[tauri::command]
-fn get_plugins(
-    plugin_manager: State<'_, Arc<PluginManager>>,
-    metric_state: State<'_, Mutex<MetricEnabledState>>,
-) -> Result<Vec<SafePluginInfo>, AppError> {
+fn get_plugins(plugin_manager: State<'_, Arc<PluginManager>>, metric_state: State<'_, Mutex<MetricEnabledState>>) -> Result<Vec<SafePluginInfo>, AppError> {
     let metric_enable_state = &*metric_state.lock().unwrap();
 
     let mut plugin_vec = Vec::new();
     for plugin in plugin_manager.all_plugins() {
         // 克隆元信息，把每个 metric 的 enabled 用 settings 中的实际值覆盖
-        let mut info: SafePluginInfo = plugin.info.clone();
+        let mut info: SafePluginInfo = plugin.info().clone();
         for m in info.metrics.iter_mut() {
-            let key = MetricEnabledState::to_metric_key(&plugin.info.id, &m.id);
+            let key = MetricEnabledState::to_metric_key(&plugin.info().id, &m.id);
             m.enabled = metric_enable_state.metrics.get(&key).copied().unwrap_or(false);
         }
         plugin_vec.push(info);
@@ -140,7 +138,7 @@ fn set_plugin_config(
     // 2. 推送给插件（找不到插件或插件不支持 config_update 时静默忽略，
     //    配置仍已落盘，下次启动时 init 阶段会重新推送）
     for plugin in plugin_manager.all_plugins() {
-        if plugin.info.id == plugin_id {
+        if plugin.info().id == plugin_id {
             plugin.push_config(&key, &value);
             break;
         }
@@ -166,8 +164,8 @@ fn get_plugin_alignments(
     let mut map = IndexMap::new();
     for plugin in plugin_manager.all_plugins() {
         // 只返回 v2 插件（v1 无对齐概念）
-        if plugin.is_v2() {
-            let pid = plugin.info.id.as_str();
+        if plugin.abi_version() == ABI_VERSION_V2 {
+            let pid = plugin.info().id.as_str();
             map.insert(pid.to_string(), cfg.alignment_of(pid));
         }
     }
@@ -209,11 +207,7 @@ fn get_display_state(display_state: State<'_, Mutex<DisplayState>>) -> Result<Di
 /// → PostMessage 通知 monitor 线程更新 renderer + 重新定位 + 重绘。
 /// 注意：tray_gap / tray_fallback_offset 不在 DisplayState 里，
 #[tauri::command]
-fn set_display_state(
-    app: tauri::AppHandle,
-    display_state: State<'_, Mutex<DisplayState>>,
-    new_state: DisplayState,
-) -> Result<(), AppError> {
+fn set_display_state(app: tauri::AppHandle, display_state: State<'_, Mutex<DisplayState>>, new_state: DisplayState) -> Result<(), AppError> {
     // 1. 更新 managed state
     {
         let mut s = display_state.lock().unwrap();
@@ -357,13 +351,13 @@ pub fn run() {
                 // 收集需要推送的 (plugin_id, key, value) 三元组，避免在锁内调用 push_config
                 let mut to_push: Vec<(String, String, String)> = Vec::new();
                 for plugin in plugin_manager.all_plugins() {
-                    if let Some(kv) = cfg_guard.plugins.get(&plugin.info.id) {
+                    if let Some(kv) = cfg_guard.plugins.get(&plugin.info().id) {
                         for (key, value) in kv.iter() {
                             // 跳过宿主内部 key，不推给插件
                             if key == PluginConfigs::ALIGNMENT_KEY {
                                 continue;
                             }
-                            to_push.push((plugin.info.id.clone(), key.clone(), value.clone()));
+                            to_push.push((plugin.info().id.clone(), key.clone(), value.clone()));
                         }
                     }
                 }
@@ -371,7 +365,7 @@ pub fn run() {
                 // 锁释放后再调用插件的 push_config（避免与可能的 DLL 内部回调用配置产生死锁）
                 for (pid, key, value) in to_push {
                     for plugin in plugin_manager.all_plugins() {
-                        if plugin.info.id == pid {
+                        if plugin.info().id == pid {
                             plugin.push_config(&key, &value);
                             break;
                         }
