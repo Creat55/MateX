@@ -147,6 +147,7 @@ pub fn init_taskbar_monitor(app: &AppHandle, monitor: Arc<plugin_manager::Plugin
             cell_width: display_state.cell_width as i32,
             cell_gap_x: display_state.cell_gap_x as i32,
             padding: display_state.padding as i32,
+            position_mode: taskbar::PositionMode::from_str(&display_state.position_mode),
         });
 
         // 算初始列数：v1 metric 2 个一列，v2/v3 按各自 grid.cols 占列

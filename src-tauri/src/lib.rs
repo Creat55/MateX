@@ -227,7 +227,7 @@ fn set_display_state(app: tauri::AppHandle, display_state: State<'_, Mutex<Displ
     // 2. 落盘（锁已释放，避免重入死锁）
     save_settings_to_disk(&app)?;
 
-    // 3. 同步更新 taskbar 全局参数（影响 compute_window_width / compute_position）
+    // 3. 同步更新 taskbar 全局参数（影响 compute_taskbar_total_window_width / compute_position）
     let mut p = monitor::taskbar::current_params();
     p.window_height_offset = new_state.window_height_offset;
     p.window_x_offset = new_state.window_x_offset;
@@ -235,6 +235,7 @@ fn set_display_state(app: tauri::AppHandle, display_state: State<'_, Mutex<Displ
     p.cell_width = new_state.cell_width as i32;
     p.cell_gap_x = new_state.cell_gap_x as i32;
     p.padding = new_state.padding as i32;
+    p.position_mode = monitor::taskbar::PositionMode::from_str(&new_state.position_mode);
     monitor::taskbar::set_params(p);
     // 4. 清空位置缓存，强制下一次 reposition 重新调 SetWindowPos
     monitor::taskbar::invalidate_last_rect();
@@ -319,10 +320,27 @@ pub fn run() {
         .setup(|app| {
             create_tray(app)?;
             let app_handle = app.handle();
-            let persistence_settings = load_settings(app_handle);
+            let mut persistence_settings = load_settings(app_handle);
+
+            // 首次启动检测：position_mode
+            let needs_save = persistence_settings.display.position_mode.is_empty();
+            if needs_save {
+                let mode = monitor::taskbar::detect_initial_position_mode();
+                persistence_settings.display.position_mode = match mode {
+                    monitor::taskbar::PositionMode::Icons => "icons",
+                    monitor::taskbar::PositionMode::Tray => "tray",
+                }
+                .to_string();
+            }
+
             app.manage(Mutex::new(persistence_settings.display));
             app.manage(Mutex::new(persistence_settings.metric));
             app.manage(Mutex::new(persistence_settings.plugin_configs));
+
+            // 首次检测后立即落盘，避免下次启动重复检测
+            if needs_save {
+                let _ = save_settings_to_disk(app_handle);
+            }
 
             // 桌宠穿透：注册 PetBounds state
             app.manage(PetBounds(Mutex::new((0.0, 0.0, 0.0, 0.0, false))));

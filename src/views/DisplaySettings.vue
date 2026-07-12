@@ -10,6 +10,8 @@ import {
   NSpace,
   NSpin,
   NTag,
+  NRadioGroup,
+  NRadio,
   useMessage,
 } from 'naive-ui'
 import { useDisplayStore } from '@/stores/display'
@@ -95,6 +97,30 @@ function handleReset() {
     <div class="flex-1 overflow-auto pr-1">
       <NSpin :show="store.loading">
         <div v-if="p" class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <!-- ==================== 定位模式 ==================== -->
+          <NCard title="定位模式" size="small" class="card-shadow">
+            <template #header-extra>
+              <span class="text-xs text-[var(--n-text-color-3)]">水平定位基准</span>
+            </template>
+
+            <div class="row">
+              <div class="info">
+                <div class="label">任务栏定位</div>
+                <div class="desc">窗口在任务栏中的水平锚点</div>
+              </div>
+              <div class="ctrl justify-end">
+                <NRadioGroup :value="p.position_mode" @update:value="(v: string) => setField('position_mode', v as never)">
+                  <NRadio value="icons">图标区左侧</NRadio>
+                  <NRadio value="tray">托盘区左侧</NRadio>
+                </NRadioGroup>
+              </div>
+            </div>
+            <div class="desc-block">
+              <span v-if="p.position_mode === 'icons'">推荐 Win11 居中方案：窗口位于应用图标区左侧、Start 按钮旁</span>
+              <span v-else>推荐老版本 Windows 7/8/10：窗口位于系统托盘区左侧</span>
+            </div>
+          </NCard>
+
           <!-- ==================== 位置偏移 ==================== -->
           <NCard title="位置偏移" size="small" class="card-shadow">
             <template #header-extra>
@@ -333,25 +359,31 @@ function handleReset() {
   border-radius: 6px;
   transition: background-color 0.2s;
 }
-.row + .row {
+
+.row+.row {
   margin-top: 2px;
 }
+
 .row:hover {
   background-color: var(--n-color-hover);
 }
+
 .info {
   width: 140px;
   flex-shrink: 0;
 }
+
 .label {
   font-size: 13px;
   font-weight: 500;
 }
+
 .desc {
   font-size: 11px;
   color: var(--n-text-color-3);
   margin-top: 2px;
 }
+
 .ctrl {
   display: flex;
   align-items: center;
@@ -359,20 +391,25 @@ function handleReset() {
   flex: 1;
   min-width: 0;
 }
+
 .justify-end {
   justify-content: flex-end;
 }
+
 .slider {
   flex: 1;
   min-width: 100px;
 }
+
 .num {
   width: 110px;
   flex-shrink: 0;
 }
+
 .center {
   justify-content: center;
 }
+
 .unit {
   width: 24px;
   flex-shrink: 0;
@@ -380,15 +417,27 @@ function handleReset() {
   color: var(--n-text-color-3);
   text-align: center;
 }
+
 .font-select {
   width: 240px;
 }
+
 .color {
   width: 160px;
   flex-shrink: 0;
 }
+
 .readonly {
   background-color: var(--n-color-hover);
   opacity: 0.7;
+}
+
+.desc-block {
+  margin-top: 8px;
+  padding: 8px 12px;
+  font-size: 12px;
+  color: var(--n-text-color-3);
+  background-color: var(--n-color-hover);
+  border-radius: 6px;
 }
 </style>

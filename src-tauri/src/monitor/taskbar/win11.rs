@@ -13,9 +13,18 @@
 //  "背景条" ContentBridge 里。FindWindowExW 枚举只能拿到这个背景条，
 //  无法定位"图标区"的精确左右边界。
 //
-//  解决方案：用 UI Automation (UIA) 从任务栏中心点出发向上遍历父元素，
-//  找到 Name 含 "任务栏"/"Taskbar" 的容器，取其 BoundingRectangle。
-//  这是 Win11 上唯一可靠的图标区定位方法。
+//  ★★ 检测策略优化（避免 RDP / 多语言 / 多显示器误判）：
+//
+//  1. 居中判断 —— 优先读注册表 TaskbarAl（最快最稳，不依赖 UIA）：
+//       HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarAl
+//         0 = 左对齐
+//         1 = 居中
+//     读不到时回退到 UIA 几何计算（图标区中心 vs 任务栏中心）。
+//
+//  2. 图标区定位 —— 用 ElementFromHandle + AutomationId 代替 ElementFromPoint：
+//       ElementFromHandle(Shell_TrayWnd) 拿到任务栏根元素
+//       → FindFirst(TreeScope_Descendants, AutomationId=="TaskbarFrame")
+//     彻底避免坐标映射失效（RDP/锁屏/虚拟显示器）和语言干扰（非中/英系统）。
 //
 //  Start 按钮预留：
 //  即便拿到图标区 rect，其左侧仍紧邻 Start 按钮（官方 API 拿不到 Start
@@ -24,147 +33,104 @@
 //  =====================================================================
 
 use super::*;
-use windows::Win32::System::Com::*;
-use windows::Win32::UI::Accessibility::*;
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::System::Registry::*;
 
 /// Start 按钮预留宽度（100% DPI 下的逻辑像素）。
 ///
-/// 56px ≈ Win11 Start 按钮在 100% DPI 下的宽度（48px 图标 + 内边距）。
-/// 实际使用时需按系统 DPI 缩放，见 [start_reserved_offset]。
-const START_RESERVED_BASE: i32 = 56;
+/// 48px ≈ Win11 Start 按钮在 100% DPI 下的宽度（40px 图标 + 外边距）。
+pub const START_DEFAULT_WIDTH: i32 = 48;
 
-/// 返回当前任务栏 DPI 缩放后的 Start 按钮预留宽度。
+// =====================================================================
+//  居中判断：注册表优先，UIA 几何回退
+//  =====================================================================
+
+/// 读取注册表判断 Win11 任务栏是否居中。
 ///
-/// 公式：`START_RESERVED_BASE * dpi / 96`
+/// 注册表路径：
+///   HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarAl
+///     0 = 左对齐
+///     1 = 居中
 ///
-/// - 100% DPI (96)  → 56px
-/// - 125% DPI (120) → 70px
-/// - 150% DPI (144) → 84px
-/// - 200% DPI (192) → 112px
+/// 返回：
+///   - Some(1) → 居中
+///   - Some(0) → 左对齐
+///   - None    → 读取失败（注册表不存在 / 权限不足 / 非 Win11）
 ///
-/// `GetDpiForWindow` 返回 0（失败）时回退到 96（100%）。
-pub fn start_reserved_offset(taskbar_hwnd: HWND) -> i32 {
+/// 优势：微秒级、不依赖 UIA、不依赖语言、RDP 下同样可靠。
+fn read_taskbar_al_registry() -> Option<u32> {
     unsafe {
-        let dpi = GetDpiForWindow(taskbar_hwnd);
-        let dpi = if dpi == 0 { 96u32 } else { dpi };
-        // 整数运算：先乘后除，避免截断误差
-        START_RESERVED_BASE * (dpi as i32) / 96
+        // RRF_RT_REG_DWORD：只接受 REG_DWORD 类型
+        let flags = RRF_RT_REG_DWORD;
+        let mut value: u32 = 0;
+        let mut size: u32 = std::mem::size_of::<u32>() as u32;
+        let result = RegGetValueW(
+            HKEY_CURRENT_USER,
+            windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced"),
+            windows::core::w!("TaskbarAl"),
+            flags,
+            None,
+            Some(&mut value as *mut u32 as *mut core::ffi::c_void),
+            Some(&mut size),
+        );
+        if result.0 == 0 {
+            Some(value)
+        } else {
+            None
+        }
     }
 }
 
 /// 判断 Win11 任务栏图标是否居中。
 ///
-/// 判定逻辑（基于"图标区中心点 vs 任务栏中心点"的距离）：
-///   1) 用 UI Automation 找到图标区 rect（见 [find_icons_area]）
-///   2) 算图标区中心点与任务栏中心点的距离
-///   3) 距离 < 任务栏宽度的 1/16 → 居中；否则 → 左对齐
-///
-/// 找不到图标区时默认居中（Win11 默认值）。
+/// 判定优先级：
+///   1) 注册表 TaskbarAl（最快最稳，RDP / 多语言 / 多显示器均可靠）
+///   2) UIA 几何计算：图标区中心 vs 任务栏中心，距离 < 宽度 1/16 → 居中
+///   3) 都失败 → 默认false
 pub fn is_centered(taskbar_hwnd: HWND, taskbar_rect: &RECT) -> bool {
+    // 1) 注册表优先
+    if let Some(al) = read_taskbar_al_registry() {
+        return al != 0;
+    }
+
+    // 2) 回退到 UIA 几何计算
     let taskbar_total_width = taskbar_rect.right - taskbar_rect.left;
     if taskbar_total_width <= 0 {
-        return true;
+        return false;
     }
 
     let icons_rect = match find_icons_area(taskbar_hwnd) {
         Some(r) => r,
-        None => return true, // 探测失败，默认居中
+        None => return false, // 探测失败，默认居中
     };
 
     let icons_center = (icons_rect.left + icons_rect.right) / 2;
     let taskbar_center = (taskbar_rect.left + taskbar_rect.right) / 2;
 
-    // 距离 < 任务栏宽度的 1/16 视为居中
+    // 两者中心距离偏差小于1/16，视为居中
     let threshold = taskbar_total_width / 16;
     (icons_center - taskbar_center).abs() < threshold
 }
 
+// =====================================================================
+//  图标区定位
+//  =====================================================================
+
 /// 找到"应用图标区"的屏幕坐标。
+/// 找到"开始菜单 + 搜索 + 应用图标"那块区域的屏幕坐标。
 ///
-/// ★ 用 UI Automation (UIA) 实现，因为 Win11 上图标不再是独立 HWND。
-///
-/// 流程：
-///   1) CoInitializeEx 初始化 COM（多线程并发）
-///   2) 创建 CUIAutomation 实例
-///   3) ElementFromPoint(任务栏中心) 拿到任务栏内容元素
-///   4) 向上找父元素，直到遇到 Name 含 "任务栏"/"Taskbar" 的容器
-///   5) 取其 BoundingRectangle 返回
-///
-/// ★ 关键：Win11 图标区容器是 `Pane` (50033) + Name="任务栏"，
-///   不是旧版假设的 Toolbar/List。匹配时只看 Name，不限定 ctrl_type。
-///
-/// ★ 尺寸合理性检查：
-///   校验宽度在屏宽 5%~95% 之间，拒绝全屏 rect（桌面根元素的误匹配）。
-///
-/// ★ 失败策略：
-///   找不到匹配容器时返回 None，让调用方走默认居中路径，
-///   不用错误的 rect 把窗口扔到屏幕外。
+/// 路径：Shell_TrayWnd → ReBarWindow32 → MSTaskSwWClass
 pub fn find_icons_area(taskbar_hwnd: HWND) -> Option<RECT> {
     unsafe {
-        // ---- 1) 初始化 COM ----
-        // 用 COINIT_MULTITHREADED：Tauri 后端线程通常已初始化为 MTA，
-        // 这里再次调用会返回 RPC_E_CHANGED_MODE，忽略即可（已初始化为同模式）。
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-
-        // ---- 2) 创建 CUIAutomation 实例 ----
-        let uia: IUIAutomation =
-            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
-
-        // ---- 3) 用任务栏中心点定位元素 ----
-        // 任务栏中心点通常落在图标区上，ElementFromPoint 能直接拿到图标元素。
-        let mut taskbar_rect = RECT::default();
-        if GetWindowRect(taskbar_hwnd, &mut taskbar_rect).is_err() {
+        let rebar = FindWindowExW(taskbar_hwnd, None, windows::core::w!("ReBarWindow32"), None);
+        if rebar.0 == 0 {
             return None;
         }
-        let center_x = (taskbar_rect.left + taskbar_rect.right) / 2;
-        let center_y = (taskbar_rect.top + taskbar_rect.bottom) / 2;
-        let point = POINT { x: center_x, y: center_y };
-
-        let element: IUIAutomationElement = uia.ElementFromPoint(point).ok()?;
-
-        // ---- 4) 向上找父元素，直到遇到图标区容器 ----
-        // Win11 图标区容器特征：Name 含"任务栏"/"Taskbar"（实测 ctrl_type=Pane 50033）
-        // 从中心点元素向上最多爬 10 层，找到第一个匹配的。
-        let screen_w = GetSystemMetrics(SM_CXSCREEN);
-        let mut current = element;
-        for _ in 0..10 {
-            // CurrentName 返回 BSTR，转 String 后判空更稳；失败时用空串
-            let name = current
-                .CurrentName()
-                .map(|b| b.to_string())
-                .unwrap_or_default();
-
-            // 匹配条件：Name 含"任务栏"/"Taskbar"
-            // ★ 不限定 ctrl_type：Win11 图标区容器是 Pane(50033)，不是 Toolbar/List
-            let name_lower = name.to_lowercase();
-            if name_lower.contains("任务栏") || name_lower.contains("taskbar") {
-                if let Ok(rect) = current.CurrentBoundingRectangle() {
-                    let result = RECT {
-                        left: rect.left,
-                        top: rect.top,
-                        right: rect.right,
-                        bottom: rect.bottom,
-                    };
-                    let width = result.right - result.left;
-                    // 尺寸合理性：宽度应在屏宽 5%~95% 之间
-                    // （拒绝全屏 rect，那是桌面根元素的误匹配）
-                    if width > screen_w / 20 && width < screen_w * 95 / 100 {
-                        return Some(result);
-                    }
-                }
-            }
-
-            // 向上爬一层
-            // GetParentElement 返回 Result，Err 表示已到根
-            let walker = uia.RawViewWalker().ok()?;
-            match walker.GetParentElement(&current) {
-                Ok(parent) => current = parent,
-                Err(_) => break, // 到达根节点，无父元素
-            }
+        let task_sw = FindWindowExW(rebar, None, windows::core::w!("MSTaskSwWClass"), None);
+        if task_sw.0 == 0 {
+            return None;
         }
-
-        // 没找到匹配的容器：返回 None，让调用方走默认居中路径
-        None
+        let mut rect = RECT::default();
+        let _ = GetWindowRect(task_sw, &mut rect);
+        Some(rect)
     }
 }

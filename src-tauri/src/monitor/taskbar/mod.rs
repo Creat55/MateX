@@ -41,8 +41,9 @@ pub mod engine;
 mod win10;
 mod win11;
 
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Mutex, RwLock};
 
+use win10::near_tray_x;
 use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
@@ -51,6 +52,7 @@ use windows::Win32::UI::Shell::*; // APPBARDATA / SHAppBarMessage
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::monitor;
+use crate::monitor::taskbar::win11::START_DEFAULT_WIDTH;
 
 // ---------------------------------------------------------------------
 //  AppBar Edge 常量
@@ -70,8 +72,9 @@ const ABE_BOTTOM: u32 = 3;
 //  的兜底值，确保 TaskbarParams 总能拿到一组数。
 // ---------------------------------------------------------------------
 const DEFAULT_WINDOW_HEIGHT_OFFSET: i32 = 0; // 任务栏上方往下减多少（用于"嵌入"效果）
+const DEFAULT_WINDOW_X_OFFSET: i32 = 0; // 任务栏横向位移
 const DEFAULT_WINDOW_Y_OFFSET: i32 = 0; // 任务栏顶部到窗口顶部的距离
-const DEFAULT_TRAY_GAP: i32 = 20; // 窗口与托盘图标之间的间距
+const DEFAULT_TRAY_GAP: i32 = 0; // 窗口与托盘图标之间的间距
 const DEFAULT_TRAY_FALLBACK_OFFSET: i32 = 200; // 找不到托盘时距屏幕右边的偏移
 
 /// Fallback 用的任务栏高度（任务栏暂时不可见时假设 48px）。
@@ -81,11 +84,65 @@ const FALLBACK_TASKBAR_HEIGHT: i32 = 48;
 const FALLBACK_WINDOW_WIDTH: i32 = 600;
 
 // ---------------------------------------------------------------------
+//  PositionMode：任务栏定位模式
+//  ---------------------------------------------------------------------
+//  用户可通过前端配置选择窗口在任务栏中的水平定位基准：
+//    Icons → 图标区左侧（推荐 Win11 居中方案）
+//    Tray  → 托盘区左侧（推荐老版本 Windows 7/8/10）
+//
+//  首次启动时由 detect_initial_position_mode() 自动判断并写入配置，
+//  之后用户可手动修改。
+// ---------------------------------------------------------------------
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PositionMode {
+    Icons,
+    Tray,
+}
+
+impl PositionMode {
+    /// 从配置字符串解析。非法值回退到 Tray（更安全的保守选择）。
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "icons" => PositionMode::Icons,
+            _ => PositionMode::Tray,
+        }
+    }
+}
+
+/// 首次启动自动检测定位模式。
+///
+/// 检测逻辑（与运行时 horizontal_x 无关，仅在配置缺失时运行一次）：
+///   1. 找到 Shell_TrayWnd
+///   2. 居中 → Icons，左对齐 → Tray
+///   3. 任何探测失败 → Tray（保守回退）
+pub fn detect_initial_position_mode() -> PositionMode {
+    let (taskbar_hwnd, taskbar_rect) = unsafe {
+        let taskbar_hwnd = FindWindowW(w!("Shell_TrayWnd"), None);
+        if taskbar_hwnd.0 == 0 {
+            return PositionMode::Tray;
+        }
+
+        let mut taskbar_rect = RECT::default();
+        if GetWindowRect(taskbar_hwnd, &mut taskbar_rect).is_err() {
+            return PositionMode::Tray;
+        }
+
+        (taskbar_hwnd, taskbar_rect)
+    };
+
+    if win11::is_centered(taskbar_hwnd, &taskbar_rect) {
+        PositionMode::Icons
+    } else {
+        PositionMode::Tray
+    }
+}
+
+// ---------------------------------------------------------------------
 //  TaskbarParams：可被 monitor/mod.rs 注入的配置。
 //  通过 RwLock 持有，支持运行时由前端 set_display_state 触发更新。
 //
 //  窗口宽度不再静态配置：按 metric 数量 + DisplayState 的单元格尺寸 + DPI 动态计算
-//  （见 compute_window_width）。这里只持有算宽度所需的几个 DisplayState 字段。
+//  （见 compute_taskbar_total_window_width）。这里只持有算宽度所需的几个 DisplayState 字段。
 // ---------------------------------------------------------------------
 #[derive(Clone)]
 pub struct TaskbarParams {
@@ -102,6 +159,8 @@ pub struct TaskbarParams {
     pub cell_gap_x: i32,
     /// 窗口左右内边距（左右对称）
     pub padding: i32,
+    /// 任务栏定位模式（icons/tray）
+    pub position_mode: PositionMode,
 }
 
 /// 全局 TaskbarParams：用 RwLock 持有，支持运行时由前端 set_display_state 触发更新。
@@ -109,23 +168,20 @@ pub struct TaskbarParams {
 /// 初始化为编译期 FALLBACK 值，set_params 会覆盖。
 static PARAMS: RwLock<TaskbarParams> = RwLock::new(TaskbarParams {
     window_height_offset: DEFAULT_WINDOW_HEIGHT_OFFSET,
-    window_x_offset: 0,
+    window_x_offset: DEFAULT_WINDOW_X_OFFSET,
     window_y_offset: DEFAULT_WINDOW_Y_OFFSET,
     tray_gap: DEFAULT_TRAY_GAP,
     tray_fallback_offset: DEFAULT_TRAY_FALLBACK_OFFSET,
     cell_width: 96,
     cell_gap_x: 4,
     padding: 2,
+    position_mode: PositionMode::Tray,
 });
 
 /// 缓存上一次成功定位时算出的目标窗口 rect（屏幕坐标）。
 /// reposition_window 每次调用先算新 rect，与缓存比对：相同就跳过 SetWindowPos，
 /// 避免 500ms 一次的无意义重定位带来的重绘抖动。
-static LAST_RECT: OnceLock<Mutex<Option<RECT>>> = OnceLock::new();
-
-fn last_rect() -> &'static Mutex<Option<RECT>> {
-    LAST_RECT.get_or_init(|| Mutex::new(None))
-}
+static LAST_RECT: Mutex<Option<RECT>> = Mutex::new(None);
 
 /// 由 monitor/mod.rs 注入参数。可重复调用（前端改 DisplayState 后会再次调用以更新）。
 pub fn set_params(params: TaskbarParams) {
@@ -140,9 +196,8 @@ pub fn current_params() -> TaskbarParams {
 /// 清空 LAST_RECT 缓存，强制下一次 reposition_window 重新调 SetWindowPos。
 /// 前端改 DisplayState 后调用，确保位置/尺寸立即生效。
 pub fn invalidate_last_rect() {
-    if let Ok(mut guard) = last_rect().lock() {
-        *guard = None;
-    }
+    let mut guard = LAST_RECT.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
 }
 
 /// 取参数读锁。调用方拿到守卫后通过 `p.field` 解引用访问。
@@ -150,21 +205,32 @@ fn params() -> std::sync::RwLockReadGuard<'static, TaskbarParams> {
     PARAMS.read().unwrap()
 }
 
-/// 取任务栏所在显示器的 DPI。
-/// 有 taskbar_hwnd 时用 GetDpiForWindow，否则用 GetDpiForSystem。
-/// 返回 0 时回退到 96（100%）。
-fn get_dpi(taskbar_hwnd: Option<HWND>) -> u32 {
-    unsafe {
-        let dpi = match taskbar_hwnd {
+// ---------------------------------------------------------------------
+//  DPI 缩放缓存
+//  ---------------------------------------------------------------------
+//  DPI 在系统运行期间基本不变（除非用户改显示缩放），没必要每次定位都
+//  重复调 GetDpiForWindow。由 reposition_window / create_taskbar_window
+//  在每次轮询入口处更新一次，本轮所有函数直接读缓存即可。
+//
+//  初始值 1.0（100%），首次 reposition 后会被实际 DPI 覆盖。
+// ---------------------------------------------------------------------
+static DPI_SCALE: RwLock<f64> = RwLock::new(1.0);
+
+/// 读取缓存的 DPI 缩放比例。
+pub fn dpi_scale() -> f64 {
+    *DPI_SCALE.read().unwrap()
+}
+
+/// 更新 DPI 缓存。有 taskbar_hwnd 时用 GetDpiForWindow，否则用 GetDpiForSystem。
+fn update_dpi_scale(taskbar_hwnd: Option<HWND>) {
+    let dpi = unsafe {
+        match taskbar_hwnd {
             Some(hwnd) => GetDpiForWindow(hwnd),
             None => GetDpiForSystem(),
-        };
-        if dpi == 0 {
-            96
-        } else {
-            dpi
         }
-    }
+    };
+    let scale = dpi.max(96) as f64 / 96.0;
+    *DPI_SCALE.write().unwrap() = scale;
 }
 
 /// 按列数动态计算窗口宽度（物理像素，已含 DPI 缩放）。
@@ -172,27 +238,23 @@ fn get_dpi(taskbar_hwnd: Option<HWND>) -> u32 {
 /// 公式：`padding + cols × cell_width + (cols-1) × gap_x + padding`（全按 DPI 缩放）
 ///   - cols = 实际列数（由 engine::layout::count_columns 算出，非 tile 数）
 ///   - cell_width / gap_x / padding 来自 TaskbarParams（源自 DisplayState）
+///   - dpi_scale 读全局缓存（由 reposition_window 入口更新）
 ///
 /// 与 D2dRenderer 用同一组 DisplayState 值，保证窗口宽度与 grid 宽度一致。
 ///
-/// `taskbar_hwnd`：用于取 DPI；None 时用系统 DPI。
 /// column_count=0 时返回 FALLBACK_WINDOW_WIDTH。
-fn compute_window_width(taskbar_hwnd: Option<HWND>, column_count: usize) -> i32 {
+fn compute_taskbar_total_window_width(column_count: usize) -> i32 {
     if column_count == 0 {
         return FALLBACK_WINDOW_WIDTH;
     }
     let p = params();
-    let dpi = get_dpi(taskbar_hwnd);
-    let dpi_scale = dpi as f64 / 96.0;
+    let scale = dpi_scale();
 
     let cols = column_count;
-    let padding = (p.padding as f64 * dpi_scale) as i32;
-    let cell_w = (p.cell_width as f64 * dpi_scale) as i32;
-    let gap_x = (p.cell_gap_x as f64 * dpi_scale) as i32;
 
-    let grid_w = cols as i32 * cell_w + (cols as i32 - 1).max(0) * gap_x;
     // 左右各一个 padding
-    padding + grid_w + padding
+    // padding + cols × cell_width + (cols-1) × gap_x + padding  再按dpi缩放取整
+    ((p.padding + cols as i32 * p.cell_width + (cols as i32 - 1).max(0) * p.cell_gap_x + p.padding) as f64 * scale) as i32
 }
 
 // =====================================================================
@@ -247,9 +309,6 @@ fn find_taskbar_and_rect() -> Option<(HWND, RECT)> {
 /// 通过 SHAppBarMessage 询问系统"任务栏在屏幕哪条边"。
 ///
 /// 返回 ABE_LEFT/TOP/RIGHT/BOTTOM。
-///
-/// 修复：旧版直接返回 SHAppBarMessage 的值，但该函数失败时返回 0（= ABE_LEFT），
-/// 会把"获取失败"误判为"任务栏在左边"。现在失败时改用 rect 几何推断 edge。
 fn get_taskbar_edge(taskbar_hwnd: HWND, taskbar_rect: &RECT) -> u32 {
     unsafe {
         let mut abd = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: taskbar_hwnd, ..Default::default() };
@@ -260,28 +319,18 @@ fn get_taskbar_edge(taskbar_hwnd: HWND, taskbar_rect: &RECT) -> u32 {
             return abd.uEdge;
         }
     }
-    // SHAppBarMessage 失败：根据 rect 几何推断
-    infer_edge_from_rect(taskbar_rect)
-}
-
-/// 根据任务栏 rect 相对屏幕的位置推断 edge。
-///
-/// 用于 SHAppBarMessage 失败时的兜底：看任务栏贴着屏幕哪条边。
-fn infer_edge_from_rect(rect: &RECT) -> u32 {
-    unsafe {
-        let screen_w = GetSystemMetrics(SM_CXSCREEN);
-        let screen_h = GetSystemMetrics(SM_CYSCREEN);
-        if rect.top <= 0 {
-            ABE_TOP
-        } else if rect.bottom >= screen_h {
-            ABE_BOTTOM
-        } else if rect.left <= 0 {
-            ABE_LEFT
-        } else if rect.right >= screen_w {
-            ABE_RIGHT
-        } else {
-            ABE_BOTTOM // 最常见情况
-        }
+    // 用于 SHAppBarMessage 失败时的兜底：根据 rect 几何推断，看任务栏贴着屏幕哪条边。
+    let (screen_w, screen_h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    if taskbar_rect.top <= 0 {
+        ABE_TOP
+    } else if taskbar_rect.bottom >= screen_h {
+        ABE_BOTTOM
+    } else if taskbar_rect.left <= 0 {
+        ABE_LEFT
+    } else if taskbar_rect.right >= screen_w {
+        ABE_RIGHT
+    } else {
+        ABE_BOTTOM // 最常见情况
     }
 }
 
@@ -290,33 +339,27 @@ fn infer_edge_from_rect(rect: &RECT) -> u32 {
 /// 公式：
 ///   x = screen_w - window_w - tray_fallback_offset
 ///   y = screen_h - (FALLBACK_TASKBAR_HEIGHT - height_offset) - y_offset
-///   w = compute_window_width(None, metric_count)
+///   w = compute_taskbar_total_window_width(None, metric_count)
 ///   h = FALLBACK_TASKBAR_HEIGHT - height_offset
 fn get_fallback_position(column_count: usize) -> (i32, i32, i32, i32) {
     let p = params();
-    let dpi_scale = get_dpi(None) as f64 / 96.0;
-    let window_height_offset = (p.window_height_offset as f64 * dpi_scale) as i32;
-    let tray_fallback_offset = (p.tray_fallback_offset as f64 * dpi_scale) as i32;
-    let window_x_offset = (p.window_x_offset as f64 * dpi_scale) as i32;
-    let window_y_offset = (p.window_y_offset as f64 * dpi_scale) as i32;
-    unsafe {
-        let screen_w = GetSystemMetrics(SM_CXSCREEN);
-        let screen_h = GetSystemMetrics(SM_CYSCREEN);
-        let h = FALLBACK_TASKBAR_HEIGHT - window_height_offset;
-        let w = compute_window_width(None, column_count);
-        let base_x = screen_w - w - tray_fallback_offset;
-        let base_y = screen_h - h;
-        // 叠加用户配置的横/纵向偏移（已按 DPI 缩放）
-        (base_x + window_x_offset, base_y + window_y_offset, w, h)
-    }
+    let scale = dpi_scale();
+    let window_height_offset = (p.window_height_offset as f64 * scale) as i32;
+    let tray_fallback_offset = (p.tray_fallback_offset as f64 * scale) as i32;
+    let window_x_offset = (p.window_x_offset as f64 * scale) as i32;
+    let window_y_offset = (p.window_y_offset as f64 * scale) as i32;
+
+    let (screen_w, screen_h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let h = FALLBACK_TASKBAR_HEIGHT - window_height_offset;
+    let w = compute_taskbar_total_window_width(column_count);
+    let base_x = screen_w - w - tray_fallback_offset;
+    let base_y = screen_h - h;
+    // 叠加用户配置的横/纵向偏移（已按 DPI 缩放）
+    (base_x + window_x_offset, base_y + window_y_offset, w, h)
 }
 
 /// 根据任务栏所在屏幕边（edge）计算窗口坐标。
 ///
-/// ABE_BOTTOM：贴在任务栏**上方**（注意：Windows 任务栏在屏幕底部时，
-///   "任务栏上方"是用户视觉上的任务栏位置；rect.top 是任务栏的屏幕 y 坐标）
-/// ABE_TOP：贴在任务栏**下方**
-/// ABE_LEFT/ABE_RIGHT：任务栏在屏幕侧边
 /// 根据任务栏所在屏幕边（edge）计算窗口坐标。
 ///
 /// 先算出"贴合任务栏"的基础坐标 (base_x, base_y)，最后统一叠加用户配置的
@@ -325,11 +368,11 @@ fn get_fallback_position(column_count: usize) -> (i32, i32, i32, i32) {
 ///   - 纵向偏移正值下移，负值上移
 fn compute_position(taskbar_hwnd: HWND, taskbar_rect: &RECT, edge: u32, window_width: i32, window_height: i32) -> (i32, i32) {
     let p = params();
-    let dpi_scale = get_dpi(Some(taskbar_hwnd)) as f64 / 96.0;
-    let tray_gap = (p.tray_gap as f64 * dpi_scale) as i32;
-    let tray_fallback_offset = (p.tray_fallback_offset as f64 * dpi_scale) as i32;
-    let window_x_offset = (p.window_x_offset as f64 * dpi_scale) as i32;
-    let window_y_offset = (p.window_y_offset as f64 * dpi_scale) as i32;
+    let scale = dpi_scale();
+    let tray_gap = (p.tray_gap as f64 * scale) as i32;
+    let tray_fallback_offset = (p.tray_fallback_offset as f64 * scale) as i32;
+    let window_x_offset = (p.window_x_offset as f64 * scale) as i32;
+    let window_y_offset = (p.window_y_offset as f64 * scale) as i32;
 
     let (base_x, base_y) = match edge {
         ABE_BOTTOM => {
@@ -358,185 +401,43 @@ fn compute_position(taskbar_hwnd: HWND, taskbar_rect: &RECT, edge: u32, window_w
     (base_x + window_x_offset, base_y + window_y_offset)
 }
 
-/// 贴近系统托盘（任务栏右下角时钟、网络、音量等所在的 TrayNotifyWnd）。
-/// 找不到时退化到"任务栏右端 - 一个固定偏移"。
-///
-/// `taskbar_hwnd`：用于 DPI 缩放偏移量；None 时用系统 DPI。
-fn near_tray_x(taskbar_hwnd: Option<HWND>, taskbar_rect: &RECT, window_width: i32) -> i32 {
-    let p = params();
-    let dpi_scale = get_dpi(taskbar_hwnd) as f64 / 96.0;
-    let tray_gap = (p.tray_gap as f64 * dpi_scale) as i32;
-    let tray_fallback_offset = (p.tray_fallback_offset as f64 * dpi_scale) as i32;
-    if let Some(tray) = find_notification_area() {
-        let x = tray.left - window_width - tray_gap;
-        if x >= 0 {
-            return x;
-        }
-    }
-    (taskbar_rect.right - window_width - tray_fallback_offset).max(0)
-}
-
-/// 找到系统托盘（TrayNotifyWnd）的屏幕坐标。
-///
-/// 三级回退策略（从快到慢）：
-///   1) TrayNotifyWnd 作为 Shell_TrayWnd 的直接子窗口
-///   2) 递归搜索所有后代
-///   3) 找 TrayClockWClass 取其父窗口
-///
-/// 注：Win10 / Win11 的托盘结构相似，此函数共用。
-fn find_notification_area() -> Option<RECT> {
-    unsafe {
-        let taskbar = FindWindowW(windows::core::w!("Shell_TrayWnd"), None);
-        if taskbar.0 == 0 {
-            return None;
-        }
-
-        // 策略 1：直接子窗口
-        let tray = FindWindowExW(taskbar, None, windows::core::w!("TrayNotifyWnd"), None);
-        if tray.0 != 0 {
-            let mut rect = RECT::default();
-            let _ = GetWindowRect(tray, &mut rect);
-            return Some(rect);
-        }
-
-        // 策略 2：递归搜索
-        if let Some(h) = find_child_recursive(taskbar, "TrayNotifyWnd") {
-            let mut rect = RECT::default();
-            let _ = GetWindowRect(h, &mut rect);
-            return Some(rect);
-        }
-
-        // 策略 3：通过 TrayClockWClass 找父窗口
-        if let Some(parent) = find_child_class_and_get_parent(taskbar, "TrayClockWClass") {
-            let mut rect = RECT::default();
-            let _ = GetWindowRect(parent, &mut rect);
-            return Some(rect);
-        }
-
-        None
-    }
-}
-
-/// 递归搜索：在 hwnd 的所有后代中查找匹配 class_name 的窗口。
-fn find_child_recursive(parent: HWND, class_name: &str) -> Option<HWND> {
-    unsafe {
-        let mut buf = [0u16; 128]; // 64→128：留足余量，防止超长类名截断
-        let mut child = FindWindowExW(parent, None, None, None);
-        while child.0 != 0 {
-            let len = GetClassNameW(child, &mut buf);
-            let name = String::from_utf16_lossy(&buf[..len as usize]);
-            if name == class_name {
-                return Some(child);
-            }
-            if let Some(found) = find_child_recursive(child, class_name) {
-                return Some(found);
-            }
-            child = FindWindowExW(parent, child, None, None);
-        }
-        None
-    }
-}
-
-/// 递归搜索 class_name，找到后返回其父窗口。
-///
-/// 修复：旧版直接 `return Some(GetParent(child))`，当 GetParent 返回 0
-/// （无父窗口）时仍然返回 Some(0)，导致调用方对空 HWND 调 GetWindowRect。
-/// 现在加判空。
-fn find_child_class_and_get_parent(parent: HWND, class_name: &str) -> Option<HWND> {
-    unsafe {
-        let mut buf = [0u16; 128];
-        let mut child = FindWindowExW(parent, None, None, None);
-        while child.0 != 0 {
-            let len = GetClassNameW(child, &mut buf);
-            let name = String::from_utf16_lossy(&buf[..len as usize]);
-            if name == class_name {
-                let parent = GetParent(child);
-                if parent.0 != 0 {
-                    return Some(parent);
-                }
-            }
-            if let Some(found) = find_child_class_and_get_parent(child, class_name) {
-                return Some(found);
-            }
-            child = FindWindowExW(parent, child, None, None);
-        }
-        None
-    }
-}
-
 // =====================================================================
-//  Win10 / Win11 检测与分发
+//  定位模式分发
 //  =====================================================================
-//  ★ 检测的是"任务栏风格"，不是 OS 版本：
-//    - 纯 Win11（默认任务栏）→ 走 ContentBridge 路径
-//    - Win11 + StartAllBack/ExplorerPatcher（Win10 风格任务栏）→ 走 ReBar 路径
-//    - Win10 → 走 ReBar 路径
+//  用户通过前端配置选择窗口在任务栏中的水平定位基准：
 //
-//  判定依据（比旧版"仅看 ReBar 是否存在"更可靠）：
-//    同时探测两套内容区的实际宽度，谁宽谁就是"主内容"：
-//      - Win11 内容 = 最宽的 DesktopWindowContentBridge（UIA 遍历）
-//      - Win10 内容 = ReBarWindow32 → MSTaskSwWClass（FindWindowExW）
-//    win11_width > win10_width 即为 Win11 风格。
+//    Icons → 图标区左侧（推荐 Win11 居中方案）
+//    Tray  → 托盘区左侧（推荐老版本 Windows 7/8/10）
 //
-//  旧版问题：只检查 ReBarWindow32 是否存在，但 Win11 某些版本会保留
-//  ReBarWindow32 作为兼容存根（或用户装了 StartAllBack），导致误判为 Win10。
-//
-//  性能：检测逻辑已内联到 horizontal_x 中，复用 find_icons_area 的结果，
-//  避免独立调用导致重复 UIA 遍历（Win11 路径每次 UIA 遍历很慢）。
+//  图标区探测优先 Win10 HWND（微秒级），失败回退 Win11 UIA。
+//  Icons 模式下探测失败或结果不合理（x<0）都回退到托盘区左边。
 
-/// 横向 x 的"智能"选择，自动分发给 Win10 或 Win11 策略。
+/// 横向 x 的选择，根据 position_mode 分发。
 ///
-/// 逻辑：
-///   - 居中模式 → 放在居中图标区域左边（Win11 额外预留 Start 按钮宽度）
-///   - 左对齐模式 → 放在系统托盘左边
-///
-/// 安全阀：如果居中计算结果为负坐标（误判导致），回退到 near_tray_x。
-///
-/// 性能优化：一次探测 Win10 + Win11 图标区，复用结果判断风格 + 居中，
-/// 避免 is_win11_taskbar 和 find_icons_area 各调一遍导致 3 次 UIA 遍历。
+/// 两种模式：
+///   - Icons → 走图标区左边（探测失败或 x<0 回退到托盘区）
+///   - Tray  → 走托盘区左边
 fn horizontal_x(taskbar_hwnd: HWND, taskbar_rect: &RECT, window_width: i32) -> i32 {
     let p = params();
-    let dpi_scale = get_dpi(Some(taskbar_hwnd)) as f64 / 96.0;
-    let tray_gap = (p.tray_gap as f64 * dpi_scale) as i32;
+    let scale = dpi_scale();
+    let tray_gap = (p.tray_gap as f64 * scale) as i32;
+    let start_reserved = (START_DEFAULT_WIDTH as f64 * scale) as i32;
 
-    // 一次探测 Win10 和 Win11 图标区，复用结果避免重复 UIA 遍历
-    let win11_icons = win11::find_icons_area(taskbar_hwnd);
-    let win10_icons = win10::find_icons_area(taskbar_hwnd);
-    let win11_w = win11_icons.map(|r| (r.right - r.left).max(0)).unwrap_or(0);
-    let win10_w = win10_icons.map(|r| (r.right - r.left).max(0)).unwrap_or(0);
-    let is_win11 = win11_w > win10_w;
-
-    let (centered, icons) = if is_win11 {
-        (win11::is_centered(taskbar_hwnd, taskbar_rect), win11_icons)
-    } else {
-        (win10::is_centered(taskbar_hwnd, taskbar_rect), win10_icons)
-    };
-
-    if centered {
-        if let Some(icons_rect) = icons {
-            // Start 按钮预留：居中模式下图标区左侧紧邻 Start 按钮，官方 API 无法
-            // 直接获取其位置，统一按 DPI 缩放预留宽度，避免窗口压在 Start 上。
-            //
-            // ★ 为什么不判断 is_win11：
-            //   旧版用 `if is_win11` 决定是否加偏移，但用户若装了 StartAllBack /
-            //   ExplorerPacher 等工具把任务栏改成 Win10 经典风格（仍有 ReBarWindow32），
-            //   is_win11 会误判为 false → start_reserved=0 → 窗口压在 Start 上。
-            //   实际上只要任务栏是"居中"布局，无论 Win10/Win11 风格，图标区左侧
-            //   都可能有 Start 按钮，都需要预留。
-            //
-            //   对 Win10 原生左对齐无副作用：此时 icons_left ≈ Start 右边（很小），
-            //   x = icons_left - window_width - tray_gap - start_reserved 必为负数，
-            //   会自动回退到 near_tray_x。
-            let start_reserved = win11::start_reserved_offset(taskbar_hwnd);
-            let x = icons_rect.left - window_width - tray_gap - start_reserved;
-            // 安全阀：若 x 落在屏幕外（误判居中），回退到 tray 路径
-            if x >= 0 {
-                return x;
+    match p.position_mode {
+        PositionMode::Icons => {
+            // 取图标区
+            let icons_rect = win11::find_icons_area(taskbar_hwnd);
+            if let Some(icons_rect) = icons_rect {
+                let x = icons_rect.left - window_width - tray_gap - start_reserved;
+                if x >= 0 {
+                    return x;
+                }
             }
+            // 探测失败或 x<0，回退到托盘区
+            near_tray_x(taskbar_hwnd, taskbar_rect, window_width)
         }
+        PositionMode::Tray => near_tray_x(taskbar_hwnd, taskbar_rect, window_width),
     }
-
-    near_tray_x(Some(taskbar_hwnd), taskbar_rect, window_width)
 }
 
 // =====================================================================
@@ -564,15 +465,18 @@ pub unsafe fn create_taskbar_window(hinstance: HINSTANCE, column_count: usize) -
     //   配合 SetWindowPos(HWND_TOPMOST) 会导致 Explorer 任务栏崩溃重启。
     //   改为完全独立的 topmost 窗口，仅用位置计算对齐任务栏，不建立任何窗口关系。
     let (x, y, window_width, window_height) = if let Some((taskbar_hwnd, taskbar_rect)) = find_taskbar_and_rect() {
+        // 更新 DPI 缓存，本轮所有后续函数直接读缓存
+        update_dpi_scale(Some(taskbar_hwnd));
         let taskbar_height = taskbar_rect.bottom - taskbar_rect.top;
-        let dpi_scale = get_dpi(Some(taskbar_hwnd)) as f64 / 96.0;
-        let window_height_offset = (p.window_height_offset as f64 * dpi_scale) as i32;
+        let scale = dpi_scale();
+        let window_height_offset = (p.window_height_offset as f64 * scale) as i32;
         let edge = get_taskbar_edge(taskbar_hwnd, &taskbar_rect);
-        let window_width = compute_window_width(Some(taskbar_hwnd), column_count);
+        let window_width = compute_taskbar_total_window_width(column_count);
         let window_height = taskbar_height - window_height_offset;
         let (x, y) = compute_position(taskbar_hwnd, &taskbar_rect, edge, window_width, window_height);
         (x, y, window_width, window_height)
     } else {
+        update_dpi_scale(None);
         get_fallback_position(column_count)
     };
 
@@ -650,7 +554,7 @@ pub unsafe fn reposition_window(hwnd: HWND, column_count: usize) -> bool {
         // 隐藏窗口（不改变位置/尺寸，恢复时直接 ShowWindow 即可）
         let _ = ShowWindow(hwnd, SW_HIDE);
         // 清空位置缓存，这样恢复显示时会强制重新定位
-        if let Ok(mut guard) = last_rect().lock() {
+        if let Ok(mut guard) = LAST_RECT.lock() {
             *guard = None;
         }
         return false;
@@ -659,22 +563,25 @@ pub unsafe fn reposition_window(hwnd: HWND, column_count: usize) -> bool {
     let p = params();
 
     let (x, y, window_width, window_height) = if let Some((taskbar_hwnd, taskbar_rect)) = find_taskbar_and_rect() {
+        // 更新 DPI 缓存，本轮所有后续函数直接读缓存
+        update_dpi_scale(Some(taskbar_hwnd));
         let taskbar_height = taskbar_rect.bottom - taskbar_rect.top;
-        let dpi_scale = get_dpi(Some(taskbar_hwnd)) as f64 / 96.0;
-        let window_height_offset = (p.window_height_offset as f64 * dpi_scale) as i32;
+        let scale = dpi_scale();
+        let window_height_offset = (p.window_height_offset as f64 * scale) as i32;
         let edge = get_taskbar_edge(taskbar_hwnd, &taskbar_rect);
-        let window_width = compute_window_width(Some(taskbar_hwnd), column_count);
+        let window_width = compute_taskbar_total_window_width(column_count);
         let window_height = taskbar_height - window_height_offset;
         let (x, y) = compute_position(taskbar_hwnd, &taskbar_rect, edge, window_width, window_height);
         (x, y, window_width, window_height)
     } else {
+        update_dpi_scale(None);
         get_fallback_position(column_count)
     };
 
     // 算出本次的目标 rect，与上次缓存比对
     let new_rect = RECT { left: x, top: y, right: x + window_width, bottom: y + window_height };
     let need_update = {
-        let mut guard = match last_rect().lock() {
+        let mut guard = match LAST_RECT.lock() {
             Ok(g) => g,
             // 锁中毒不致命，保守起见执行一次更新
             Err(_) => return false,
@@ -793,9 +700,6 @@ pub fn is_fullscreen_active() -> bool {
         let screen_h = GetSystemMetrics(SM_CYSCREEN);
 
         // 前台窗口覆盖整个屏幕 → 全屏应用
-        fg_rect.left <= 0
-            && fg_rect.top <= 0
-            && fg_rect.right >= screen_w
-            && fg_rect.bottom >= screen_h
+        fg_rect.left <= 0 && fg_rect.top <= 0 && fg_rect.right >= screen_w && fg_rect.bottom >= screen_h
     }
 }

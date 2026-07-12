@@ -1,75 +1,116 @@
-// =====================================================================
-//  Win10 任务栏策略
-//  ---------------------------------------------------------------------
-//  Win10 任务栏窗口层次（底部为例）：
-//    Shell_TrayWnd
-//      ├─ ReBarWindow32          ← 工具条容器（Win10 必有）
-//      │    └─ MSTaskSwWClass     ← 运行中的程序图标区
-//      ├─ TrayNotifyWnd          ← 系统托盘（时钟、网络、音量）
-//      └─ ...（Start、Search 等）
-//
-//  Win10 原生任务栏图标永远左对齐，不存在居中模式。
-//  居中检测仅用于兼容第三方工具（如 StartAllBack 旧版把 Win10 任务栏居中）。
-//  =====================================================================
+use windows::Win32::{
+    Foundation::{HWND, RECT},
+    UI::WindowsAndMessaging::{FindWindowExW, FindWindowW, GetClassNameW, GetParent, GetWindowRect},
+};
 
-use super::*;
+use crate::monitor::taskbar::{dpi_scale, params};
 
-/// 判断任务栏图标是否居中。
+/// 选择：贴近系统托盘（任务栏右下角时钟、网络、音量等所在的 TrayNotifyWnd）。
+/// 找不到时退化到"任务栏右端 - 一个固定偏移"。
 ///
-/// Win10 原生任务栏**永远左对齐**，此函数主要为兼容第三方居中工具。
+/// DPI 缩放读全局缓存（由 reposition_window 入口更新）。
+pub fn near_tray_x(taskbar_hwnd: HWND, taskbar_rect: &RECT, window_width: i32) -> i32 {
+    let _ = taskbar_hwnd; // 不再需要 hwnd 算 DPI，保留参数兼容调用方签名
+    let p = params();
+    let scale = dpi_scale();
+    let tray_gap = (p.tray_gap as f64 * scale) as i32;
+
+    if let Some(tray) = find_notification_area() {
+        // x坐标 = 托盘的x坐标 - 向左移动窗口宽度 - 再向左移动gap
+        tray.left - window_width - tray_gap
+    } else {
+        // 找不到托盘时，盲定右端（default 200px）
+        let tray_fallback_offset = (p.tray_fallback_offset as f64 * scale) as i32;
+        // 即x坐标 = 任务栏总长 - 向左移动窗口宽度 - 再向左移动200
+        taskbar_rect.right - window_width - tray_fallback_offset
+    }
+    .max(0)
+}
+
+/// 找到系统托盘（TrayNotifyWnd）的屏幕坐标。
 ///
-/// 判定逻辑：
-///   1) 找到 ReBarWindow32 → MSTaskSwWClass
-///   2) 快速排除：MSTaskSwWClass.left < 任务栏宽度的 1/8 → 左对齐
-///   3) 中心点距离 < 任务栏宽度的 1/5 → 居中
-pub fn is_centered(taskbar_hwnd: HWND, taskbar_rect: &RECT) -> bool {
+/// 三级回退策略（从快到慢）：
+///   1) TrayNotifyWnd 作为 Shell_TrayWnd 的直接子窗口
+///   2) 递归搜索所有后代
+///   3) 找 TrayClockWClass 取其父窗口
+///
+/// 注：Win10 / Win11 的托盘结构相似，此函数共用。
+fn find_notification_area() -> Option<RECT> {
     unsafe {
-        let rebar = FindWindowExW(taskbar_hwnd, None, windows::core::w!("ReBarWindow32"), None);
-        if rebar.0 == 0 {
-            return false;
+        let taskbar = FindWindowW(windows::core::w!("Shell_TrayWnd"), None);
+        if taskbar.0 == 0 {
+            return None;
         }
 
-        let task_sw = FindWindowExW(rebar, None, windows::core::w!("MSTaskSwWClass"), None);
-        if task_sw.0 == 0 {
-            return false;
+        // 策略 1：直接子窗口
+        let tray = FindWindowExW(taskbar, None, windows::core::w!("TrayNotifyWnd"), None);
+        if tray.0 != 0 {
+            let mut rect = RECT::default();
+            let _ = GetWindowRect(tray, &mut rect);
+            return Some(rect);
         }
 
-        let taskbar_width = taskbar_rect.right - taskbar_rect.left;
-        if taskbar_width <= 0 {
-            return false;
+        // 策略 2：递归搜索
+        if let Some(h) = find_child_recursive(taskbar, "TrayNotifyWnd") {
+            let mut rect = RECT::default();
+            let _ = GetWindowRect(h, &mut rect);
+            return Some(rect);
         }
 
-        let mut icons_rect = RECT::default();
-        let _ = GetWindowRect(task_sw, &mut icons_rect);
-
-        // 快速排除：Win10 左对齐时 MSTaskSwWClass 紧贴任务栏左边
-        if icons_rect.left < taskbar_rect.left + taskbar_width / 8 {
-            return false;
+        // 策略 3：通过 TrayClockWClass 找父窗口
+        if let Some(parent) = find_child_class_and_get_parent(taskbar, "TrayClockWClass") {
+            let mut rect = RECT::default();
+            let _ = GetWindowRect(parent, &mut rect);
+            return Some(rect);
         }
 
-        let taskbar_center = taskbar_rect.left + taskbar_width / 2;
-        let icons_center = icons_rect.left + (icons_rect.right - icons_rect.left) / 2;
-
-        // 中心点距离 < 任务栏宽度的 1/5 视为居中
-        (icons_center - taskbar_center).abs() < taskbar_width / 5
+        None
     }
 }
 
-/// 找到"开始菜单 + 搜索 + 应用图标"那块区域的屏幕坐标。
-///
-/// Win10 路径：Shell_TrayWnd → ReBarWindow32 → MSTaskSwWClass
-pub fn find_icons_area(taskbar_hwnd: HWND) -> Option<RECT> {
+/// 递归搜索：在 hwnd 的所有后代中查找匹配 class_name 的窗口。
+fn find_child_recursive(parent: HWND, class_name: &str) -> Option<HWND> {
     unsafe {
-        let rebar = FindWindowExW(taskbar_hwnd, None, windows::core::w!("ReBarWindow32"), None);
-        if rebar.0 == 0 {
-            return None;
+        let mut buf = [0u16; 128]; // 64→128：留足余量，防止超长类名截断
+        let mut child = FindWindowExW(parent, None, None, None);
+        while child.0 != 0 {
+            let len = GetClassNameW(child, &mut buf);
+            let name = String::from_utf16_lossy(&buf[..len as usize]);
+            if name == class_name {
+                return Some(child);
+            }
+            if let Some(found) = find_child_recursive(child, class_name) {
+                return Some(found);
+            }
+            child = FindWindowExW(parent, child, None, None);
         }
-        let task_sw = FindWindowExW(rebar, None, windows::core::w!("MSTaskSwWClass"), None);
-        if task_sw.0 == 0 {
-            return None;
+        None
+    }
+}
+
+/// 递归搜索 class_name，找到后返回其父窗口。
+///
+/// 修复：旧版直接 `return Some(GetParent(child))`，当 GetParent 返回 0
+/// （无父窗口）时仍然返回 Some(0)，导致调用方对空 HWND 调 GetWindowRect。
+/// 现在加判空。
+fn find_child_class_and_get_parent(parent: HWND, class_name: &str) -> Option<HWND> {
+    unsafe {
+        let mut buf = [0u16; 128];
+        let mut child = FindWindowExW(parent, None, None, None);
+        while child.0 != 0 {
+            let len = GetClassNameW(child, &mut buf);
+            let name = String::from_utf16_lossy(&buf[..len as usize]);
+            if name == class_name {
+                let parent = GetParent(child);
+                if parent.0 != 0 {
+                    return Some(parent);
+                }
+            }
+            if let Some(found) = find_child_class_and_get_parent(child, class_name) {
+                return Some(found);
+            }
+            child = FindWindowExW(parent, child, None, None);
         }
-        let mut rect = RECT::default();
-        let _ = GetWindowRect(task_sw, &mut rect);
-        Some(rect)
+        None
     }
 }

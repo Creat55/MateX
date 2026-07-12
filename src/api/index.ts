@@ -64,6 +64,9 @@ export interface DisplayState {
   cell_gap_x: number
   cell_gap_y: number
   padding: number
+
+  /** 任务栏定位模式：'icons' | 'tray' */
+  position_mode: string
 }
 
 /**

@@ -45,6 +45,12 @@ pub struct DisplayState {
     pub cell_gap_y: u32,
     /// 窗口左右内边距（左右对称，单个值）
     pub padding: u32,
+
+    /// 任务栏定位模式：
+    ///   ""      → 未初始化（首次启动时自动检测并写入 "icons" 或 "tray"）
+    ///   "icons" → 图标区左侧（推荐 Win11 居中方案）
+    ///   "tray"  → 托盘区左侧（推荐老版本 Windows 7/8/10）
+    pub position_mode: String,
 }
 impl Default for DisplayState {
     fn default() -> Self {
@@ -75,6 +81,7 @@ impl Default for DisplayState {
             cell_gap_x: 4,
             cell_gap_y: 2,
             padding: 2,
+            position_mode: String::new(),
         }
     }
 }

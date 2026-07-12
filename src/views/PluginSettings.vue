@@ -50,7 +50,7 @@ async function loadAlignments() {
 
 function getAlignDraft(pluginId: string): string {
   if (alignDrafts[pluginId] !== undefined) return alignDrafts[pluginId]
-  return savedAlignments.value[pluginId] ?? 'right'
+  return savedAlignments.value[pluginId] ?? 'center'
 }
 
 function setAlignDraft(pluginId: string, v: string) {
@@ -59,7 +59,7 @@ function setAlignDraft(pluginId: string, v: string) {
 
 function isAlignDirty(pluginId: string): boolean {
   const draft = getAlignDraft(pluginId)
-  const saved = savedAlignments.value[pluginId] ?? 'right'
+  const saved = savedAlignments.value[pluginId] ?? 'center'
   return draft !== saved
 }
 
@@ -264,15 +264,7 @@ onMounted(() => {
           <NCard v-for="p in store.plugins" :key="p.id" size="small" class="card-shadow">
             <template #header>
               <span class="text-base font-medium">{{ p.name }}</span>
-              <NTag
-                v-for="t in inputTags(p)"
-                :key="t"
-                size="small"
-                :bordered="false"
-                type="warning"
-                round
-                class="ml-2"
-              >
+              <NTag v-for="t in inputTags(p)" :key="t" size="small" :bordered="false" type="warning" round class="ml-2">
                 {{ t }}
               </NTag>
               <NTag size="small" :bordered="false" type="info" round class="ml-2">
@@ -301,7 +293,7 @@ onMounted(() => {
                 </div>
               </div>
               <NText depth="3" class="cfg-desc">
-                单元格内文字的对齐方式（默认右对齐，超出 96px 自动隐藏）
+                单元格内文字的对齐方式（默认居中，超出 96px 自动隐藏）
               </NText>
             </div>
 
@@ -313,71 +305,27 @@ onMounted(() => {
                 </div>
                 <div class="cfg-ctrl">
                   <!-- kind=0 文本 -->
-                  <NInput
-                    v-if="item.kind === 0"
-                    :value="getDraft(p.id, item)"
-                    size="small"
-                    :placeholder="item.default_value"
-                    :disabled="store.saving"
-                    @update:value="(v: string) => setDraft(p.id, item.key, v)"
-                  />
+                  <NInput v-if="item.kind === 0" :value="getDraft(p.id, item)" size="small" :placeholder="item.default_value" :disabled="store.saving" @update:value="(v: string) => setDraft(p.id, item.key, v)" />
                   <!-- kind=1 数字 -->
-                  <NInputNumber
-                    v-else-if="item.kind === 1"
-                    :value="Number(getDraft(p.id, item))"
-                    size="small"
-                    :disabled="store.saving"
-                    @update:value="(v: number | null) => setDraft(p.id, item.key, String(v ?? item.default_value))"
-                  />
+                  <NInputNumber v-else-if="item.kind === 1" :value="Number(getDraft(p.id, item))" size="small" :disabled="store.saving" @update:value="(v: number | null) => setDraft(p.id, item.key, String(v ?? item.default_value))" />
                   <!-- kind=2 下拉 -->
-                  <NSelect
-                    v-else-if="item.kind === 2"
-                    :value="getDraft(p.id, item)"
-                    :options="selectOptions(item)"
-                    size="small"
-                    :disabled="store.saving"
-                    @update:value="(v: string) => setDraft(p.id, item.key, v)"
-                  />
+                  <NSelect v-else-if="item.kind === 2" :value="getDraft(p.id, item)" :options="selectOptions(item)" size="small" :disabled="store.saving" @update:value="(v: string) => setDraft(p.id, item.key, v)" />
                   <!-- kind=3 目录选择器 -->
                   <div v-else-if="item.kind === 3" class="dir-picker">
-                    <NInput
-                      :value="getDraft(p.id, item)"
-                      size="small"
-                      :placeholder="item.default_value || '点击右侧按钮选择目录'"
-                      :disabled="store.saving"
-                      readonly
-                      class="dir-input"
-                      @update:value="(v: string) => setDraft(p.id, item.key, v)"
-                    />
+                    <NInput :value="getDraft(p.id, item)" size="small" :placeholder="item.default_value || '点击右侧按钮选择目录'" :disabled="store.saving" readonly class="dir-input" @update:value="(v: string) => setDraft(p.id, item.key, v)" />
                     <NButton size="small" :disabled="store.saving" @click="pickDirectory(p.id, item.key)">
                       <span class="i-ion-folder-open-outline text-base align-middle" />
                     </NButton>
                   </div>
                   <!-- kind=4 快捷键录入器 -->
                   <div v-else-if="item.kind === 4" class="hotkey-recorder">
-                    <NInput
-                      :value="isRecording(p.id, item.key) ? '按下快捷键…' : getDraft(p.id, item)"
-                      size="small"
-                      :disabled="store.saving"
-                      readonly
-                      :class="{ recording: isRecording(p.id, item.key) }"
-                      @click="startRecording(p.id, item.key)"
-                    />
-                    <NButton
-                      v-if="isRecording(p.id, item.key)"
-                      size="small"
-                      @click="stopRecording"
-                    >
+                    <NInput :value="isRecording(p.id, item.key) ? '按下快捷键…' : getDraft(p.id, item)" size="small" :disabled="store.saving" readonly :class="{ recording: isRecording(p.id, item.key) }" @click="startRecording(p.id, item.key)" />
+                    <NButton v-if="isRecording(p.id, item.key)" size="small" @click="stopRecording">
                       取消
                     </NButton>
                   </div>
                   <!-- kind=5 复选框 -->
-                  <NCheckbox
-                    v-else-if="item.kind === 5"
-                    :checked="getDraft(p.id, item) === '1'"
-                    :disabled="store.saving"
-                    @update:checked="(v: boolean) => setDraft(p.id, item.key, v ? '1' : '0')"
-                  />
+                  <NCheckbox v-else-if="item.kind === 5" :checked="getDraft(p.id, item) === '1'" :disabled="store.saving" @update:checked="(v: boolean) => setDraft(p.id, item.key, v ? '1' : '0')" />
                 </div>
               </div>
               <NText depth="3" class="cfg-desc">

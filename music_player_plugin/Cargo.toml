@@ -18,3 +18,8 @@ windows = { version = "0.57", features = [
 
 [lib]
 crate-type = ["cdylib"]
+
+[profile.release]
+lto = true
+strip = true
+panic = "abort"
