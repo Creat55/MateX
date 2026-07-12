@@ -36,9 +36,9 @@ pub struct PluginManager {
     /// 渲染顺序索引：key = `pluginId$metricId` → 在 metrics IndexMap 中的位置。
     /// 由 update_order fetch 时短锁读取，避免每秒重建索引。
     order_index: Mutex<IndexMap<String, usize>>,
-    /// v2 插件文字对齐缓存：plugin_id → align_left。由 update_alignments 写入。
-    /// fetch 时短锁读取，传给插件的 fetch_tiles。
-    alignments: Mutex<IndexMap<String, bool>>,
+    /// v2 插件文字对齐缓存：plugin_id → Align。由 update_alignments 写入。
+    /// fetch 时短锁读取，传给 fetch_tiles。
+    alignments: Mutex<IndexMap<String, Align>>,
 }
 
 impl PluginManager {
@@ -73,8 +73,13 @@ impl PluginManager {
         let mut keyed: Vec<(String, Tile)> = Vec::new();
         for plugin in &self.plugins {
             let pid = plugin.id();
-            let align_left = align_map.get(pid).copied().unwrap_or(false);
-            let ctx = RenderCtx { plugin_id: pid, grid: plugin.grid(), align: if align_left { Align::Left } else { Align::Right } };
+            let align = align_map.get(pid).copied().unwrap_or(Align::Right);
+            let ctx = RenderCtx {
+                plugin_id: pid,
+                grid: plugin.grid(),
+                align,
+                render_fn: plugin.render_fn(),
+            };
             for metric in plugin.fetch() {
                 let tile = metric.render(&ctx);
                 keyed.push((tile.key.clone(), tile));
@@ -108,7 +113,7 @@ impl PluginManager {
     }
 
     /// 更新 v2 插件文字对齐缓存。从 PluginConfigs 读取每个插件的对齐值，
-    /// 转为 bool（align_left）缓存，fetch 时短锁读取传给 fetch_tiles。
+    /// 转为 Align 枚举缓存，fetch 时短锁读取传给 fetch_tiles。
     /// 由启动时 init_taskbar_monitor 和前端 set_plugin_alignment 命令调用。
     pub fn update_alignments(&self, configs: &PluginConfigs) {
         let mut guard = self.alignments.lock().unwrap();
@@ -117,6 +122,18 @@ impl PluginManager {
             let pid = plugin.id();
             guard.insert(pid.to_string(), configs.alignment_of(pid));
         }
+    }
+
+    /// 收集所有声明了 INPUT_KEYBOARD 的 v3 插件的键盘钩子函数指针。
+    /// 返回的指针供宿主 WH_KEYBOARD_LL 回调直接调用（跳过 vtable）。
+    /// 生命周期与 PluginManager 一致——DLL 在 PluginManager drop 前不会卸载。
+    pub fn collect_keyboard_hooks(&self) -> Vec<monitor_plugin_abi::v3::PluginKeyboardHookFn> {
+        self.plugins.iter().filter_map(|p| p.keyboard_hook_fn_ptr()).collect()
+    }
+
+    /// 收集所有声明了 INPUT_CLIPBOARD 的 v3 插件的剪贴板回调函数指针。
+    pub fn collect_clipboard_hooks(&self) -> Vec<monitor_plugin_abi::v3::PluginClipboardEventFn> {
+        self.plugins.iter().filter_map(|p| p.clipboard_event_fn_ptr()).collect()
     }
 }
 

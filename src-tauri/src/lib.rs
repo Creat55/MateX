@@ -22,6 +22,7 @@ use crate::error::AppError;
 use crate::monitor::init_taskbar_monitor;
 use crate::monitor::plugin_manager::plugin_handle::SafePluginInfo;
 use crate::monitor::plugin_manager::PluginManager;
+use crate::monitor::taskbar::engine::Align;
 
 // =====================================================================
 //  Tauri Commands
@@ -159,32 +160,42 @@ fn set_plugin_config(
 fn get_plugin_alignments(
     plugin_configs: State<'_, Mutex<PluginConfigs>>,
     plugin_manager: State<'_, Arc<PluginManager>>,
-) -> Result<IndexMap<String, bool>, AppError> {
+) -> Result<IndexMap<String, String>, AppError> {
     let cfg = plugin_configs.lock().unwrap();
     let mut map = IndexMap::new();
     for plugin in plugin_manager.all_plugins() {
         // 只返回 v2 插件（v1 无对齐概念）
         if plugin.abi_version() == ABI_VERSION_V2 {
             let pid = plugin.info().id.as_str();
-            map.insert(pid.to_string(), cfg.alignment_of(pid));
+            let align_str = match cfg.alignment_of(pid) {
+                Align::Left => "left",
+                Align::Center => "center",
+                Align::Right => "right",
+            };
+            map.insert(pid.to_string(), align_str.to_string());
         }
     }
     Ok(map)
 }
 
 /// 设置某个 v2 插件的文字对齐方式：写入 PluginConfigs → 更新 PluginManager 缓存 → 落盘。
-/// 下一帧 collect 时自动生效，painter 根据 align_left 调整 TextOutW 位置。
+/// 下一帧 collect 时自动生效，painter 根据 align 调整文本位置。
 #[tauri::command]
 fn set_plugin_alignment(
     app: tauri::AppHandle,
     plugin_configs: State<'_, Mutex<PluginConfigs>>,
     plugin_manager: State<'_, Arc<PluginManager>>,
     plugin_id: String,
-    align_left: bool,
+    align: String,
 ) -> Result<(), AppError> {
+    let align_val = match align.as_str() {
+        "left" => Align::Left,
+        "center" => Align::Center,
+        _ => Align::Right,
+    };
     {
         let mut cfg = plugin_configs.lock().unwrap();
-        cfg.set_alignment(&plugin_id, align_left);
+        cfg.set_alignment(&plugin_id, align_val);
     }
     // 锁释放后再读一次给 update_alignments（避免重入死锁）
     let cfg_snapshot = plugin_configs.lock().unwrap().clone();

@@ -11,6 +11,7 @@
 //    - 采集线程：每秒 collect 一次插件数据，写入 monitor_data。
 // =====================================================================
 
+pub mod input;
 pub mod plugin_manager;
 pub mod taskbar;
 pub mod wm;
@@ -62,6 +63,8 @@ struct AppState {
     /// Tauri AppHandle：用于在 window_proc 中访问 managed state（如 DisplayState）。
     /// AppHandle 是 Clone + Send + Sync，存这里安全。
     app: AppHandle,
+    /// PluginManager 引用：WM_V3_REQUEST_REDRAW 时重新 fetch tiles 用。
+    monitor: Arc<plugin_manager::PluginManager>,
 }
 
 unsafe fn get_state(hwnd: HWND) -> &'static mut AppState {
@@ -146,28 +149,28 @@ pub fn init_taskbar_monitor(app: &AppHandle, monitor: Arc<plugin_manager::Plugin
             padding: display_state.padding as i32,
         });
 
-        // 算初始列数：v1 metric 2 个一列，v2 metric 1 个一列
+        // 算初始列数：v1 metric 2 个一列，v2/v3 按各自 grid.cols 占列
         // 仅用于窗口创建时的初始宽度，首个 collect 周期后由 count_columns 精确校正
         let initial_column_count = {
             let metric_state = app.state::<Mutex<MetricEnabledState>>();
             let guard = metric_state.lock().unwrap();
             let mut v1_count = 0usize;
-            let mut v2_count = 0usize;
+            let mut v2_cols = 0usize;
             for plugin in monitor.all_plugins() {
                 let pid = plugin.info().id.as_str();
                 for m in plugin.metrics_info() {
                     let key = MetricEnabledState::to_metric_key(pid, m.id.as_str());
                     if guard.metrics.get(&key).copied().unwrap_or(false) {
                         if plugin.info().abi_version >= 2 {
-                            v2_count += 1;
+                            v2_cols += plugin.grid().cols as usize;
                         } else {
                             v1_count += 1;
                         }
                     }
                 }
             }
-            // v1 每 2 个一列（向上取整），v2 每 1 个一列
-            (v1_count + 1) / 2 + v2_count
+            // v1 每 2 个一列（向上取整），v2/v3 按声明列数
+            (v1_count + 1) / 2 + v2_cols
         };
 
         let _atom = taskbar::create_window_class(hinstance);
@@ -189,6 +192,7 @@ pub fn init_taskbar_monitor(app: &AppHandle, monitor: Arc<plugin_manager::Plugin
             last_data_fingerprint: Mutex::new((0, 0, 0, 0)),
             last_fullscreen: AtomicBool::new(false),
             app: app.clone(),
+            monitor: monitor.clone(),
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(app_state) as isize); //把 AppState放进WndProc
 
@@ -268,6 +272,18 @@ pub fn init_taskbar_monitor(app: &AppHandle, monitor: Arc<plugin_manager::Plugin
             0,
             WINEVENT_OUTOFCONTEXT,
         );
+
+        // ---- 安装 v3 输入事件管道（按需：有 v3 插件声明 INPUT_KEYBOARD / INPUT_CLIPBOARD 时）----
+        // 键盘钩子和剪贴板监听独立安装，互不依赖。
+        let kb_hooks = monitor.collect_keyboard_hooks();
+        let cb_hooks = monitor.collect_clipboard_hooks();
+        let (kb_ok, cb_ok) = input::install(hwnd, kb_hooks, cb_hooks);
+        if kb_ok {
+            eprintln!("[v3] 全局键盘钩子已安装");
+        }
+        if cb_ok {
+            eprintln!("[v3] 剪贴板格式监听器已注册");
+        }
 
         // ---- 消息循环（本线程独占）----
         let mut msg = MSG::default();
@@ -428,7 +444,48 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
+        // ---- v3 剪贴板变更通知 ----
+        // AddClipboardFormatListener 注册后，剪贴板内容变化时系统发此消息。
+        // 分发给所有声明 INPUT_CLIPBOARD 的 v3 插件，插件自行 OpenClipboard 取数据。
+        WM_CLIPBOARDUPDATE => {
+            input::dispatch_clipboard_event();
+            LRESULT(0)
+        }
+        // ---- v3 插件主动请求重绘 ----
+        // 插件通过 HostApiV3.request_redraw 回调 PostMessage 此消息，
+        // 用于驱动自身动画（如音乐示波器 30fps）。
+        // 只用缓存 tiles 重新渲染，不重新 fetch——避免 v1/v2 被高频拖累刷新。
+        // 需要改变 tile 可见性时插件应发 WM_V3_LAYOUT_CHANGED。
+        WM_V3_REQUEST_REDRAW => {
+            let state = get_state(hwnd);
+            let tiles = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
+            let _ = state.renderer.render(&tiles);
+            LRESULT(0)
+        }
+        // ---- v3 插件 tile 可见性变化 ----
+        // 插件状态变化导致需要出现/消失时发此消息（如剪贴板进入 Browsing、
+        // 音乐播放器开始播放）。触发完整 fetch + layout + reposition。
+        WM_V3_LAYOUT_CHANGED => {
+            let state = get_state(hwnd);
+            let tiles = state.monitor.fetch_tiles();
+            {
+                let mut data_guard = state.monitor_data.lock().unwrap();
+                *data_guard = tiles.clone();
+            }
+            // 更新指纹，避免下个 WM_NEW_DATA 又重绘一次
+            let fp = data_fingerprint(&tiles);
+            {
+                let mut last = state.last_data_fingerprint.lock().unwrap();
+                *last = fp;
+            }
+            let _ = state.renderer.render(&tiles);
+            let new_cols = taskbar::engine::layout::count_columns(&tiles);
+            let _ = taskbar::reposition_window(hwnd, new_cols);
+            LRESULT(0)
+        }
         WM_DESTROY => {
+            // 卸载 v3 输入管道（键盘钩子 + 剪贴板监听），必须在窗口销毁前
+            unsafe { input::uninstall(hwnd) };
             let state = get_state(hwnd);
             state.running.store(false, Ordering::Relaxed);
             PostQuitMessage(0);

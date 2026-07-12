@@ -29,6 +29,8 @@ export interface SafePluginInfo {
   abi_version: number
   metrics: SafeMetricInfo[]
   config_items: SafeConfigItem[]
+  /** v3 输入事件掩码（位组合：1=键盘钩子，2=剪贴板监听）。v1/v2 为 0。 */
+  input_mask: number
 }
 
 // ====== 类型定义（与后端 config.rs DisplayState 对齐） ======
@@ -116,13 +118,13 @@ export function setPluginConfig(pluginId: string, key: string, value: string): P
 }
 
 // ====== v2 插件文字对齐（宿主维护，不传给插件）======
-// 返回 plugin_id → align_left（true=左对齐, false=右对齐）
-export function getPluginAlignments(): Promise<Record<string, boolean>> {
-  return invoke<Record<string, boolean>>('get_plugin_alignments')
+// 返回 plugin_id → align（"left" | "center" | "right"）
+export function getPluginAlignments(): Promise<Record<string, string>> {
+  return invoke<Record<string, string>>('get_plugin_alignments')
 }
 
-export function setPluginAlignment(pluginId: string, alignLeft: boolean): Promise<void> {
-  return invoke<void>('set_plugin_alignment', { pluginId, alignLeft })
+export function setPluginAlignment(pluginId: string, align: string): Promise<void> {
+  return invoke<void>('set_plugin_alignment', { pluginId, align })
 }
 
 /** 查询插件加载阶段收集到的错误信息（DLL 找到了但加载失败，如依赖缺失/ABI 不匹配） */

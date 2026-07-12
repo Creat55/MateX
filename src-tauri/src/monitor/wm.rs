@@ -12,3 +12,7 @@ pub const WM_FOREGROUND_CHANGED: u32 = WM_USER + 5;
 pub const WM_DISPLAY_CHANGED: u32 = WM_USER + 6;
 // 系统任务栏位置/大小变化钩子发来：立即重新定位（任务栏隐藏/出现/移动）。
 pub const WM_TASKBAR_LOCATION_CHANGED: u32 = WM_USER + 7;
+// v3 插件主动请求重绘（通过 HostApiV3.request_redraw 回调，PostMessage 到窗口）。
+pub const WM_V3_REQUEST_REDRAW: u32 = WM_USER + 8;
+// v3 插件 tile 可见性变化（出现/消失），需完整 fetch + layout + reposition。
+pub const WM_V3_LAYOUT_CHANGED: u32 = WM_USER + 9;

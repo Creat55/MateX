@@ -30,7 +30,7 @@ use super::{PixelRect, PlacedTile, Scene, Tile, TileContent};
 pub const GRID_ROWS: usize = 2;
 
 /// 排版输入参数（所有尺寸已含 DPI 缩放，物理像素）。
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct LayoutInput<'a> {
     pub tiles: &'a [Tile],
     /// 可用区域总宽高（已减去 padding）。

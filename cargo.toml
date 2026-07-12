@@ -5,7 +5,9 @@ members = [
     "nvml_plugin",
     "sysinfo_plugin",
     "amdgpu_plugin",
-    "weather_plugin"
+    "weather_plugin",
+    "clipboard_plugin",
+    "music_player_plugin",
 ]
 resolver = "2"
 

@@ -4,6 +4,8 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Result};
 
+use crate::monitor::taskbar::engine::Align;
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct DisplayState {
@@ -137,23 +139,38 @@ pub struct PluginConfigs {
 impl PluginConfigs {
     /// 文字对齐在 config 中占用的特殊 key（不推送给插件，仅宿主使用）。
     pub const ALIGNMENT_KEY: &'static str = "plugin_alignments";
-    /// 左对齐值（存储字符串，与前端/人类语义一致）。
+    /// 左对齐值。
     pub const ALIGNMENT_LEFT: &'static str = "left";
     /// 右对齐值（默认）。
     pub const ALIGNMENT_RIGHT: &'static str = "right";
+    /// 居中对齐值。
+    pub const ALIGNMENT_CENTER: &'static str = "center";
 
-    /// 读取某 v2 插件的文字对齐：true=左对齐，false=右对齐（默认）。
-    /// 未保存或值非法时回退到 false。
-    pub fn alignment_of(&self, plugin_id: &str) -> bool {
-        self.plugins.get(plugin_id).and_then(|m| m.get(Self::ALIGNMENT_KEY)).map(|v| v == Self::ALIGNMENT_LEFT).unwrap_or(false)
+    /// 读取某 v2 插件的文字对齐。未保存或值非法时回退到 Right。
+    pub fn alignment_of(&self, plugin_id: &str) -> Align {
+        self.plugins
+            .get(plugin_id)
+            .and_then(|m| m.get(Self::ALIGNMENT_KEY))
+            .and_then(|v| match v.as_str() {
+                Self::ALIGNMENT_LEFT => Some(Align::Left),
+                Self::ALIGNMENT_CENTER => Some(Align::Center),
+                Self::ALIGNMENT_RIGHT => Some(Align::Right),
+                _ => None,
+            })
+            .unwrap_or(Align::Right)
     }
 
     /// 写入某 v2 插件的文字对齐。自动创建 plugin_id 的子 map。
-    pub fn set_alignment(&mut self, plugin_id: &str, align_left: bool) {
+    pub fn set_alignment(&mut self, plugin_id: &str, align: Align) {
+        let v = match align {
+            Align::Left => Self::ALIGNMENT_LEFT,
+            Align::Center => Self::ALIGNMENT_CENTER,
+            Align::Right => Self::ALIGNMENT_RIGHT,
+        };
         self.plugins
             .entry(plugin_id.to_string())
             .or_default()
-            .insert(Self::ALIGNMENT_KEY.to_string(), if align_left { Self::ALIGNMENT_LEFT } else { Self::ALIGNMENT_RIGHT }.to_string());
+            .insert(Self::ALIGNMENT_KEY.to_string(), v.to_string());
     }
 }
 

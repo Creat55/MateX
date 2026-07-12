@@ -13,12 +13,22 @@ import {
 } from 'naive-ui'
 import { listen } from '@tauri-apps/api/event'
 import { useMetricStore } from '@/stores/metric'
+import type { SafePluginInfo } from '@/api'
 
 const store = useMetricStore()
 const message = useMessage()
 const loadErrors = ref<string[]>([])
 
 const dirty = computed(() => store.isDirty())
+
+/** v3 插件的输入权限标签（input_mask 位组合） */
+function inputTags(plugin: SafePluginInfo): string[] {
+  if (plugin.abi_version !== 3 || plugin.input_mask === 0) return []
+  const tags: string[] = []
+  if (plugin.input_mask & 1) tags.push('键盘钩子')
+  if (plugin.input_mask & 2) tags.push('剪贴板')
+  return tags
+}
 
 /** 排序区只显示已勾选的 metric */
 const orderedEnabledKeys = computed(() => store.orderPending)
@@ -119,6 +129,15 @@ function handleMoveDown(key: string) {
           >
             <template #header-extra>
               <NSpace size="small" align="center">
+                <NTag
+                  v-for="t in inputTags(plugin)"
+                  :key="t"
+                  size="small"
+                  :bordered="false"
+                  type="warning"
+                >
+                  {{ t }}
+                </NTag>
                 <NTag size="small" :bordered="false" type="info">
                   v{{ plugin.version }}
                 </NTag>

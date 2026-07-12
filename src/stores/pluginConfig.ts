@@ -8,10 +8,10 @@ import {
 } from '@/api'
 
 /**
- * v2 插件配置 store
+ * v2/v3 插件配置 store
  *
  * 设计要点：
- *   - 只关心 abi_version===2 的插件（v1 没有 config_items）
+ *   - 关心 abi_version >= 2 的插件（v1 没有 config_items）
  *   - 配置改动即时调用 setPluginConfig（不需要 save 按钮），后端会立即推送给插件并落盘
  *   - 调用成功后同步更新本地 configs 状态，避免下次 load 才生效
  *   - 未保存的 key 读取时回退到 config_items 中的 default_value
@@ -25,12 +25,12 @@ export const usePluginConfigStore = defineStore('pluginConfig', () => {
   const loading = ref(false)
   const saving = ref(false)
 
-  /** 拉取插件列表 + 已保存配置，只保留 v2 插件 */
+  /** 拉取插件列表 + 已保存配置，只保留 v2/v3 插件 */
   async function load() {
     loading.value = true
     try {
       const [pls, cfgs] = await Promise.all([getPlugins(), getPluginConfigs()])
-      plugins.value = pls.filter((p) => p.abi_version === 2)
+      plugins.value = pls.filter((p) => p.abi_version >= 2)
       configs.value = cfgs ?? {}
     } finally {
       loading.value = false

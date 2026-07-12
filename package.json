@@ -8,13 +8,14 @@
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "setup:plugins:dev": "cargo build -p nvml_plugin -p sysinfo_plugin -p amdgpu_plugin -p weather_plugin && node scripts/copy-plugins.mjs debug",
-    "setup:plugins:release": "cargo build -p nvml_plugin -p sysinfo_plugin -p amdgpu_plugin -p weather_plugin --release && node scripts/copy-plugins.mjs release",
+    "setup:plugins:dev": "cargo build -p nvml_plugin -p sysinfo_plugin -p amdgpu_plugin -p weather_plugin -p music_player_plugin -p clipboard_plugin && node scripts/copy-plugins.mjs debug",
+    "setup:plugins:release": "cargo build -p nvml_plugin -p sysinfo_plugin -p amdgpu_plugin -p weather_plugin -p music_player_plugin -p clipboard_plugin --release && node scripts/copy-plugins.mjs release",
     "predev": "pnpm setup:plugins:dev",
     "prebuild": "pnpm setup:plugins:release"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
+    "@tauri-apps/plugin-dialog": "^2.7.1",
     "@tauri-apps/plugin-opener": "^2",
     "@vicons/ionicons5": "^0.13.0",
     "pinia": "^3.0.4",

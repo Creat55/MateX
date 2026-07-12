@@ -25,8 +25,9 @@
 //      这样我们的像素坐标 == D2D 坐标，省去 DIP 转换）。
 //    - (font_size_physical, font_family) 任一变化都重建 text_format。
 //
-//  v3 预留：遇到 TileContent::Custom 时跳过（当前仅占位）。v3 落地时，
-//    在该分支把 D2D render target 的子区域指针通过 C ABI 传给插件自绘。
+//  v3 自绘：遇到 TileContent::Custom 时，通过 host_api 模块的 thread-local 上下文
+//    把 D2D target 暴露给插件，插件调 HostRenderApi 函数表画图。宿主用
+//    PushAxisAlignedClip 裁剪防越界，catch_unwind 隔离插件 panic。
 // =====================================================================
 
 use std::ffi::c_void;
@@ -65,8 +66,9 @@ pub struct D2dRenderer {
     target: Option<ID2D1DCRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
 
-    // Text formats（字体变化时重建）。两个：左对齐 / 右对齐，垂直都居中。
+    // Text formats（字体变化时重建）。三个：左 / 居中 / 右对齐，垂直都居中。
     text_format_left: Option<IDWriteTextFormat>,
+    text_format_center: Option<IDWriteTextFormat>,
     text_format_right: Option<IDWriteTextFormat>,
     /// 字体签名：(font_size_physical, font_family)。任一变化都重建 text_format。
     text_format_sig: Option<(u32, String)>,
@@ -104,6 +106,7 @@ impl D2dRenderer {
             target: None,
             brush: None,
             text_format_left: None,
+            text_format_center: None,
             text_format_right: None,
             text_format_sig: None,
             mem_dc,
@@ -210,7 +213,25 @@ impl D2dRenderer {
             format_right.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         }
 
+        // 居中对齐 + 垂直居中
+        let format_center = unsafe {
+            self.dwrite.CreateTextFormat(
+                family_pcwstr,
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                font_size_dip,
+                w!("zh-CN"),
+            )?
+        };
+        unsafe {
+            format_center.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            format_center.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        }
+
         self.text_format_left = Some(format_left);
+        self.text_format_center = Some(format_center);
         self.text_format_right = Some(format_right);
         self.text_format_sig = Some(sig);
         Ok(())
@@ -339,7 +360,7 @@ impl D2dRenderer {
 
     // ---- 文本绘制 ----
 
-    /// 画一段文本到指定 rect。`align_left` 决定用左对齐还是右对齐的 text_format。
+    /// 画一段文本到指定 rect。`align` 决定用哪个 text_format。
     ///
     /// 关联函数（非 &self 方法）：避免 render() 中同时借用 self.target / self.brush /
     /// self.text_format_* 时与 self.display 的 split-borrow 冲突，从而省去每帧 4 次
@@ -355,8 +376,9 @@ impl D2dRenderer {
         text: &str,
         rect: &crate::monitor::taskbar::engine::PixelRect,
         color: D2D1_COLOR_F,
-        align_left: bool,
+        align: Align,
         format_left: &IDWriteTextFormat,
+        format_center: &IDWriteTextFormat,
         format_right: &IDWriteTextFormat,
     ) {
         if text.is_empty() {
@@ -372,7 +394,11 @@ impl D2dRenderer {
         };
         // layout_rect 与 clip_rect 相同：文字在 cell 内排版，超出部分被 clip 裁掉
         let layout_rect = clip_rect;
-        let format = if align_left { format_left } else { format_right };
+        let format = match align {
+            Align::Left => format_left,
+            Align::Center => format_center,
+            Align::Right => format_right,
+        };
         unsafe {
             // PushAxisAlignedClip：开启裁剪栈（必须与 PopAxisAlignedClip 配对）
             target.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_ALIASED);
@@ -466,12 +492,19 @@ impl Renderer for D2dRenderer {
             gap_y: p.gap_y,
         });
 
+        // ---- 预读 v3 自绘需要的值 ----
+        // 在 split borrow self.target / self.brush 之前读取，避免 borrow 冲突。
+        // dwrite_clone 每次 render 都 clone（COM AddRef），开销可忽略。
+        let dpi_scale_f = self.dpi_scale() as f32;
+        let dwrite_clone = self.dwrite.clone();
+
         // ---- 绘制 ----
         // 用裸引用访问 D2D 资源，避免每帧 .clone()（COM AddRef/Release）。
         // ensure_* 已在上方完成，这里只读不改，借用安全。
         let target = self.target.as_ref().unwrap();
         let brush = self.brush.as_ref().unwrap();
         let format_left = self.text_format_left.as_ref().unwrap();
+        let format_center = self.text_format_center.as_ref().unwrap();
         let format_right = self.text_format_right.as_ref().unwrap();
 
         unsafe {
@@ -485,7 +518,7 @@ impl Renderer for D2dRenderer {
                         let cell = &tile.cell_rects[0];
                         // label 段：左对齐，从 cell.x 起
                         if !label.is_empty() {
-                            Self::draw_text(target, brush, label, cell, label_color, true, format_left, format_right);
+                            Self::draw_text(target, brush, label, cell, label_color, Align::Left, format_left, format_center, format_right);
                         }
                         // value + unit 段：左对齐，从 cell.x + label_w + label_gap 起
                         // 用左对齐 text_format + 偏移 layout_rect 实现"接在 label 后"
@@ -503,7 +536,7 @@ impl Renderer for D2dRenderer {
                             w: cell.w - p.label_w - p.label_gap,
                             h: cell.h,
                         };
-                        Self::draw_text(target, brush, &val_str, &val_rect, val_color, true, format_left, format_right);
+                        Self::draw_text(target, brush, &val_str, &val_rect, val_color, Align::Left, format_left, format_center, format_right);
                     }
                     TileContent::V2Text { cells, align, level } => {
                         let color = if *level > danger_level {
@@ -513,17 +546,48 @@ impl Renderer for D2dRenderer {
                         } else {
                             text_color
                         };
-                        let align_left = *align == Align::Left;
                         for (i, cell_text) in cells.iter().enumerate() {
                             if i >= tile.cell_rects.len() {
                                 break;
                             }
                             let cell = &tile.cell_rects[i];
-                            Self::draw_text(target, brush, cell_text, cell, color, align_left, format_left, format_right);
+                            Self::draw_text(target, brush, cell_text, cell, color, *align, format_left, format_center, format_right);
                         }
                     }
-                    TileContent::Custom { .. } => {
-                        // v3 占位：当前不画。v3 落地时在此分支把 render target 子区域交给插件。
+                    TileContent::Custom { render_fn, plugin_id } => {
+                        // v3 自绘：把 tile 外框区域交给插件画
+                        use std::panic::{catch_unwind, AssertUnwindSafe};
+                        use windows::core::Interface;
+                        use monitor_plugin_abi::v3::HostTarget;
+
+                        let clip_rect = D2D_RECT_F {
+                            left: tile.rect.x as f32,
+                            top: tile.rect.y as f32,
+                            right: tile.rect.right() as f32,
+                            bottom: tile.rect.bottom() as f32,
+                        };
+                        let rect_arr = [clip_rect.left, clip_rect.top, clip_rect.right, clip_rect.bottom];
+
+                        // target handle：D2D target 裸指针（插件透传给 HostRenderApi，
+                        // host_api 函数从 thread-local 取真正的 target，target 参数只用于非空校验）
+                        let target_handle = target.as_raw() as *const HostTarget;
+
+                        // 设置 thread-local 渲染上下文（_guard drop 时自动清理）
+                        let _guard = super::host_api::set_context(target.clone(), dwrite_clone.clone());
+
+                        // PushAxisAlignedClip 裁剪：插件画的内容不会越出 tile 外框
+                        target.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_ALIASED);
+
+                        // catch_unwind：插件 panic 不能跨 FFI 边界（UB），拦截后继续渲染其他 tile
+                        let pid_log = plugin_id.clone();
+                        let panicked = catch_unwind(AssertUnwindSafe(|| {
+                            (render_fn)(target_handle, rect_arr.as_ptr(), dpi_scale_f);
+                        })).is_err();
+                        if panicked {
+                            eprintln!("[v3] plugin {} render panicked", pid_log);
+                        }
+
+                        target.PopAxisAlignedClip();
                     }
                 }
             }
@@ -549,6 +613,7 @@ impl Renderer for D2dRenderer {
         if font_changed {
             // 强制重建 text_format
             self.text_format_left = None;
+            self.text_format_center = None;
             self.text_format_right = None;
             self.text_format_sig = None;
         }
@@ -581,6 +646,7 @@ impl Drop for D2dRenderer {
         self.brush = None;
         self.target = None;
         self.text_format_left = None;
+        self.text_format_center = None;
         self.text_format_right = None;
 
         // 释放 GDI 资源

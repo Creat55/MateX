@@ -24,10 +24,10 @@ use windows::core::w;
 // ---------------------------------------------------------------------
 
 /// 当前城市配置（默认 Beijing，可通过 plugin_config_update 修改）
-static CITY: Mutex<Option<String>> = Mutex::new(None);
+static CITY: Mutex<String> = Mutex::new(String::new());
 
 /// 滚动间隔（秒，默认 5）
-static INTERVAL_SEC: Mutex<Option<u64>> = Mutex::new(None);
+static INTERVAL_SEC: Mutex<u64> = Mutex::new(5);
 
 /// 上次请求的天气缓存（避免频繁请求，10 分钟内复用）
 static WEATHER_CACHE: Mutex<Option<WeatherCache>> = Mutex::new(None);
@@ -36,6 +36,8 @@ struct WeatherCache {
     city: String,
     fetched_at: Instant,
     json: WttrResponse,
+    /// 预计算的滚动页，避免每秒重复 build
+    pages: Vec<(String, String)>,
 }
 
 /// fetch 返回字符串的所有权容器（指针需存活到下次 fetch）
@@ -46,6 +48,9 @@ struct CachedStrings {
     _strings: Vec<CString>,         // cell 文本所有权
     _cell_ptrs: Vec<*const c_char>, // cells 数组（NULL 结尾）
     _value: MetricValueV2,          // 单条 metric value
+    /// 上次渲染的 top/bottom 文本，内容没变就直接返回旧指针
+    top: String,
+    bot: String,
 }
 unsafe impl Send for CachedStrings {}
 unsafe impl Sync for CachedStrings {}
@@ -121,15 +126,8 @@ pub unsafe extern "C" fn plugin_get_info() -> *const PluginInfoV2 {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn plugin_init(_host: *const HostApi) -> i32 {
-    let mut city = CITY.lock().unwrap();
-    if city.is_none() {
-        *city = Some("Beijing".to_string());
-    }
-    drop(city);
-    let mut interval = INTERVAL_SEC.lock().unwrap();
-    if interval.is_none() {
-        *interval = Some(5);
-    }
+    *CITY.lock().unwrap() = "Beijing".to_string();
+    *INTERVAL_SEC.lock().unwrap() = 5;
     1
 }
 
@@ -150,14 +148,12 @@ pub unsafe extern "C" fn plugin_config_update(key: *const c_char, value: *const 
     };
     match key_str {
         "city" => {
-            let mut city = CITY.lock().unwrap();
-            *city = Some(value_str.to_string());
+            *CITY.lock().unwrap() = value_str.to_string();
             true
         }
         "interval" => match value_str.parse::<u64>() {
             Ok(secs) if secs > 0 => {
-                let mut interval = INTERVAL_SEC.lock().unwrap();
-                *interval = Some(secs);
+                *INTERVAL_SEC.lock().unwrap() = secs;
                 true
             }
             _ => false,
@@ -175,18 +171,10 @@ pub unsafe extern "C" fn plugin_fetch(mask: u32) -> *const MetricValueV2 {
         return std::ptr::null();
     }
 
-    // 1. 取当前城市 + 间隔
-    let city = {
-        let guard = CITY.lock().unwrap();
-        guard.clone().unwrap_or_else(|| "Beijing".to_string())
-    };
-    let interval_sec = {
-        let guard = INTERVAL_SEC.lock().unwrap();
-        guard.unwrap_or(5)
-    };
+    let city = CITY.lock().unwrap().clone();
+    let interval_sec = *INTERVAL_SEC.lock().unwrap();
 
-    // 2. 判断是否需要刷新：city 变了或超过 10 分钟
-    //    异步触发后台请求，fetch 永不阻塞
+    // 判断是否需要刷新：city 变了或超过 10 分钟，异步触发后台请求
     let need_refresh = {
         let guard = WEATHER_CACHE.lock().unwrap();
         match guard.as_ref() {
@@ -198,29 +186,33 @@ pub unsafe extern "C" fn plugin_fetch(mask: u32) -> *const MetricValueV2 {
         try_fetch_async(&city);
     }
 
-    // 3. 构建所有页（每页 = (top, bottom) 两行文本）
-    //    缓存为空时返回占位文本，不阻塞
-    let pages: Vec<(String, String)> = {
-        let cache_guard = WEATHER_CACHE.lock().unwrap();
-        match cache_guard.as_ref() {
-            None => vec![("⏳ 加载中".to_string(), String::new())],
-            Some(cache) => build_pages(cache, &city),
+    // 取当前页文本（pages 已在请求完成时预计算，这里直接读）
+    let (top_text, bot_text) = {
+        let guard = WEATHER_CACHE.lock().unwrap();
+        match guard.as_ref() {
+            None => ("⏳ 加载中".to_string(), String::new()),
+            Some(cache) => {
+                if cache.pages.is_empty() {
+                    return std::ptr::null();
+                }
+                let epoch = ROTATION_EPOCH.get_or_init(Instant::now);
+                let idx = (epoch.elapsed().as_millis() / (interval_sec * 1000) as u128) as usize % cache.pages.len();
+                cache.pages[idx].clone()
+            }
         }
     };
 
-    if pages.is_empty() {
-        return std::ptr::null();
+    // fingerprint：内容没变就直接返回旧指针，跳过 CString 重建
+    {
+        let cs = CACHED_STRINGS.lock().unwrap();
+        if let Some(ref c) = *cs {
+            if c.top == top_text && c.bot == bot_text {
+                return &c._value as *const MetricValueV2;
+            }
+        }
     }
 
-    // 4. 基于时间戳计算当前显示页（不受 fetch 调用频率影响）
-    let epoch = ROTATION_EPOCH.get_or_init(Instant::now);
-    let elapsed_ms = epoch.elapsed().as_millis();
-    let interval_ms = (interval_sec * 1000) as u128;
-    let idx = (elapsed_ms / interval_ms) as usize % pages.len();
-    let (top_text, bottom_text) = &pages[idx];
-
-    // 5. 组装 MetricValueV2，cells = [top, bottom, NULL]
-    //    v2 新 ABI：一个插件返回 1 条，cells 数组含全部格文本（NULL 结尾）
+    // 重建 CString + cells 数组
     let mut strings: Vec<CString> = Vec::new();
     let mut cell_ptrs: Vec<*const c_char> = Vec::new();
 
@@ -228,35 +220,33 @@ pub unsafe extern "C" fn plugin_fetch(mask: u32) -> *const MetricValueV2 {
     cell_ptrs.push(top_cstr.as_ptr());
     strings.push(top_cstr);
 
-    // bottom 空字符串时也占位（保证 cells 数量 = 2，对应 2×1 网格的满格布局）
-    let bot_cstr = CString::new(bottom_text.as_str()).unwrap();
+    let bot_cstr = CString::new(bot_text.as_str()).unwrap();
     cell_ptrs.push(bot_cstr.as_ptr());
     strings.push(bot_cstr);
 
-    cell_ptrs.push(std::ptr::null()); // NULL 结尾
+    cell_ptrs.push(std::ptr::null());
 
     let value = MetricValueV2 {
         cells: cell_ptrs.as_ptr(),
         level: 0,
     };
 
-    // 保持字符串 + cells 数组 + value 存活到下次 fetch
     let mut cs = CACHED_STRINGS.lock().unwrap();
     *cs = Some(CachedStrings {
         _strings: strings,
         _cell_ptrs: cell_ptrs,
         _value: value,
+        top: top_text,
+        bot: bot_text,
     });
 
-    // 从缓存取 value 指针（确保指向存活对象，cs 守卫在函数返回时 drop，
-    // 但 CachedStrings 存在 static CACHED_STRINGS 中，下次 fetch 才被替换）
     &cs.as_ref().unwrap()._value as *const MetricValueV2
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn plugin_shutdown() {
-    *CITY.lock().unwrap() = None;
-    *INTERVAL_SEC.lock().unwrap() = None;
+    *CITY.lock().unwrap() = String::new();
+    *INTERVAL_SEC.lock().unwrap() = 5;
     *WEATHER_CACHE.lock().unwrap() = None;
     *CACHED_STRINGS.lock().unwrap() = None;
     // 等待后台请求线程退出，避免 DLL 卸载后线程继续访问已释放内存导致野指针崩溃。
@@ -288,10 +278,10 @@ fn try_fetch_async(city: &str) {
 
     let city_owned = city.to_string();
     let handle = std::thread::spawn(move || {
-        let new_cache = fetch_weather(&city_owned);
-        if let Some(c) = new_cache {
-            let mut guard = WEATHER_CACHE.lock().unwrap();
-            *guard = Some(c);
+        if let Some(mut cache) = fetch_weather(&city_owned) {
+            // 预计算滚动页，避免 fetch 每秒重复 build
+            cache.pages = build_pages(&cache);
+            *WEATHER_CACHE.lock().unwrap() = Some(cache);
         }
     });
     *slot = Some(handle);
@@ -389,6 +379,7 @@ fn fetch_weather(city: &str) -> Option<WeatherCache> {
             city: city.to_string(),
             fetched_at: Instant::now(),
             json,
+            pages: Vec::new(),
         })
     }
 }
@@ -436,7 +427,8 @@ impl Drop for SafeHandle {
 /// 页 2：
 ///   top:    {今日下一时段} {温度}°C {emoji}（当前时段之后的第一个不同时段）
 ///   bottom: 明日{同时段} {温度}°C {emoji}
-fn build_pages(cache: &WeatherCache, city: &str) -> Vec<(String, String)> {
+fn build_pages(cache: &WeatherCache) -> Vec<(String, String)> {
+    let city = &cache.city;
     let current_hour = Local::now().hour();
     let cur_period = hour_to_period(current_hour);
     let cur = cache.json.current_condition.first();
@@ -525,7 +517,7 @@ fn weekday_zh(w: chrono::Weekday) -> &'static str {
 }
 
 /// 本地小时数 → 中文时段名
-/// wttr.in 官方把一天分为：早上(09-11) / 中午(12-17) / 傍晚(18-22) / 夜间(23-08)
+/// 一天分为：上午(06-11) / 下午(12-17) / 傍晚(18-20) / 夜间(21-05)
 fn hour_to_period(hour: u32) -> &'static str {
     match hour {
         6..=11 => "上午",

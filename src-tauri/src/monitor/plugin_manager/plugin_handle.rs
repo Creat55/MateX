@@ -38,6 +38,11 @@ use monitor_plugin_abi::{
     ConfigItem, GridRequest, HostApi, MetricInfo, PluginAbiVersionFn, PluginConfigUpdateFn, PluginFetchFn, PluginFetchV2Fn, PluginGetInfoFn, PluginGetInfoV2Fn,
     PluginInfo, PluginInfoV2, PluginInitFn, PluginShutdownFn, ABI_VERSION_V1, ABI_VERSION_V2,
 };
+use monitor_plugin_abi::v3::{
+    ClipboardEvent, HostApiV3, HostRenderApi, KeyEvent, PluginClipboardEventFn, PluginFetchV3Fn, PluginGetInfoV3Fn, PluginInfoV3, PluginKeyboardHookFn,
+    PluginRenderFn, INPUT_CLIPBOARD, INPUT_KEYBOARD,
+};
+use monitor_plugin_abi::ABI_VERSION_V3;
 
 // =====================================================================
 //  PluginHandle trait
@@ -63,15 +68,47 @@ pub trait PluginHandle: Send + Sync {
     /// 设置 metric 位掩码（前端修改开关后由 PluginManager 调用）
     fn set_mask(&self, mask: u32);
 
-    /// 网格申请。v1 恒为 CELL_1X1；v2 来自 PluginInfoV2.grid
+    /// 网格申请。v1 恒为 CELL_1X1；v2/v3 来自插件 PluginInfo
     fn grid(&self) -> GridRequest;
 
-    /// 采集数据，返回原始 Metric 列表（v1/v2 包装）。
+    /// 采集数据，返回原始 Metric 列表（v1/v2 包装，v3 用 V3Marker 占位）。
     /// 内部读取缓存的 mask，mask=0 时返回空 Vec。
     fn fetch(&self) -> Vec<Metric>;
 
-    ///push_config V1直接返回false V2实现
+    ///push_config V1直接返回false V2/V3实现
     fn push_config(&self, key: &str, value: &str) -> bool;
+
+    // ---- v3 专用方法（v1/v2 默认返回 None / false）----
+
+    /// v3 render 函数指针。v1/v2 返回 None。
+    fn render_fn(&self) -> Option<PluginRenderFn> {
+        None
+    }
+
+    /// v3 输入事件掩码。v1/v2 返回 0。
+    fn input_mask(&self) -> u32 {
+        0
+    }
+
+    /// v3 键盘事件回调。返回 true=拦截。v1/v2 返回 false。
+    fn keyboard_hook(&self, _event: &KeyEvent) -> bool {
+        false
+    }
+
+    /// v3 剪贴板事件回调。v1/v2 无操作。
+    fn clipboard_event(&self, _event: &ClipboardEvent) {}
+
+    // ---- v3 函数指针导出（供宿主全局钩子/监听器直接调用，跳过 vtable）----
+
+    /// v3 键盘钩子函数指针。v1/v2 / 未声明 INPUT_KEYBOARD 的 v3 返回 None。
+    fn keyboard_hook_fn_ptr(&self) -> Option<PluginKeyboardHookFn> {
+        None
+    }
+
+    /// v3 剪贴板回调函数指针。v1/v2 / 未声明 INPUT_CLIPBOARD 的 v3 返回 None。
+    fn clipboard_event_fn_ptr(&self) -> Option<PluginClipboardEventFn> {
+        None
+    }
 }
 
 // =====================================================================
@@ -137,7 +174,7 @@ impl PluginHandle for PluginHandleV1 {
             .collect()
     }
 
-    fn push_config(&self, key: &str, value: &str) -> bool {
+    fn push_config(&self, _key: &str, _value: &str) -> bool {
         false
     }
 }
@@ -219,6 +256,132 @@ impl PluginHandle for PluginHandleV2 {
     }
 }
 impl Drop for PluginHandleV2 {
+    fn drop(&mut self) {
+        if let Some(shutdown) = self.shutdown_fn {
+            unsafe { shutdown() };
+        }
+    }
+}
+
+// =====================================================================
+//  PluginHandleV3：v3 插件（自绘 + 键盘/剪贴板事件，m×n 网格，m∈{1,2}, n∈{1,2,3}）
+// ---------------------------------------------------------------------
+//  v3 与 v2 的区别：
+//   1) fetch 返回 bool（是否需要重绘），不返回数据指针
+//   2) 实际渲染由 plugin_render 完成，宿主调它并把 D2D 区域交出去
+//   3) 可选导出 plugin_keyboard_hook / plugin_clipboard_event
+//   4) init 时宿主传入 HostApiV3（含渲染函数表 + 位图管理 + request_redraw）
+// =====================================================================
+pub struct PluginHandleV3 {
+    #[allow(dead_code)]
+    library: Library,
+    info: SafePluginInfo,
+    /// v3 fetch：(mask) -> bool，返回是否需要重绘
+    fetch_fn: PluginFetchV3Fn,
+    /// v3 render：(target, rect, dpi_scale) 自绘
+    render_fn: PluginRenderFn,
+    /// 可选：键盘钩子回调
+    keyboard_hook_fn: Option<PluginKeyboardHookFn>,
+    /// 可选：剪贴板变更回调
+    clipboard_event_fn: Option<PluginClipboardEventFn>,
+    /// 可选：配置推送
+    config_update_fn: Option<PluginConfigUpdateFn>,
+    /// 可选：shutdown
+    shutdown_fn: Option<PluginShutdownFn>,
+    mask: AtomicU32,
+    grid: GridRequest,
+    /// 输入事件掩码（INPUT_KEYBOARD / INPUT_CLIPBOARD）
+    input_mask: u32,
+}
+
+impl PluginHandle for PluginHandleV3 {
+    fn id(&self) -> &str {
+        &self.info.id
+    }
+
+    fn info(&self) -> &SafePluginInfo {
+        &self.info
+    }
+
+    fn abi_version(&self) -> u32 {
+        ABI_VERSION_V3
+    }
+
+    fn set_mask(&self, mask: u32) {
+        self.mask.store(mask, Ordering::Relaxed);
+    }
+
+    fn grid(&self) -> GridRequest {
+        self.grid
+    }
+
+    fn fetch(&self) -> Vec<Metric> {
+        let mask = self.mask.load(Ordering::Relaxed);
+        if mask == 0 {
+            return Vec::new();
+        }
+        // fetch_fn 返回值 = 是否产生 tile（插件可动态撤出）。
+        // 插件基于内部稳定状态决定可见性，不会 per-frame 抖动：
+        //   - 音乐播放器：有音乐 → true，无音乐/无设备 → false
+        //   - 剪贴板：Browsing 模式 → true，其他 → false
+        // 状态变化时插件通过 request_redraw 触发 WM_V3_REQUEST_REDRAW，
+        // 宿主重新 fetch + layout + reposition，窗口宽度自动适应。
+        let visible = unsafe { (self.fetch_fn)(mask) };
+        if visible {
+            vec![Metric::V3(V3Marker { plugin_id: self.info.id.clone() })]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn push_config(&self, key: &str, value: &str) -> bool {
+        let fn_ptr = match self.config_update_fn {
+            Some(f) => f,
+            None => return false,
+        };
+        let c_key = match std::ffi::CString::new(key) {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        let c_val = match std::ffi::CString::new(value) {
+            Ok(c) => c,
+            Err(_) => return false,
+        };
+        unsafe { fn_ptr(c_key.as_ptr(), c_val.as_ptr()) }
+    }
+
+    fn render_fn(&self) -> Option<PluginRenderFn> {
+        Some(self.render_fn)
+    }
+
+    fn input_mask(&self) -> u32 {
+        self.input_mask
+    }
+
+    fn keyboard_hook(&self, event: &KeyEvent) -> bool {
+        let fn_ptr = match self.keyboard_hook_fn {
+            Some(f) => f,
+            None => return false,
+        };
+        unsafe { fn_ptr(event as *const KeyEvent) }
+    }
+
+    fn clipboard_event(&self, event: &ClipboardEvent) {
+        if let Some(fn_ptr) = self.clipboard_event_fn {
+            unsafe { fn_ptr(event as *const ClipboardEvent) };
+        }
+    }
+
+    fn keyboard_hook_fn_ptr(&self) -> Option<PluginKeyboardHookFn> {
+        self.keyboard_hook_fn
+    }
+
+    fn clipboard_event_fn_ptr(&self) -> Option<PluginClipboardEventFn> {
+        self.clipboard_event_fn
+    }
+}
+
+impl Drop for PluginHandleV3 {
     fn drop(&mut self) {
         if let Some(shutdown) = self.shutdown_fn {
             unsafe { shutdown() };
@@ -317,12 +480,26 @@ fn load_plugin(resource_dir: &std::path::Path, plugin_name: &str) -> Result<Opti
     match abi_version {
         ABI_VERSION_V1 => load_v1(library, plugin_name).map(|opt| opt.map(|p| Box::new(p) as Box<dyn PluginHandle>)),
         ABI_VERSION_V2 => load_v2(library, plugin_name).map(|opt| opt.map(|p| Box::new(p) as Box<dyn PluginHandle>)),
+        ABI_VERSION_V3 => load_v3(library, plugin_name).map(|opt| opt.map(|p| Box::new(p) as Box<dyn PluginHandle>)),
         _ => Err(AppError::PluginError(format!("插件 {} 不支持的 ABI 版本: {}", plugin_name, abi_version))),
     }
 }
 
 // ---- v1 加载路径 ----
+// 顺序：init（插件做硬件探测、组装元信息）→ get_info（直接拿组装好的数据）→ fetch/shutdown
 fn load_v1(library: Library, plugin_name: &str) -> Result<Option<PluginHandleV1>, AppError> {
+    // 1. init：1=成功，0=系统不支持（静默跳过），其他=失败
+    if let Ok(init_fn) = unsafe { library.get::<PluginInitFn>(b"plugin_init") } {
+        let host = HostApi { alert: None, log: None, get_config: None, get_timestamp: None };
+        let rc = unsafe { init_fn(&host) };
+        match rc {
+            1 => {}
+            0 => return Ok(None),
+            _ => return Err(AppError::PluginError(format!("初始化插件失败:{} (code={})", plugin_name, rc))),
+        }
+    }
+
+    // 2. get_info：init 之后 插件已经初始化完成
     let get_info_fn_ptr: Symbol<PluginGetInfoFn> = unsafe { library.get(b"plugin_get_info") }?;
     let info_ptr = unsafe { get_info_fn_ptr() };
     if info_ptr.is_null() {
@@ -331,7 +508,17 @@ fn load_v1(library: Library, plugin_name: &str) -> Result<Option<PluginHandleV1>
     let raw_info: &PluginInfo = unsafe { &*info_ptr };
     let safe_info = unsafe { convert_plugin_info_v1(raw_info) };
 
-    // init：1=成功，0=系统不支持（静默跳过），其他=失败
+    // 3. fetch / shutdown 函数指针
+    let fetch_fn: PluginFetchFn = *unsafe { library.get::<PluginFetchFn>(b"plugin_fetch") }?;
+    let shutdown_fn = unsafe { library.get::<PluginShutdownFn>(b"plugin_shutdown").ok().map(|sym| *sym) };
+
+    Ok(Some(PluginHandleV1 { library, info: safe_info, fetch_fn, shutdown_fn, mask: AtomicU32::new(0) }))
+}
+
+// ---- v2 加载路径 ----
+// 顺序同 v1：init → get_info → fetch/shutdown
+fn load_v2(library: Library, plugin_name: &str) -> Result<Option<PluginHandleV2>, AppError> {
+    // 1. init
     if let Ok(init_fn) = unsafe { library.get::<PluginInitFn>(b"plugin_init") } {
         let host = HostApi { alert: None, log: None, get_config: None, get_timestamp: None };
         let rc = unsafe { init_fn(&host) };
@@ -342,14 +529,7 @@ fn load_v1(library: Library, plugin_name: &str) -> Result<Option<PluginHandleV1>
         }
     }
 
-    let fetch_fn: PluginFetchFn = *unsafe { library.get::<PluginFetchFn>(b"plugin_fetch") }?;
-    let shutdown_fn = unsafe { library.get::<PluginShutdownFn>(b"plugin_shutdown").ok().map(|sym| *sym) };
-
-    Ok(Some(PluginHandleV1 { library, info: safe_info, fetch_fn, shutdown_fn, mask: AtomicU32::new(0) }))
-}
-
-// ---- v2 加载路径 ----
-fn load_v2(library: Library, plugin_name: &str) -> Result<Option<PluginHandleV2>, AppError> {
+    // 2. get_info
     let get_info_fn_ptr: Symbol<PluginGetInfoV2Fn> = unsafe { library.get(b"plugin_get_info") }?;
     let info_ptr = unsafe { get_info_fn_ptr() };
     if info_ptr.is_null() {
@@ -358,16 +538,7 @@ fn load_v2(library: Library, plugin_name: &str) -> Result<Option<PluginHandleV2>
     let raw_info: &PluginInfoV2 = unsafe { &*info_ptr };
     let safe_info = unsafe { convert_plugin_info_v2(raw_info) };
 
-    if let Ok(init_fn) = unsafe { library.get::<PluginInitFn>(b"plugin_init") } {
-        let host = HostApi { alert: None, log: None, get_config: None, get_timestamp: None };
-        let rc = unsafe { init_fn(&host) };
-        match rc {
-            1 => {}
-            0 => return Ok(None),
-            _ => return Err(AppError::PluginError(format!("初始化插件失败:{} (code={})", plugin_name, rc))),
-        }
-    }
-
+    // 3. fetch / config_update / shutdown
     let fetch_fn: PluginFetchV2Fn = {
         let sym: Symbol<PluginFetchV2Fn> =
             unsafe { library.get(b"plugin_fetch").map_err(|_| AppError::PluginError(format!("插件格式不匹配:{}", plugin_name)))? };
@@ -379,6 +550,94 @@ fn load_v2(library: Library, plugin_name: &str) -> Result<Option<PluginHandleV2>
     let grid = if raw_info.grid.is_valid() { raw_info.grid } else { GridRequest::CELL_2X1 };
 
     Ok(Some(PluginHandleV2 { library, info: safe_info, fetch_fn, config_update_fn, shutdown_fn, mask: AtomicU32::new(0), grid }))
+}
+
+// ---- v3 加载路径 ----
+// 顺序同 v1/v2：init → get_info → fetch/render/hooks/shutdown
+//
+// init 阶段宿主传入 HostApiV3（含渲染函数表）。插件拿到后保存 render_api 供
+// plugin_render 使用。注意：HostApiV3 比 HostApi 多了 4 个字段，必须用完整结构传入，
+// 否则插件读取 render_api 时会读到越界内存。
+fn load_v3(library: Library, plugin_name: &str) -> Result<Option<PluginHandleV3>, AppError> {
+    // 1. 构造 HostApiV3：渲染函数表 + 位图管理 + request_redraw
+    //    渲染函数表是静态的（函数指针永远不变），用 OnceLock 保证只构造一次。
+    //    位图管理 / request_redraw 在 v3 第一版暂不实现（None），后续阶段补充。
+    static RENDER_API: std::sync::OnceLock<HostRenderApi> = std::sync::OnceLock::new();
+    let render_api = RENDER_API.get_or_init(|| HostRenderApi {
+        draw_text: Some(crate::monitor::taskbar::engine::render::host_api::draw_text),
+        fill_rect: Some(crate::monitor::taskbar::engine::render::host_api::fill_rect),
+        draw_rect: Some(crate::monitor::taskbar::engine::render::host_api::draw_rect),
+        draw_line: Some(crate::monitor::taskbar::engine::render::host_api::draw_line),
+        draw_circle: Some(crate::monitor::taskbar::engine::render::host_api::draw_circle),
+        draw_bitmap: Some(crate::monitor::taskbar::engine::render::host_api::draw_bitmap),
+        push_clip: Some(crate::monitor::taskbar::engine::render::host_api::push_clip),
+        pop_clip: Some(crate::monitor::taskbar::engine::render::host_api::pop_clip),
+    });
+
+    let host = HostApiV3 {
+        alert: None,
+        log: None,
+        get_config: None,
+        get_timestamp: None,
+        render_api: render_api as *const HostRenderApi,
+        create_bitmap: Some(crate::monitor::taskbar::engine::render::host_api::create_bitmap),
+        destroy_bitmap: Some(crate::monitor::taskbar::engine::render::host_api::destroy_bitmap),
+        request_redraw: Some(crate::monitor::taskbar::engine::render::host_api::request_redraw),
+        request_layout_change: Some(crate::monitor::taskbar::engine::render::host_api::request_layout_change),
+    };
+
+    // 2. init：传 HostApiV3 指针（与 v1/v2 的 HostApi 布局前缀一致，但 v3 插件按 HostApiV3 读取）
+    if let Ok(init_fn) = unsafe { library.get::<PluginInitFn>(b"plugin_init") } {
+        let rc = unsafe { init_fn(&host as *const HostApiV3 as *const HostApi) };
+        match rc {
+            1 => {}
+            0 => return Ok(None),
+            _ => return Err(AppError::PluginError(format!("初始化插件失败:{} (code={})", plugin_name, rc))),
+        }
+    }
+
+    // 3. get_info
+    let get_info_fn_ptr: Symbol<PluginGetInfoV3Fn> = unsafe { library.get(b"plugin_get_info") }?;
+    let info_ptr = unsafe { get_info_fn_ptr() };
+    if info_ptr.is_null() {
+        return Err(AppError::PluginError(format!("插件格式不匹配:{}", plugin_name)));
+    }
+    let raw_info: &PluginInfoV3 = unsafe { &*info_ptr };
+    let safe_info = unsafe { convert_plugin_info_v3(raw_info) };
+
+    // 4. fetch / render / 可选 hooks / config_update / shutdown
+    let fetch_fn: PluginFetchV3Fn = *unsafe { library.get(b"plugin_fetch").map_err(|_| AppError::PluginError(format!("插件格式不匹配:{}", plugin_name)))? };
+    let render_fn: PluginRenderFn = *unsafe { library.get(b"plugin_render").map_err(|_| AppError::PluginError(format!("v3 插件缺少 plugin_render:{}", plugin_name)))? };
+
+    let keyboard_hook_fn = if (raw_info.input_mask & INPUT_KEYBOARD) != 0 {
+        unsafe { library.get::<PluginKeyboardHookFn>(b"plugin_keyboard_hook").ok().map(|sym| *sym) }
+    } else {
+        None
+    };
+    let clipboard_event_fn = if (raw_info.input_mask & INPUT_CLIPBOARD) != 0 {
+        unsafe { library.get::<PluginClipboardEventFn>(b"plugin_clipboard_event").ok().map(|sym| *sym) }
+    } else {
+        None
+    };
+    let config_update_fn = unsafe { library.get::<PluginConfigUpdateFn>(b"plugin_config_update").ok().map(|sym| *sym) };
+    let shutdown_fn = unsafe { library.get::<PluginShutdownFn>(b"plugin_shutdown").ok().map(|sym| *sym) };
+
+    // v3 允许 cols=3，v2 不允许。grid.is_valid() 已校验 rows/cols 范围。
+    let grid = if raw_info.grid.is_valid() { raw_info.grid } else { GridRequest::CELL_2X2 };
+
+    Ok(Some(PluginHandleV3 {
+        library,
+        info: safe_info,
+        fetch_fn,
+        render_fn,
+        keyboard_hook_fn,
+        clipboard_event_fn,
+        config_update_fn,
+        shutdown_fn,
+        mask: AtomicU32::new(0),
+        grid,
+        input_mask: raw_info.input_mask,
+    }))
 }
 
 // =====================================================================
@@ -394,8 +653,10 @@ pub struct SafePluginInfo {
     pub description: String,
     pub abi_version: u32,
     pub metrics: Vec<SafeMetricInfo>,
-    /// v2 插件的配置项定义（v1 插件为空 Vec）
+    /// v2/v3 插件的配置项定义（v1 插件为空 Vec）
     pub config_items: Vec<SafeConfigItem>,
+    /// v3 输入事件掩码（INPUT_KEYBOARD / INPUT_CLIPBOARD）。v1/v2 为 0。
+    pub input_mask: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -450,6 +711,15 @@ pub struct SafeMetricValueV2 {
 pub enum Metric {
     V1(SafeMetricValue),
     V2(SafeMetricValueV2),
+    /// v3 不携带数据——v3 插件在 plugin_render 里自绘，fetch 只用于判断是否需要重绘。
+    /// V3Marker 携带 plugin_id 用于构造排序 key。
+    V3(V3Marker),
+}
+
+/// v3 metric 占位（无数据，仅携带 plugin_id 用于排序 key）
+#[derive(Debug, Clone)]
+pub struct V3Marker {
+    pub plugin_id: String,
 }
 
 // =====================================================================
@@ -477,6 +747,7 @@ unsafe fn convert_plugin_info_v1(raw: &PluginInfo) -> SafePluginInfo {
         abi_version: ABI_VERSION_V1,
         metrics,
         config_items: Vec::new(),
+        input_mask: 0,
     }
 }
 
@@ -504,6 +775,33 @@ unsafe fn convert_plugin_info_v2(raw: &PluginInfoV2) -> SafePluginInfo {
         abi_version: ABI_VERSION_V2,
         metrics,
         config_items: configs,
+        input_mask: 0,
+    }
+}
+
+/// 一次性将 FFI 的 PluginInfoV3 转为 SafePluginInfo。
+///
+/// v3 与 v2 类似：单 metric 占位（id=plugin_id），但携带 input_mask。
+unsafe fn convert_plugin_info_v3(raw: &PluginInfoV3) -> SafePluginInfo {
+    let pid = ffi_str(raw.id);
+    let pname = ffi_str(raw.name);
+    let pdesc = ffi_str(raw.description);
+    let metrics = vec![SafeMetricInfo { id: pid.clone(), name: pname, description: pdesc, enabled: true }];
+    let configs = if raw.configs.is_null() || raw.config_count == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(raw.configs, raw.config_count as usize) }.iter().map(|c| unsafe { convert_config_item(c) }).collect()
+    };
+    SafePluginInfo {
+        id: pid,
+        name: ffi_str(raw.name),
+        version: ffi_str(raw.version),
+        author: ffi_str(raw.author),
+        description: ffi_str(raw.description),
+        abi_version: ABI_VERSION_V3,
+        metrics,
+        config_items: configs,
+        input_mask: raw.input_mask,
     }
 }
 
