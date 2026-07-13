@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "MateX",
+  "productName": "Mate∞",
   "version": "0.1.0",
-  "identifier": "com.creatwu.matex",
+  "identifier": "com.creatwu.mate8",
   "build": {
     "beforeBuildCommand": "pnpm build",
     "beforeDevCommand": "pnpm dev",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "MateX配置",
+        "title": "Mate∞配置",
         "width": 800,
         "height": 600,
         "label": "main",

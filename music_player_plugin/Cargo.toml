@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 monitor_plugin_abi = { path = "../monitor_plugin_abi" }
 cpal = "0.15"
-symphonia = { version = "0.5", features = ["mp3", "wav", "pcm", "flac", "ogg", "vorbis"] }
+symphonia = { version = "0.5", features = ["mp3", "wav", "pcm", "flac", "ogg", "vorbis","opt-simd"] }
 rustfft = "6.1"
 rand = "0.8"
 

@@ -23,14 +23,15 @@
 mod clipboard_io;
 
 use std::cell::RefCell;
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::{CStr, CString, c_char};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use monitor_plugin_abi::v3::{
-    ClipboardEvent, HostApiV3, HostRenderApi, HostTarget, KeyEvent, PluginInfoV3, INPUT_CLIPBOARD, INPUT_KEYBOARD, TEXT_ALIGN_LEFT,
+    ClipboardEvent, HostApiV3, HostRenderApi, HostTarget, INPUT_CLIPBOARD, INPUT_KEYBOARD,
+    KeyEvent, PluginInfoV3, TEXT_ALIGN_LEFT,
 };
-use monitor_plugin_abi::{ConfigItem, GridRequest, ABI_VERSION_V3};
+use monitor_plugin_abi::{ABI_VERSION_V3, ConfigItem, GridRequest};
 
 // Win32 常量（避免散落的魔法数字）
 // 注意：WH_KEYBOARD_LL 的 KBDLLHOOKSTRUCT.vkCode 发送的是 VK_LCONTROL/VK_RCONTROL，
@@ -78,7 +79,7 @@ static CONFIG_ITEMS: [ConfigItem; 2] = [
 static PLUGIN_ID: &CStr = c"clipboard";
 static PLUGIN_NAME: &CStr = c"加强型剪贴板";
 static PLUGIN_VERSION: &CStr = c"0.1.0";
-static PLUGIN_AUTHOR: &CStr = c"MateX";
+static PLUGIN_AUTHOR: &CStr = c"Creat.Wu";
 static PLUGIN_DESC: &CStr = c"剪贴板历史栈，Ctrl+V 遍历粘贴";
 
 static INFO: PluginInfoV3 = PluginInfoV3 {
@@ -104,13 +105,17 @@ static RENDER_API: OnceLock<&'static HostRenderApi> = OnceLock::new();
 static REQUEST_REDRAW: OnceLock<Option<extern "C" fn(plugin_id: *const c_char)>> = OnceLock::new();
 
 /// request_layout_change 回调（init 时获取，用于 tile 可见性变化时重建布局）
-static REQUEST_LAYOUT_CHANGE: OnceLock<Option<extern "C" fn(plugin_id: *const c_char)>> = OnceLock::new();
+static REQUEST_LAYOUT_CHANGE: OnceLock<Option<extern "C" fn(plugin_id: *const c_char)>> =
+    OnceLock::new();
 
 /// create_bitmap 回调（init 时获取，用于图片预览）
-static CREATE_BITMAP: OnceLock<Option<extern "C" fn(data: *const u8, width: u32, height: u32) -> *const std::ffi::c_void>> = OnceLock::new();
+static CREATE_BITMAP: OnceLock<
+    Option<extern "C" fn(data: *const u8, width: u32, height: u32) -> *const std::ffi::c_void>,
+> = OnceLock::new();
 
 /// destroy_bitmap 回调（init 时获取，用于释放图片预览资源）
-static DESTROY_BITMAP: OnceLock<Option<extern "C" fn(bitmap: *const std::ffi::c_void)>> = OnceLock::new();
+static DESTROY_BITMAP: OnceLock<Option<extern "C" fn(bitmap: *const std::ffi::c_void)>> =
+    OnceLock::new();
 
 /// fetch 返回值：是否有数据变化需要重绘
 static NEED_REDRAW: AtomicBool = AtomicBool::new(true);
@@ -119,10 +124,18 @@ static NEED_REDRAW: AtomicBool = AtomicBool::new(true);
 #[derive(Clone)]
 pub enum ClipContent {
     /// 文本：纯文本 + 可选的 HTML/RTF 富文本（写回时多格式同时写入）
-    Text { plain: String, html: Option<String>, rtf: Option<String> },
+    Text {
+        plain: String,
+        html: Option<String>,
+        rtf: Option<String>,
+    },
     Files(Vec<String>),
     /// 图片：BGRA 像素数据 + 宽高（用于任务栏缩略图预览和写回剪贴板）
-    Image { width: u32, height: u32, bgra: Vec<u8> },
+    Image {
+        width: u32,
+        height: u32,
+        bgra: Vec<u8>,
+    },
 }
 
 /// 历史栈条目
@@ -172,7 +185,10 @@ static STATE: Mutex<State> = Mutex::new(State::new());
 /// 当前时间戳（毫秒）。通过 HostApi.get_timestamp 或系统时钟获取。
 fn now_ms() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 // =====================================================================
@@ -227,7 +243,11 @@ pub extern "C" fn plugin_fetch(mask: u32) -> bool {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn plugin_render(target: *const HostTarget, rect: *const f32, dpi_scale: f32) {
+pub unsafe extern "C" fn plugin_render(
+    target: *const HostTarget,
+    rect: *const f32,
+    dpi_scale: f32,
+) {
     let Some(api) = RENDER_API.get() else { return };
     if target.is_null() || rect.is_null() {
         return;
@@ -244,9 +264,15 @@ pub unsafe extern "C" fn plugin_render(target: *const HostTarget, rect: *const f
     let font_size = 12.0 * dpi_scale;
 
     match state.mode {
-        Mode::Idle => render_idle(api, target, left, top, right, bottom, row_h, font_size, &state),
-        Mode::Standby => render_idle(api, target, left, top, right, bottom, row_h, font_size, &state),
-        Mode::Browsing => render_browsing(api, target, left, top, right, bottom, row_h, font_size, &state),
+        Mode::Idle => render_idle(
+            api, target, left, top, right, bottom, row_h, font_size, &state,
+        ),
+        Mode::Standby => render_idle(
+            api, target, left, top, right, bottom, row_h, font_size, &state,
+        ),
+        Mode::Browsing => render_browsing(
+            api, target, left, top, right, bottom, row_h, font_size, &state,
+        ),
     }
 }
 
@@ -323,8 +349,12 @@ pub unsafe extern "C" fn plugin_clipboard_event(_event: *const ClipboardEvent) {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn plugin_config_update(key: *const c_char, value: *const c_char) {
-    let key = unsafe { CStr::from_ptr(key) }.to_string_lossy().into_owned();
-    let value = unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned();
+    let key = unsafe { CStr::from_ptr(key) }
+        .to_string_lossy()
+        .into_owned();
+    let value = unsafe { CStr::from_ptr(value) }
+        .to_string_lossy()
+        .into_owned();
     let mut state = STATE.lock().unwrap();
     match key.as_str() {
         "stack_size" => {
@@ -455,7 +485,8 @@ fn simulate_paste() {
     #[cfg(windows)]
     {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
-            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
+            SendInput, VIRTUAL_KEY,
         };
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_V};
 
@@ -466,7 +497,11 @@ fn simulate_paste() {
                     ki: KEYBDINPUT {
                         wVk: vk,
                         wScan: 0,
-                        dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
+                        dwFlags: if up {
+                            KEYEVENTF_KEYUP
+                        } else {
+                            KEYBD_EVENT_FLAGS(0)
+                        },
                         time: 0,
                         dwExtraInfo: 0,
                     },
@@ -474,7 +509,12 @@ fn simulate_paste() {
             }
         }
 
-        let inputs = [key(VK_CONTROL, false), key(VK_V, false), key(VK_V, true), key(VK_CONTROL, true)];
+        let inputs = [
+            key(VK_CONTROL, false),
+            key(VK_V, false),
+            key(VK_V, true),
+            key(VK_CONTROL, true),
+        ];
         unsafe {
             let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
         }
@@ -492,7 +532,9 @@ fn simulate_paste() {
 fn push_entry(state: &mut State, content: ClipContent, now: u64) -> bool {
     // 全栈去重：移除所有与新内容相同的条目
     let before_len = state.stack.len();
-    state.stack.retain(|e| !is_same_content(&e.content, &content));
+    state
+        .stack
+        .retain(|e| !is_same_content(&e.content, &content));
     let deduped = state.stack.len() != before_len;
 
     // 防刷屏：DEDUP_WINDOW_MS 内的新内容替换栈顶（连续快速复制的场景）
@@ -501,7 +543,10 @@ fn push_entry(state: &mut State, content: ClipContent, now: u64) -> bool {
         top.content = content;
         top.timestamp = now;
     } else {
-        state.stack.push(ClipEntry { content, timestamp: now });
+        state.stack.push(ClipEntry {
+            content,
+            timestamp: now,
+        });
         // 超容量时移除栈底（最旧的）
         while state.stack.len() > state.config_stack_size {
             state.stack.remove(0);
@@ -515,9 +560,18 @@ fn is_same_content(a: &ClipContent, b: &ClipContent) -> bool {
     match (a, b) {
         (ClipContent::Text { plain: x, .. }, ClipContent::Text { plain: y, .. }) => x == y,
         (ClipContent::Files(x), ClipContent::Files(y)) => x == y,
-        (ClipContent::Image { width: w1, height: h1, bgra: d1 }, ClipContent::Image { width: w2, height: h2, bgra: d2 }) => {
-            w1 == w2 && h1 == h2 && d1 == d2
-        }
+        (
+            ClipContent::Image {
+                width: w1,
+                height: h1,
+                bgra: d1,
+            },
+            ClipContent::Image {
+                width: w2,
+                height: h2,
+                bgra: d2,
+            },
+        ) => w1 == w2 && h1 == h2 && d1 == d2,
         _ => false,
     }
 }
@@ -539,12 +593,34 @@ fn request_layout_change() {
 }
 
 /// 空闲模式渲染：上行显示图标 + 状态，下行显示记录数。
-fn render_idle(api: &HostRenderApi, target: *const HostTarget, left: f32, top: f32, right: f32, bottom: f32, row_h: f32, font_size: f32, state: &State) {
+fn render_idle(
+    api: &HostRenderApi,
+    target: *const HostTarget,
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    row_h: f32,
+    font_size: f32,
+    state: &State,
+) {
     let top_rect = [left, top, right, top + row_h];
     let bot_rect = [left, top + row_h, right, bottom];
 
-    let title = if state.stack.is_empty() { "📋 暂无记录" } else { "📋 剪贴板" };
-    draw_text(api, target, &top_rect, title, font_size, COLOR_WHITE, TEXT_ALIGN_LEFT);
+    let title = if state.stack.is_empty() {
+        "📋 暂无记录"
+    } else {
+        "📋 剪贴板"
+    };
+    draw_text(
+        api,
+        target,
+        &top_rect,
+        title,
+        font_size,
+        COLOR_WHITE,
+        TEXT_ALIGN_LEFT,
+    );
 
     let summary = if state.stack.is_empty() {
         String::new()
@@ -552,17 +628,43 @@ fn render_idle(api: &HostRenderApi, target: *const HostTarget, left: f32, top: f
         let kind = content_kind_label(state.stack.last().unwrap());
         format!("{} 条 · {}", state.stack.len(), kind)
     };
-    draw_text(api, target, &bot_rect, &summary, font_size, COLOR_DIM, TEXT_ALIGN_LEFT);
+    draw_text(
+        api,
+        target,
+        &bot_rect,
+        &summary,
+        font_size,
+        COLOR_DIM,
+        TEXT_ALIGN_LEFT,
+    );
 }
 
 /// 遍历模式渲染：上行预览内容，下行栈位置 + 类型标签。
 /// 图片类型时上行绘制缩略图（等比缩放居中），其他类型显示文本预览。
-fn render_browsing(api: &HostRenderApi, target: *const HostTarget, left: f32, top: f32, right: f32, bottom: f32, row_h: f32, font_size: f32, state: &State) {
+fn render_browsing(
+    api: &HostRenderApi,
+    target: *const HostTarget,
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    row_h: f32,
+    font_size: f32,
+    state: &State,
+) {
     let top_rect = [left, top, right, top + row_h];
     let bot_rect = [left, top + row_h, right, bottom];
 
     if state.stack.is_empty() {
-        draw_text(api, target, &top_rect, "（空）", font_size, COLOR_DIM, TEXT_ALIGN_LEFT);
+        draw_text(
+            api,
+            target,
+            &top_rect,
+            "（空）",
+            font_size,
+            COLOR_DIM,
+            TEXT_ALIGN_LEFT,
+        );
         return;
     }
 
@@ -570,17 +672,45 @@ fn render_browsing(api: &HostRenderApi, target: *const HostTarget, left: f32, to
     let entry = &state.stack[idx];
 
     // 图片：在上行区域绘制等比缩放的缩略图（带缓存）
-    if let ClipContent::Image { width, height, bgra } = &entry.content {
-        render_image_thumbnail(api, target, &top_rect, *width, *height, bgra, font_size, idx);
+    if let ClipContent::Image {
+        width,
+        height,
+        bgra,
+    } = &entry.content
+    {
+        render_image_thumbnail(
+            api, target, &top_rect, *width, *height, bgra, font_size, idx,
+        );
     } else {
         // 非图片条目：清除缓存的 bitmap（切到文字条目时释放旧图）
         clear_thumbnail_cache();
         let preview = build_preview(entry, state.config_preview_lines);
-        draw_text(api, target, &top_rect, &preview, font_size, COLOR_HIGHLIGHT, TEXT_ALIGN_LEFT);
+        draw_text(
+            api,
+            target,
+            &top_rect,
+            &preview,
+            font_size,
+            COLOR_HIGHLIGHT,
+            TEXT_ALIGN_LEFT,
+        );
     }
 
-    let pos = format!("{} / {}  ·  {}", idx + 1, state.stack.len(), content_kind_label(entry));
-    draw_text(api, target, &bot_rect, &pos, font_size, COLOR_DIM, TEXT_ALIGN_LEFT);
+    let pos = format!(
+        "{} / {}  ·  {}",
+        idx + 1,
+        state.stack.len(),
+        content_kind_label(entry)
+    );
+    draw_text(
+        api,
+        target,
+        &bot_rect,
+        &pos,
+        font_size,
+        COLOR_DIM,
+        TEXT_ALIGN_LEFT,
+    );
 }
 
 // ---- 缩略图缓存 ----
@@ -597,7 +727,10 @@ struct ThumbCache {
 }
 
 impl ThumbCache {
-    const NONE: ThumbCache = ThumbCache { bitmap: None, index: None };
+    const NONE: ThumbCache = ThumbCache {
+        bitmap: None,
+        index: None,
+    };
 }
 
 /// 清除缩略图缓存：销毁已缓存的 bitmap 并重置 index。
@@ -616,12 +749,29 @@ fn clear_thumbnail_cache() {
 
 /// 在指定区域内绘制图片缩略图（等比缩放、居中）。
 /// 使用 thread_local 缓存 bitmap，仅在 browse_index 变化时重建。
-fn render_image_thumbnail(api: &HostRenderApi, target: *const HostTarget, rect: &[f32; 4], img_w: u32, img_h: u32, bgra: &[u8], font_size: f32, idx: usize) {
+fn render_image_thumbnail(
+    api: &HostRenderApi,
+    target: *const HostTarget,
+    rect: &[f32; 4],
+    img_w: u32,
+    img_h: u32,
+    bgra: &[u8],
+    font_size: f32,
+    idx: usize,
+) {
     let (create_fn, destroy_fn) = match (CREATE_BITMAP.get(), DESTROY_BITMAP.get()) {
         (Some(Some(c)), Some(Some(d))) => (*c, *d),
         _ => {
             let label = format!("🖼 {}×{}", img_w, img_h);
-            draw_text(api, target, rect, &label, font_size, COLOR_HIGHLIGHT, monitor_plugin_abi::v3::TEXT_ALIGN_LEFT);
+            draw_text(
+                api,
+                target,
+                rect,
+                &label,
+                font_size,
+                COLOR_HIGHLIGHT,
+                monitor_plugin_abi::v3::TEXT_ALIGN_LEFT,
+            );
             return;
         }
     };
@@ -662,7 +812,15 @@ fn render_image_thumbnail(api: &HostRenderApi, target: *const HostTarget, rect: 
 
     if bitmap.is_null() {
         let label = format!("🖼 {}×{}", img_w, img_h);
-        draw_text(api, target, rect, &label, font_size, COLOR_HIGHLIGHT, monitor_plugin_abi::v3::TEXT_ALIGN_LEFT);
+        draw_text(
+            api,
+            target,
+            rect,
+            &label,
+            font_size,
+            COLOR_HIGHLIGHT,
+            monitor_plugin_abi::v3::TEXT_ALIGN_LEFT,
+        );
         return;
     }
     draw_bitmap(api, target, bitmap, &dst_rect);
@@ -721,15 +879,35 @@ fn content_kind_label(entry: &ClipEntry) -> &'static str {
 //  渲染辅助：封装 HostRenderApi 调用
 // =====================================================================
 
-fn draw_text(api: &HostRenderApi, target: *const HostTarget, rect: &[f32; 4], text: &str, font_size: f32, color: u32, align: u32) {
+fn draw_text(
+    api: &HostRenderApi,
+    target: *const HostTarget,
+    rect: &[f32; 4],
+    text: &str,
+    font_size: f32,
+    color: u32,
+    align: u32,
+) {
     if let Some(f) = api.draw_text {
         let c_text = CString::new(text).unwrap_or_else(|_| CString::new("").unwrap());
         // draw_text 是 extern "C" fn（非 unsafe），Rust 2024 无需 unsafe 块
-        f(target, rect.as_ptr(), c_text.as_ptr(), font_size, color, align);
+        f(
+            target,
+            rect.as_ptr(),
+            c_text.as_ptr(),
+            font_size,
+            color,
+            align,
+        );
     }
 }
 
-fn draw_bitmap(api: &HostRenderApi, target: *const HostTarget, bitmap: *const std::ffi::c_void, dst_rect: &[f32; 4]) {
+fn draw_bitmap(
+    api: &HostRenderApi,
+    target: *const HostTarget,
+    bitmap: *const std::ffi::c_void,
+    dst_rect: &[f32; 4],
+) {
     if let Some(f) = api.draw_bitmap {
         f(target, bitmap, dst_rect.as_ptr(), std::ptr::null());
     }

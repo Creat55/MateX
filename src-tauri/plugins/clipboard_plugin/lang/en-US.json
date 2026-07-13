@@ -1,0 +1,28 @@
+{
+  "name": "Clipboard+",
+  "description": "Clipboard history, Ctrl+V to cycle",
+  "config": {
+    "stack_size": {
+      "label": "Stack size",
+      "desc": "Max entries (5-50)"
+    },
+    "preview_lines": {
+      "label": "Preview lines",
+      "desc": "Text preview lines (1-4)"
+    }
+  },
+  "render": {
+    "no_records": "📋 No records",
+    "clipboard_title": "📋 Clipboard",
+    "empty": "(Empty)",
+    "item_count_suffix": "items",
+    "file_count_suffix": "files",
+    "unknown_file": "Unknown"
+  },
+  "misc": {
+    "kind_rich": "Rich",
+    "kind_text": "Text",
+    "kind_files": "Files",
+    "kind_image": "Image"
+  }
+}

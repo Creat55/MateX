@@ -1,0 +1,41 @@
+{
+  "name": "System Info",
+  "description": "CPU/メモリ/温度/ネットワーク",
+  "metrics": {
+    "cpu_usage": {
+      "name": "CPU使用率",
+      "desc": "CPU使用率（%）",
+      "label": "CPU:"
+    },
+    "cpu_temp": {
+      "name": "CPU温度",
+      "desc": "CPU温度（°C）",
+      "label": "CPU:"
+    },
+    "mem_used": {
+      "name": "メモリ使用量",
+      "desc": "メモリ使用量（GB）",
+      "label": "RAM:"
+    },
+    "mem_total": {
+      "name": "メモリ総量",
+      "desc": "メモリ総量（GB）",
+      "label": "総量:"
+    },
+    "mem_usage": {
+      "name": "メモリ使用率",
+      "desc": "メモリ使用率（%）",
+      "label": "RAM:"
+    },
+    "net_download": {
+      "name": "ダウンロード",
+      "desc": "ダウンロード速度（自動）",
+      "label": "DL↓"
+    },
+    "net_upload": {
+      "name": "アップロード",
+      "desc": "アップロード速度（自動）",
+      "label": "UL↑"
+    }
+  }
+}

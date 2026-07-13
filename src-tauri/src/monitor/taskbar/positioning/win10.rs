@@ -12,7 +12,9 @@
 //  居中检测仅用于兼容第三方工具（如 StartAllBack 旧版把 Win10 任务栏居中）。
 //  =====================================================================
 
-use super::*;
+use windows::core::w;
+use windows::Win32::Foundation::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// 判断任务栏图标是否居中。
 ///
@@ -24,12 +26,12 @@ use super::*;
 ///   3) 中心点距离 < 任务栏宽度的 1/5 → 居中
 pub fn is_centered(taskbar_hwnd: HWND, taskbar_rect: &RECT) -> bool {
     unsafe {
-        let rebar = FindWindowExW(taskbar_hwnd, None, windows::core::w!("ReBarWindow32"), None);
+        let rebar = FindWindowExW(taskbar_hwnd, None, w!("ReBarWindow32"), None);
         if rebar.0 == 0 {
             return false;
         }
 
-        let task_sw = FindWindowExW(rebar, None, windows::core::w!("MSTaskSwWClass"), None);
+        let task_sw = FindWindowExW(rebar, None, w!("MSTaskSwWClass"), None);
         if task_sw.0 == 0 {
             return false;
         }
@@ -60,11 +62,11 @@ pub fn is_centered(taskbar_hwnd: HWND, taskbar_rect: &RECT) -> bool {
 /// Win10 路径：Shell_TrayWnd → ReBarWindow32 → MSTaskSwWClass
 pub fn find_icons_area(taskbar_hwnd: HWND) -> Option<RECT> {
     unsafe {
-        let rebar = FindWindowExW(taskbar_hwnd, None, windows::core::w!("ReBarWindow32"), None);
+        let rebar = FindWindowExW(taskbar_hwnd, None, w!("ReBarWindow32"), None);
         if rebar.0 == 0 {
             return None;
         }
-        let task_sw = FindWindowExW(rebar, None, windows::core::w!("MSTaskSwWClass"), None);
+        let task_sw = FindWindowExW(rebar, None, w!("MSTaskSwWClass"), None);
         if task_sw.0 == 0 {
             return None;
         }

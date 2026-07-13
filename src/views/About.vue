@@ -83,10 +83,10 @@ async function handleOpenConfigDir() {
           <!-- ==================== 应用信息 ==================== -->
           <NCard size="small" class="card-shadow" :content-style="{ padding: '24px' }">
             <div class="hero">
-              <img src="/icon.png" alt="MateX" class="hero-logo" />
+              <img src="/icon.png" alt="Mate∞" class="hero-logo" />
               <div class="hero-text">
                 <div class="hero-title">
-                  <span class="hero-name">{{ info?.name ?? 'MateX' }}</span>
+                  <span class="hero-name">{{ info?.name ?? 'Mate∞' }}</span>
                   <NTag size="small" :bordered="false" type="info" round>
                     v{{ info?.version ?? '...' }}
                   </NTag>
@@ -106,14 +106,9 @@ async function handleOpenConfigDir() {
             <div class="setting-row">
               <div class="setting-info">
                 <div class="setting-title">开机自动启动</div>
-                <div class="setting-desc">登录系统时自动启动 MateX</div>
+                <div class="setting-desc">登录系统时自动启动 Mate∞</div>
               </div>
-              <NSwitch
-                :value="autostart"
-                :loading="autostartSaving"
-                :disabled="loading"
-                @update:value="handleAutostartChange"
-              />
+              <NSwitch :value="autostart" :loading="autostartSaving" :disabled="loading" @update:value="handleAutostartChange" />
             </div>
           </NCard>
 
@@ -126,12 +121,7 @@ async function handleOpenConfigDir() {
                   打开资源管理器并定位到 settings.json 所在目录，可手动备份或编辑配置
                 </div>
               </div>
-              <NButton
-                type="primary"
-                ghost
-                :loading="openingDir"
-                @click="handleOpenConfigDir"
-              >
+              <NButton type="primary" ghost :loading="openingDir" @click="handleOpenConfigDir">
                 打开目录
               </NButton>
             </div>
@@ -155,6 +145,7 @@ async function handleOpenConfigDir() {
   align-items: center;
   gap: 20px;
 }
+
 .hero-logo {
   width: 72px;
   height: 72px;
@@ -164,27 +155,32 @@ async function handleOpenConfigDir() {
   /* 微妙的阴影让 logo 在浅色/深色背景下都突出 */
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
 }
+
 .hero-text {
   flex: 1;
   min-width: 0;
 }
+
 .hero-title {
   display: flex;
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
 }
+
 .hero-name {
   font-size: 20px;
   font-weight: 600;
   letter-spacing: 0.2px;
 }
+
 .hero-desc {
   margin: 6px 0 0 0;
   font-size: 13px;
   color: var(--n-text-color-3);
   line-height: 1.5;
 }
+
 .hero-author {
   margin-top: 4px;
   font-size: 12px;
@@ -199,14 +195,17 @@ async function handleOpenConfigDir() {
   gap: 16px;
   padding: 4px 0;
 }
+
 .setting-info {
   flex: 1;
   min-width: 0;
 }
+
 .setting-title {
   font-size: 14px;
   font-weight: 500;
 }
+
 .setting-desc {
   font-size: 12px;
   color: var(--n-text-color-3);

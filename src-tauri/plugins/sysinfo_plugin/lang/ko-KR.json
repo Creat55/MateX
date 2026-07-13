@@ -1,0 +1,41 @@
+{
+  "name": "System Info",
+  "description": "CPU/메모리/온도/네트워크",
+  "metrics": {
+    "cpu_usage": {
+      "name": "CPU 사용률",
+      "desc": "CPU 사용률（%）",
+      "label": "CPU:"
+    },
+    "cpu_temp": {
+      "name": "CPU 온도",
+      "desc": "CPU 온도（°C）",
+      "label": "CPU:"
+    },
+    "mem_used": {
+      "name": "메모리 사용",
+      "desc": "메모리 사용（GB）",
+      "label": "RAM:"
+    },
+    "mem_total": {
+      "name": "메모리 총량",
+      "desc": "메모리 총량（GB）",
+      "label": "총량:"
+    },
+    "mem_usage": {
+      "name": "메모리 사용률",
+      "desc": "메모리 사용률（%）",
+      "label": "RAM:"
+    },
+    "net_download": {
+      "name": "다운로드",
+      "desc": "다운로드 속도（자동）",
+      "label": "DL↓"
+    },
+    "net_upload": {
+      "name": "업로드",
+      "desc": "업로드 속도（자동）",
+      "label": "UL↑"
+    }
+  }
+}

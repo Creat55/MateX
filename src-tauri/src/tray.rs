@@ -22,7 +22,7 @@ pub fn create_tray(app: &App) -> Result<()> {
         .icon(icon)
         .menu(&menu)
         .show_menu_on_left_click(true)
-        .tooltip("MateX")
+        .tooltip("Mate∞")
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => {
                 if let Some(win) = app.get_webview_window("main") {

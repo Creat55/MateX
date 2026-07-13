@@ -12,7 +12,7 @@
 //  版本模型：
 //    v1 metric → 1 个 1×1 Tile，content = V1Text（label/value/unit）
 //    v2 metric → 1 个 m×n Tile（m,n∈{1,2}），content = V2Text（cells 数组）
-//    v3（未来）→ Tile content = Custom，插件通过 C ABI 拿 render target 自绘
+//    v3 SelfRender → Tile content = Custom，插件通过 C ABI 拿 render Fn 自绘
 //
 //  快速上手：
 //  ```
@@ -126,11 +126,7 @@ impl Tile {
     /// `grid` 来自插件 `PluginInfoV3.grid`（m∈{1,2}, n∈{1,2,3}）；
     /// `render_fn` 由宿主在调 plugin_render 时传入，插件用 init 时拿到的 HostRenderApi 画图。
     pub fn v3(render_fn: monitor_plugin_abi::v3::PluginRenderFn, grid: GridRequest, plugin_id: impl Into<String>) -> Self {
-        Self {
-            key: String::new(),
-            grid,
-            content: TileContent::Custom { render_fn, plugin_id: plugin_id.into() },
-        }
+        Self { key: String::new(), grid, content: TileContent::V3Custom { render_fn, plugin_id: plugin_id.into() } }
     }
 
     /// 设置排序 key（builder 风格，链式调用）。
@@ -145,7 +141,7 @@ impl Tile {
         match &self.content {
             TileContent::V1Text { level, .. } => *level,
             TileContent::V2Text { level, .. } => *level,
-            TileContent::Custom { .. } => 0,
+            TileContent::V3Custom { .. } => 0,
         }
     }
 }
@@ -160,10 +156,7 @@ pub enum TileContent {
     V2Text { cells: Vec<String>, align: Align, level: u32 },
     /// v3：插件自绘。渲染器把 D2D render target 的子区域交给插件的 render_fn。
     /// plugin_id 用于宿主侧查找（日志/调试）。
-    Custom {
-        render_fn: monitor_plugin_abi::v3::PluginRenderFn,
-        plugin_id: String,
-    },
+    V3Custom { render_fn: monitor_plugin_abi::v3::PluginRenderFn, plugin_id: String },
 }
 
 // =====================================================================

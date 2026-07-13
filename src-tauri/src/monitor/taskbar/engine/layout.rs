@@ -5,10 +5,11 @@
 //
 //  核心模型：
 //    - 网格固定 2 行 × N 列（N 由 tile 总数动态增长）
-//    - 每个 Tile 携带 GridRequest (rows ∈ {1,2}, cols ∈ {1,2})，共 4 种：
-//        1×1 / 1×2 / 2×1 / 2×2
-//    - v1 metric 隐式 1×1，v2 metric 由插件 PluginInfoV2.grids 声明
-//    - v2 tile 不可分割：必须一次性分配整个 rows×cols 的连续矩形
+//    - 每个 Tile 携带 GridRequest (rows ∈ {1,2}, cols ∈ {1,2,3})，共 6 种：
+//        1×1 / 1×2 / 1×3 / 2×1 / 2×2 / 2×3
+//    - v1 metric 隐式 1×1，v2 metric 由插件 PluginInfoV2.grid 声明 (cols ≤ 2)
+//    - v3 metric 由插件 PluginInfoV3.grid 声明 (cols ≤ 3)
+//    - tile 不可分割：必须一次性分配整个 rows×cols 的连续矩形
 //
 //  排版算法（贪心列优先扫描）：
 //    对每个 tile，按 (col, row) 列优先顺序扫描整个网格，找首个能容纳
@@ -74,7 +75,8 @@ impl Occupancy {
 /// 在占位图中找首个能容纳 cols×rows 矩形的位置。
 ///
 /// 扫描顺序：列优先（col 外层，row 内层）。每个 col 试 row 0..=(GRID_ROWS-rows)。
-/// 理论上限 cols 数 = 2 × tiles.len()，作为安全阀避免无限循环。
+/// `max_cols` 为扫描上限（安全阀），实际不会触及——is_free 对不存在的列返回 true，
+/// 所以末尾总能找到空间。上限取 3 × tiles.len() + 1，保证每个 tile 最多 3 列时也够用。
 fn find_placement(occ: &Occupancy, cols: usize, rows: usize, max_cols: usize) -> Option<(usize, usize)> {
     for col in 0..max_cols {
         // rows 上界：保证 row+rows <= GRID_ROWS
@@ -116,14 +118,17 @@ pub fn count_columns(tiles: &[Tile]) -> usize {
         return 0;
     }
     let mut occ = Occupancy::default();
-    // 安全阀：理论最大列数 = 2 × tile 数 + 1
-    let max_cols = 2 * tiles.len() + 1;
+    // 安全阀：每个 tile 最多占 3 列，3 × tile 数 + 1 足够 find_placement 永不返回 None
+    let max_cols = 3 * tiles.len() + 1;
     for tile in tiles {
         let cols = tile.grid.cols as usize;
         let rows = tile.grid.rows as usize;
-        if let Some((col, row)) = find_placement(&occ, cols, rows, max_cols) {
-            place_tile(&mut occ, col, row, cols, rows);
-        }
+        let (col, row) = find_placement(&occ, cols, rows, max_cols).unwrap_or_else(|| {
+            // 兜底：放到网格末尾（扩展新列），保证 tile 总被计入
+            let end = occ.total_cols();
+            (end, 0)
+        });
+        place_tile(&mut occ, col, row, cols, rows);
     }
     occ.total_cols().max(1)
 }
@@ -142,21 +147,18 @@ pub fn layout(input: LayoutInput) -> Scene {
 
     // ---- 1. 占位扫描，记录每个 tile 的 (col, row) ----
     let mut occ = Occupancy::default();
-    let max_cols = 2 * tiles.len() + 1;
+    let max_cols = 3 * tiles.len() + 1;
     let mut placements: Vec<(usize, usize)> = Vec::with_capacity(tiles.len());
     for tile in tiles {
         let cols = tile.grid.cols as usize;
         let rows = tile.grid.rows as usize;
-        match find_placement(&occ, cols, rows, max_cols) {
-            Some((col, row)) => {
-                place_tile(&mut occ, col, row, cols, rows);
-                placements.push((col, row));
-            }
-            None => {
-                // 理论不该到这里（max_cols 足够大），兜底跳过此 tile
-                placements.push((0, 0));
-            }
-        }
+        let (col, row) = find_placement(&occ, cols, rows, max_cols).unwrap_or_else(|| {
+            // 兜底：放到网格末尾（扩展新列），与 count_columns 保持一致
+            let end = occ.total_cols();
+            (end, 0)
+        });
+        place_tile(&mut occ, col, row, cols, rows);
+        placements.push((col, row));
     }
 
     let total_cols = occ.total_cols().max(1);
@@ -195,21 +197,13 @@ pub fn layout(input: LayoutInput) -> Scene {
 ///   - len == rows 且 cols==2 → 每行横跨 2 列一段
 ///   - len == 1 → 整 tile 一段
 ///   - 其他 → 降级，取前 N 条按满格位置摆放
-fn compute_cell_rects(
-    content: &TileContent,
-    grid: GridRequest,
-    tile_rect: PixelRect,
-    cell_w: i32,
-    cell_h: i32,
-    gap_x: i32,
-    gap_y: i32,
-) -> Vec<PixelRect> {
+fn compute_cell_rects(content: &TileContent, grid: GridRequest, tile_rect: PixelRect, cell_w: i32, cell_h: i32, gap_x: i32, gap_y: i32) -> Vec<PixelRect> {
     let rows = grid.rows as usize;
     let cols = grid.cols as usize;
     let total = rows * cols;
 
     match content {
-        TileContent::V1Text { .. } | TileContent::Custom { .. } => {
+        TileContent::V1Text { .. } | TileContent::V3Custom { .. } => {
             // v1 始终 1×1 单元格；v3 Custom 把整 tile 交给插件自绘
             vec![tile_rect]
         }
@@ -237,28 +231,14 @@ fn compute_cell_rects(
 }
 
 /// 满格布局：前 `take` 个单元格，按 (r, c) 行优先填充。
-fn grid_cell_rects(
-    tile_rect: PixelRect,
-    rows: usize,
-    cols: usize,
-    cell_w: i32,
-    cell_h: i32,
-    gap_x: i32,
-    gap_y: i32,
-    take: usize,
-) -> Vec<PixelRect> {
+fn grid_cell_rects(tile_rect: PixelRect, rows: usize, cols: usize, cell_w: i32, cell_h: i32, gap_x: i32, gap_y: i32, take: usize) -> Vec<PixelRect> {
     let mut out = Vec::with_capacity(take);
     'outer: for r in 0..rows {
         for c in 0..cols {
             if out.len() >= take {
                 break 'outer;
             }
-            out.push(PixelRect {
-                x: tile_rect.x + c as i32 * (cell_w + gap_x),
-                y: tile_rect.y + r as i32 * (cell_h + gap_y),
-                w: cell_w,
-                h: cell_h,
-            });
+            out.push(PixelRect { x: tile_rect.x + c as i32 * (cell_w + gap_x), y: tile_rect.y + r as i32 * (cell_h + gap_y), w: cell_w, h: cell_h });
         }
     }
     out
@@ -280,6 +260,7 @@ fn row_span_rects(tile_rect: PixelRect, rows: usize, cell_h: i32, gap_y: i32, sp
 mod tests {
     use super::*;
     use crate::monitor::taskbar::engine::{Align, Tile};
+    use monitor_plugin_abi::v3::{HostTarget, PluginRenderFn};
 
     fn v1_tile(key: &str) -> Tile {
         Tile::v1("L", 0.0, 0, "%", 0).with_key(key)
@@ -288,6 +269,14 @@ mod tests {
     fn v2_tile(key: &str, rows: u8, cols: u8, cells: Vec<&str>) -> Tile {
         let grid = GridRequest { rows, cols };
         Tile::v2(cells.into_iter().map(String::from).collect(), grid, Align::Left, 0).with_key(key)
+    }
+
+    /// v3 测试用的空 render_fn（不会被 layout/count_columns 调用）
+    unsafe extern "C" fn dummy_render(_target: *const HostTarget, _rect: *const f32, _dpi: f32) {}
+
+    fn v3_tile(key: &str, rows: u8, cols: u8) -> Tile {
+        let grid = GridRequest { rows, cols };
+        Tile::v3(dummy_render as PluginRenderFn, grid, key).with_key(key)
     }
 
     const INPUT: LayoutInput = LayoutInput { tiles: &[], area_w: 200, area_h: 40, cell_w: 96, cell_h: 18, gap_x: 4, gap_y: 2 };
@@ -384,5 +373,72 @@ mod tests {
         let tiles = [v2_tile("a", 2, 2, vec!["a", "b", "c"])];
         let s = build(&tiles);
         assert_eq!(s.tiles[0].cell_rects.len(), 3);
+    }
+
+    // ---- v3 插件测试 ----
+
+    #[test]
+    fn v3_2x2_alone_counts_two_columns() {
+        // 单个 v3 2×2：占 2 列
+        let tiles = [v3_tile("mp", 2, 2)];
+        assert_eq!(count_columns(&tiles), 2);
+
+        let s = build(&tiles);
+        assert_eq!(s.tiles.len(), 1);
+        assert_eq!(s.tiles[0].cell_rects.len(), 1); // V3Custom → 整 tile 一个 rect
+        assert_eq!(s.tiles[0].rect.w, 96 * 2 + 4); // 跨 2 列含 gap
+    }
+
+    #[test]
+    fn v3_2x2_after_v1_tiles_is_counted() {
+        // 3 个 v1 + v3 2×2：v1 填 col 0(2个) + col 1(1个)，v3 需 2×2 空间 → col 2-3
+        // total_cols = 4（v3 必须被算入）
+        let tiles = [v1_tile("a"), v1_tile("b"), v1_tile("c"), v3_tile("mp", 2, 2)];
+        assert_eq!(count_columns(&tiles), 4);
+
+        let s = build(&tiles);
+        assert_eq!(s.tiles.len(), 4);
+        // v3 tile 应在 col 2（前 2 列被 v1 占满，第 3 个 v1 在 col 2 row 0，v3 跳到 col 3）
+        // 实际：a(0,0) b(0,1) c(1,0) → col 0 满, col 1 半 → v3 2×2 需整块 → col 2
+        // 等等，c 在 (1,0)，col 1 的 (1,1) 空，但 v3 需 2 列全空 → col 2
+        let v3 = &s.tiles[3];
+        let v1_c = &s.tiles[2];
+        assert!(v3.rect.x > v1_c.rect.x); // v3 在 c 右侧
+    }
+
+    #[test]
+    fn v3_2x3_spans_three_columns() {
+        // v3 2×3：占 2 行 3 列
+        let tiles = [v3_tile("wide", 2, 3)];
+        assert_eq!(count_columns(&tiles), 3);
+
+        let s = build(&tiles);
+        assert_eq!(s.tiles[0].rect.w, 96 * 3 + 4 * 2); // 3 列 + 2 个 gap
+    }
+
+    #[test]
+    fn v3_1x3_after_v1_fills_correctly() {
+        // v1 + v3 1×3：v1 在 (0,0)，v3 需 1 行 3 列
+        // v3 不能从 col 0 row 0 开始（(0,0) 被占）
+        // → row 1, col 0: (0,1) free, (1,1) free, (2,1) free → (0, 1)
+        let tiles = [v1_tile("a"), v3_tile("wide", 1, 3)];
+        assert_eq!(count_columns(&tiles), 3);
+
+        let s = build(&tiles);
+        assert_eq!(s.tiles.len(), 2);
+        // v1 在 row 0，v3 在 row 1，同起始 x
+        assert_eq!(s.tiles[0].rect.x, s.tiles[1].rect.x);
+        assert_ne!(s.tiles[0].rect.y, s.tiles[1].rect.y); // 不同行
+    }
+
+    #[test]
+    fn v3_mixed_with_v1_and_v2_all_counted() {
+        // 混合：v1, v2 2×1, v3 2×2 — 全部应被算入
+        let tiles = [v1_tile("a"), v2_tile("b", 2, 1, vec!["x", "y"]), v3_tile("c", 2, 2)];
+        // a(0,0), b 需 2×1 → col 1, v3 需 2×2 → col 2-3
+        assert_eq!(count_columns(&tiles), 4);
+
+        let s = build(&tiles);
+        assert_eq!(s.tiles.len(), 3);
     }
 }

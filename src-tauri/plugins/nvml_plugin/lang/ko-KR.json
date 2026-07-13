@@ -1,0 +1,46 @@
+{
+  "name": "GPU Monitor",
+  "description": "NVIDIA GPU 전용",
+  "metrics": {
+    "usage": {
+      "single_name": "GPU 사용률",
+      "multi_name": "GPU{n} 사용률",
+      "single_desc": "GPU 사용률",
+      "multi_desc": "GPU{n} 사용률"
+    },
+    "temp": {
+      "single_name": "GPU 온도",
+      "multi_name": "GPU{n} 온도",
+      "single_desc": "GPU 온도 (°C)",
+      "multi_desc": "GPU{n} 온도 (°C)"
+    },
+    "mem_used": {
+      "single_name": "VRAM 사용",
+      "multi_name": "GPU{n} VRAM 사용",
+      "single_desc": "VRAM 사용 (GB)",
+      "multi_desc": "GPU{n} VRAM 사용 (GB)"
+    },
+    "mem_total": {
+      "single_name": "VRAM 총량",
+      "multi_name": "GPU{n} VRAM 총량",
+      "single_desc": "VRAM 총량 (GB)",
+      "multi_desc": "GPU{n} VRAM 총량 (GB)"
+    },
+    "mem_usage": {
+      "single_name": "VRAM 사용률",
+      "multi_name": "GPU{n} VRAM 사용률",
+      "single_desc": "VRAM 사용률",
+      "multi_desc": "GPU{n} VRAM 사용률"
+    },
+    "power": {
+      "single_name": "GPU 전력",
+      "multi_name": "GPU{n} 전력",
+      "single_desc": "GPU 전력 (W)",
+      "multi_desc": "GPU{n} 전력 (W)"
+    }
+  },
+  "misc": {
+    "label_single": "GPU:",
+    "label_multi": "GPU{n}:"
+  }
+}

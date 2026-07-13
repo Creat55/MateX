@@ -1,0 +1,41 @@
+{
+  "name": "System Info",
+  "description": "CPU/RAM/Temp/Network",
+  "metrics": {
+    "cpu_usage": {
+      "name": "CPU Usage",
+      "desc": "CPU Usage (%)",
+      "label": "CPU:"
+    },
+    "cpu_temp": {
+      "name": "CPU Temp",
+      "desc": "CPU Temp (°C)",
+      "label": "CPU:"
+    },
+    "mem_used": {
+      "name": "RAM Used",
+      "desc": "RAM Used (GB)",
+      "label": "RAM:"
+    },
+    "mem_total": {
+      "name": "RAM Total",
+      "desc": "RAM Total (GB)",
+      "label": "Tot:"
+    },
+    "mem_usage": {
+      "name": "RAM Usage",
+      "desc": "RAM Usage (%)",
+      "label": "RAM:"
+    },
+    "net_download": {
+      "name": "Download",
+      "desc": "Download speed (auto)",
+      "label": "DL↓"
+    },
+    "net_upload": {
+      "name": "Upload",
+      "desc": "Upload speed (auto)",
+      "label": "UL↑"
+    }
+  }
+}

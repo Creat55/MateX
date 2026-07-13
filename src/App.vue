@@ -113,22 +113,11 @@ const GlobalEventListener = defineComponent({
       <NDialogProvider>
         <GlobalEventListener />
         <NLayout has-sider class="h-screen">
-          <NLayoutSider
-            bordered
-            :width="200"
-            :collapsed-width="0"
-            show-trigger="bar"
-            content-class="flex flex-col"
-          >
+          <NLayoutSider bordered :width="200" :collapsed-width="0" show-trigger="bar" content-class="flex flex-col">
             <div class="px-4 py-5 text-center text-lg font-medium border-b border-[var(--n-border-color)]">
-              MateX
+              Mate∞
             </div>
-            <NMenu
-              :options="menuOptions"
-              :value="activeKey"
-              @update:value="handleMenuSelect"
-              class="flex-1"
-            />
+            <NMenu :options="menuOptions" :value="activeKey" @update:value="handleMenuSelect" class="flex-1" />
             <div class="p-3 border-t border-[var(--n-border-color)]">
               <NButton quaternary block @click="themeStore.toggle()">
                 <span :class="themeStore.mode === 'dark' ? 'i-ion-moon' : 'i-ion-sunny'" class="text-base mr-1 align-middle" />
@@ -147,7 +136,9 @@ const GlobalEventListener = defineComponent({
 
 <style>
 /* 全局重置：让 #app 撑满窗口 */
-html, body, #app {
+html,
+body,
+#app {
   margin: 0;
   padding: 0;
   height: 100%;
@@ -165,6 +156,7 @@ body {
   background-color: #fff;
   transition: background-color 0.2s ease;
 }
+
 .dark body {
   background-color: #101014;
 }

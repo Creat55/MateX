@@ -237,8 +237,7 @@ fn set_display_state(app: tauri::AppHandle, display_state: State<'_, Mutex<Displ
     p.padding = new_state.padding as i32;
     p.position_mode = monitor::taskbar::PositionMode::from_str(&new_state.position_mode);
     monitor::taskbar::set_params(p);
-    // 4. 清空位置缓存，强制下一次 reposition 重新调 SetWindowPos
-    monitor::taskbar::invalidate_last_rect();
+    // 4. 清空位置缓存由 GeometryManager.sync_from_global() 在 WM_DISPLAY_CHANGED 时完成
 
     // 5. PostMessage 通知 monitor 线程：DisplayState 已变，更新 renderer + 重绘
     let hwnd_raw = monitor::MONITOR_HWND.load(Ordering::Relaxed);

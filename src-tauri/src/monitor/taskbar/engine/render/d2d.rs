@@ -42,7 +42,7 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
+use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
 use crate::config::DisplayState;
 use crate::error::AppError;
@@ -151,16 +151,7 @@ impl D2dRenderer {
         let max_cell_h = (area_h - gap_y).max(1) / 2;
         let cell_h = configured_h.min(max_cell_h).max(font_h + 2);
 
-        LayoutParams {
-            padding,
-            cell_w,
-            cell_h,
-            gap_x,
-            gap_y,
-            label_w,
-            label_gap,
-            font_h,
-        }
+        LayoutParams { padding, cell_w, cell_h, gap_x, gap_y, label_w, label_gap, font_h }
     }
 
     // ---- 资源懒构建 ----
@@ -282,10 +273,7 @@ impl D2dRenderer {
         // DC render target：渲染到 GDI DC，支持 per-pixel alpha
         let props = D2D1_RENDER_TARGET_PROPERTIES {
             r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
             dpiX: 96.0, // 96 DPI：D2D 坐标 == 物理像素，省去 DIP 转换
             dpiY: 96.0,
             usage: D2D1_RENDER_TARGET_USAGE_NONE,
@@ -295,7 +283,9 @@ impl D2dRenderer {
 
         // 绑定到 mem_dc 的整个客户区
         let rect = RECT { left: 0, top: 0, right: self.width, bottom: self.height };
-        unsafe { target.BindDC(self.mem_dc, &rect)?; }
+        unsafe {
+            target.BindDC(self.mem_dc, &rect)?;
+        }
 
         // 画刷：颜色每帧 SetColor，初始白色。
         // CreateSolidColorBrush 由 ID2D1DCRenderTarget Deref 到 ID2D1RenderTarget 获得，
@@ -333,27 +323,12 @@ impl D2dRenderer {
     /// UpdateLayeredWindow 在 `Win32::UI::WindowsAndMessaging` 模块，返回 `Result<()>`。
     fn present(&self) -> Result<(), AppError> {
         unsafe {
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
+            let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
             let size = SIZE { cx: self.width, cy: self.height };
             let pt_src = POINT { x: 0, y: 0 };
 
-            UpdateLayeredWindow(
-                self.hwnd,
-                self.mem_dc,
-                None,
-                Some(&size),
-                self.mem_dc,
-                Some(&pt_src),
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            )
-            .map_err(|e| AppError::BusinessLogic(format!("UpdateLayeredWindow 失败: {e}")))?;
+            UpdateLayeredWindow(self.hwnd, self.mem_dc, None, Some(&size), self.mem_dc, Some(&pt_src), COLORREF(0), Some(&blend), ULW_ALPHA)
+                .map_err(|e| AppError::BusinessLogic(format!("UpdateLayeredWindow 失败: {e}")))?;
             Ok(())
         }
     }
@@ -386,12 +361,7 @@ impl D2dRenderer {
         }
         // 文本 → UTF-16（DrawText 接收 &[u16]，无需 NUL 结尾，长度由 len 决定）
         let wide: Vec<u16> = text.encode_utf16().collect();
-        let clip_rect = D2D_RECT_F {
-            left: rect.x as f32,
-            top: rect.y as f32,
-            right: rect.right() as f32,
-            bottom: rect.bottom() as f32,
-        };
+        let clip_rect = D2D_RECT_F { left: rect.x as f32, top: rect.y as f32, right: rect.right() as f32, bottom: rect.bottom() as f32 };
         // layout_rect 与 clip_rect 相同：文字在 cell 内排版，超出部分被 clip 裁掉
         let layout_rect = clip_rect;
         let format = match align {
@@ -408,14 +378,7 @@ impl D2dRenderer {
             // ENABLE_COLOR_FONT：启用颜色字体（emoji 等彩色字形按原色渲染，不再被单色画笔覆盖）
             //   DirectWrite 字体回退会自动用 "Segoe UI Emoji" 渲染 emoji 字符，
             //   但必须显式启用此选项才会走彩色字形路径。
-            target.DrawText(
-                &wide,
-                format,
-                &layout_rect,
-                brush,
-                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
+            target.DrawText(&wide, format, &layout_rect, brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL);
             // PopAxisAlignedClip：关闭当前裁剪层
             target.PopAxisAlignedClip();
         }
@@ -482,15 +445,7 @@ impl Renderer for D2dRenderer {
         let p = self.layout_params();
         let area_w = self.width - 2 * p.padding;
         let area_h = self.height;
-        let scene = layout::layout(LayoutInput {
-            tiles,
-            area_w,
-            area_h,
-            cell_w: p.cell_w,
-            cell_h: p.cell_h,
-            gap_x: p.gap_x,
-            gap_y: p.gap_y,
-        });
+        let scene = layout::layout(LayoutInput { tiles, area_w, area_h, cell_w: p.cell_w, cell_h: p.cell_h, gap_x: p.gap_x, gap_y: p.gap_y });
 
         // ---- 预读 v3 自绘需要的值 ----
         // 在 split borrow self.target / self.brush 之前读取，避免 borrow 冲突。
@@ -554,11 +509,11 @@ impl Renderer for D2dRenderer {
                             Self::draw_text(target, brush, cell_text, cell, color, *align, format_left, format_center, format_right);
                         }
                     }
-                    TileContent::Custom { render_fn, plugin_id } => {
+                    TileContent::V3Custom { render_fn, plugin_id } => {
                         // v3 自绘：把 tile 外框区域交给插件画
+                        use monitor_plugin_abi::v3::HostTarget;
                         use std::panic::{catch_unwind, AssertUnwindSafe};
                         use windows::core::Interface;
-                        use monitor_plugin_abi::v3::HostTarget;
 
                         let clip_rect = D2D_RECT_F {
                             left: tile.rect.x as f32,
@@ -582,7 +537,8 @@ impl Renderer for D2dRenderer {
                         let pid_log = plugin_id.clone();
                         let panicked = catch_unwind(AssertUnwindSafe(|| {
                             (render_fn)(target_handle, rect_arr.as_ptr(), dpi_scale_f);
-                        })).is_err();
+                        }))
+                        .is_err();
                         if panicked {
                             eprintln!("[v3] plugin {} render panicked", pid_log);
                         }
@@ -607,8 +563,7 @@ impl Renderer for D2dRenderer {
     }
 
     fn set_display(&mut self, display: DisplayState) {
-        let font_changed = display.font_size != self.display.font_size
-            || display.font_family != self.display.font_family;
+        let font_changed = display.font_size != self.display.font_size || display.font_family != self.display.font_family;
         self.display = display;
         if font_changed {
             // 强制重建 text_format

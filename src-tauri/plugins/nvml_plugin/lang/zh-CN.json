@@ -1,0 +1,46 @@
+{
+  "name": "GPU Monitor",
+  "description": "仅适用NVIDIA显卡",
+  "metrics": {
+    "usage": {
+      "single_name": "GPU使用率",
+      "multi_name": "GPU{n} 使用率",
+      "single_desc": "GPU使用率",
+      "multi_desc": "GPU{n} 使用率"
+    },
+    "temp": {
+      "single_name": "GPU温度",
+      "multi_name": "GPU{n} 温度",
+      "single_desc": "GPU温度 (°C)",
+      "multi_desc": "GPU{n} 温度 (°C)"
+    },
+    "mem_used": {
+      "single_name": "显存使用",
+      "multi_name": "GPU{n} 显存使用",
+      "single_desc": "已用显存 (GB)",
+      "multi_desc": "GPU{n} 已用显存 (GB)"
+    },
+    "mem_total": {
+      "single_name": "总显存",
+      "multi_name": "GPU{n} 总显存",
+      "single_desc": "总显存 (GB)",
+      "multi_desc": "GPU{n} 总显存 (GB)"
+    },
+    "mem_usage": {
+      "single_name": "显存使用率",
+      "multi_name": "GPU{n} 显存使用率",
+      "single_desc": "显存使用率",
+      "multi_desc": "GPU{n} 显存使用率"
+    },
+    "power": {
+      "single_name": "GPU功耗",
+      "multi_name": "GPU{n} 功耗",
+      "single_desc": "GPU功耗 (W)",
+      "multi_desc": "GPU{n} 功耗 (W)"
+    }
+  },
+  "misc": {
+    "label_single": "GPU：",
+    "label_multi": "GPU{n}："
+  }
+}

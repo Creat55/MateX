@@ -2216,7 +2216,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "matex"
+name = "mate8"
 version = "0.1.0"
 dependencies = [
  "indexmap 2.14.0",
@@ -3818,6 +3818,7 @@ dependencies = [
  "bytemuck",
  "lazy_static",
  "log",
+ "rustfft",
 ]
 
 [[package]]

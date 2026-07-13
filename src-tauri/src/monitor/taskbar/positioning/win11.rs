@@ -32,8 +32,10 @@
 //  把窗口推到 Start 按钮的左侧。
 //  =====================================================================
 
-use super::*;
+use windows::core::w;
+use windows::Win32::Foundation::*;
 use windows::Win32::System::Registry::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Start 按钮预留宽度（100% DPI 下的逻辑像素）。
 ///
@@ -65,8 +67,8 @@ fn read_taskbar_al_registry() -> Option<u32> {
         let mut size: u32 = std::mem::size_of::<u32>() as u32;
         let result = RegGetValueW(
             HKEY_CURRENT_USER,
-            windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced"),
-            windows::core::w!("TaskbarAl"),
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced"),
+            w!("TaskbarAl"),
             flags,
             None,
             Some(&mut value as *mut u32 as *mut core::ffi::c_void),
@@ -121,11 +123,11 @@ pub fn is_centered(taskbar_hwnd: HWND, taskbar_rect: &RECT) -> bool {
 /// 路径：Shell_TrayWnd → ReBarWindow32 → MSTaskSwWClass
 pub fn find_icons_area(taskbar_hwnd: HWND) -> Option<RECT> {
     unsafe {
-        let rebar = FindWindowExW(taskbar_hwnd, None, windows::core::w!("ReBarWindow32"), None);
+        let rebar = FindWindowExW(taskbar_hwnd, None, w!("ReBarWindow32"), None);
         if rebar.0 == 0 {
             return None;
         }
-        let task_sw = FindWindowExW(rebar, None, windows::core::w!("MSTaskSwWClass"), None);
+        let task_sw = FindWindowExW(rebar, None, w!("MSTaskSwWClass"), None);
         if task_sw.0 == 0 {
             return None;
         }

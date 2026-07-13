@@ -1,0 +1,31 @@
+{
+  "name": "天气监控",
+  "description": "Clima wttr.in, doble celda desplazable",
+  "config": {
+    "city": {
+      "label": "Ciudad",
+      "desc": "Nombre de ciudad (admite no ASCII)"
+    },
+    "interval": {
+      "label": "Intervalo (s)",
+      "desc": "Segundos por página"
+    }
+  },
+  "misc": {
+    "loading": "⏳ Cargando",
+    "no_data": "Sin datos",
+    "tomorrow": "Mañ.",
+    "weekday_0": "Lun",
+    "weekday_1": "Mar",
+    "weekday_2": "Mié",
+    "weekday_3": "Jue",
+    "weekday_4": "Vie",
+    "weekday_5": "Sáb",
+    "weekday_6": "Dom",
+    "period_0": "Mañana",
+    "period_1": "Tarde",
+    "period_2": "Atardecer",
+    "period_3": "Noche",
+    "wttr_lang": "es"
+  }
+}

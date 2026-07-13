@@ -1,0 +1,20 @@
+{
+  "name": "AMD GPU Monitor",
+  "description": "AMD GPU 모니터 (ADL)",
+  "metrics": {
+    "usage": "GPU 사용률",
+    "temp": "GPU 온도",
+    "mem_total": "VRAM 총량",
+    "power": "GPU 전력"
+  },
+  "misc": {
+    "desc_0": "GPU 사용률",
+    "desc_1": "GPU 온도 (°C)",
+    "desc_2": "VRAM 총량 (GB)",
+    "desc_3": "GPU 전력 (W)",
+    "label_0": "GPU:",
+    "label_1": "GPU:",
+    "label_2": "VRAM:",
+    "label_3": "GPU:"
+  }
+}

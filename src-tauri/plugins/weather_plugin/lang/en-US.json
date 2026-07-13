@@ -1,0 +1,31 @@
+{
+  "name": "天气监控",
+  "description": "wttr.in weather, dual-cell scrolling",
+  "config": {
+    "city": {
+      "label": "City",
+      "desc": "City name (supports non-ASCII)"
+    },
+    "interval": {
+      "label": "Interval (s)",
+      "desc": "Seconds per page"
+    }
+  },
+  "misc": {
+    "loading": "⏳ Loading",
+    "no_data": "No data",
+    "tomorrow": "Tom.",
+    "weekday_0": "Mon",
+    "weekday_1": "Tue",
+    "weekday_2": "Wed",
+    "weekday_3": "Thu",
+    "weekday_4": "Fri",
+    "weekday_5": "Sat",
+    "weekday_6": "Sun",
+    "period_0": "AM",
+    "period_1": "PM",
+    "period_2": "Eve",
+    "period_3": "Night",
+    "wttr_lang": "en"
+  }
+}

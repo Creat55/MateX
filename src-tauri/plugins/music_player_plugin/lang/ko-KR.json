@@ -1,0 +1,50 @@
+{
+  "name": "음악 재생기",
+  "description": "간단한 재생기, 글로벌 단축키, 오실로스코프",
+  "config": {
+    "music_dir": {
+      "label": "음악 폴더",
+      "desc": "오디오 파일 스캔 (mp3/wav/flac/ogg)"
+    },
+    "include_subdirectories": {
+      "label": "하위 폴더",
+      "desc": "하위 폴더 재귀 스캔"
+    },
+    "shuffle_play": {
+      "label": "셔플",
+      "desc": "무작위 재생, 아니면 순차대로"
+    },
+    "play_pause_key": {
+      "label": "재생/일시정지",
+      "desc": "클릭 후 키 입력"
+    },
+    "next_key": {
+      "label": "다음",
+      "desc": "클릭 후 키 입력"
+    },
+    "prev_key": {
+      "label": "이전",
+      "desc": "클릭 후 키 입력"
+    },
+    "volume_up_key": {
+      "label": "볼륨+",
+      "desc": "클릭 후 키 입력"
+    },
+    "volume_down_key": {
+      "label": "볼륨-",
+      "desc": "클릭 후 키 입력"
+    },
+    "show_oscilloscope": {
+      "label": "오실로스코프",
+      "desc": "모드: off/wave/spectrum"
+    }
+  },
+  "render": {
+    "no_audio": "🎵 오디오 없음",
+    "loading": "🎵 로딩...",
+    "no_music": "🎵 음악 없음",
+    "cant_play": "🎵 재생 불가",
+    "set_music_dir": "설정에서 음악 폴더 지정",
+    "may_corrupted": "파일이 손상되었을 수 있음"
+  }
+}

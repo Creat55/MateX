@@ -19,8 +19,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::SampleFormat;
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+/// 音频回调目标采样率：优先 48000 Hz（专业音频标准），兜底 44100 Hz。
+/// 避免 with_max_sample_rate 触发 192kHz/384kHz 的极端回调频率，
+/// 那会导致每秒数百上千次回调，引发严重锁争用和 CPU 占用。
+const TARGET_SAMPLE_RATE: u32 = 48000;
+const FALLBACK_SAMPLE_RATE: u32 = 44100;
 
 /// 示波器 ring buffer 大小（采样数）
 pub const OSCILLOSCOPE_SIZE: usize = 1024;
@@ -30,14 +36,19 @@ pub const SUPPORTED_EXTS: &[&str] = &["mp3", "wav", "flac", "ogg", "oga"];
 
 /// 共享播放状态（音频线程写，渲染线程读）
 pub struct PlaybackState {
-    /// 预解码的完整 PCM（单声道 f32，已重采样到 sample_rate）
-    pub pcm_data: Vec<f32>,
+    /// 预解码的完整 PCM（单声道 f32，已重采样到 sample_rate）。
+    /// 用 Arc 共享：音频回调短暂锁住拷贝 Arc（廉价的引用计数递增），
+    /// 然后无锁读取 PCM 数据，大幅缩短锁持有时间。
+    pub pcm_data: Arc<Vec<f32>>,
     /// 当前播放位置（采样索引）
     pub cursor: usize,
     /// 输出设备采样率
     pub sample_rate: u32,
     /// 是否正在播放
     pub is_playing: bool,
+    /// 是否正在加载新曲目（loader 线程解码中）。
+    /// 加载期间音频回调静音输出，但 tile 保持可见（is_playing || is_loading）。
+    pub is_loading: bool,
     /// 音量 [0.0, 1.0]
     pub volume: f32,
     /// 当前曲目文件名（不含扩展名）
@@ -55,10 +66,11 @@ pub struct PlaybackState {
 impl PlaybackState {
     fn new() -> Self {
         Self {
-            pcm_data: Vec::new(),
+            pcm_data: Arc::new(Vec::new()),
             cursor: 0,
             sample_rate: 44100,
             is_playing: false,
+            is_loading: false,
             volume: 0.8,
             current_title: String::new(),
             duration_sec: 0.0,
@@ -151,7 +163,24 @@ fn audio_thread_main(state: Arc<Mutex<PlaybackState>>, shutdown: Arc<AtomicBool>
         .iter()
         .find(|c| c.sample_format() == SampleFormat::F32)
         .or_else(|| configs.first())
-        .map(|c| c.with_max_sample_rate())
+        .map(|c| {
+            // 选择合理采样率，避免 with_max_sample_rate 触发 192kHz/384kHz 的
+            // 极端回调频率（每秒数百上千次回调 → 严重锁争用 + CPU 占用）。
+            // 优先 48000（专业音频标准），其次 44100（CD 音质），
+            // 兜底用 min_sample_rate（保证最低回调频率）。
+            let target = if c.min_sample_rate().0 <= TARGET_SAMPLE_RATE
+                && c.max_sample_rate().0 >= TARGET_SAMPLE_RATE
+            {
+                cpal::SampleRate(TARGET_SAMPLE_RATE)
+            } else if c.min_sample_rate().0 <= FALLBACK_SAMPLE_RATE
+                && c.max_sample_rate().0 >= FALLBACK_SAMPLE_RATE
+            {
+                cpal::SampleRate(FALLBACK_SAMPLE_RATE)
+            } else {
+                c.min_sample_rate()
+            };
+            c.with_sample_rate(target)
+        })
     {
         Some(c) => c,
         None => {
@@ -196,31 +225,68 @@ fn audio_thread_main(state: Arc<Mutex<PlaybackState>>, shutdown: Arc<AtomicBool>
     // stream 在此 Drop
 }
 
-/// cpal 音频回调：从 pcm_data 填充输出缓冲
+/// cpal 音频回调：从 pcm_data 填充输出缓冲。
+///
+/// 锁优化：回调分两段加锁，中间的 data 填充循环无锁执行。
+///   1. 短暂锁住：拷贝控制参数 + Arc::clone(pcm_data)（仅引用计数递增，廉价）
+///   2. 无锁：遍历 data 填充音频样本（主要耗时）
+///   3. 短暂锁住：写回 cursor / track_ended / 示波器 ring buffer
+///
+/// 这样将锁持有时间从 O(data.len()) 缩短到 O(1) + O(写入样本数)，
+/// 大幅减少与 driver/render 线程的锁争用。
 fn audio_callback(data: &mut [f32], channels: usize, state: &Arc<Mutex<PlaybackState>>) {
-    let mut state = state.lock().unwrap();
-    if !state.is_playing || state.pcm_data.is_empty() {
-        // 静音填充
+    // ---- 第一段锁：拷贝控制参数 + Arc 引用 ----
+    let (is_playing, is_loading, volume, cursor_start, pcm) = {
+        let s = state.lock().unwrap();
+        (
+            s.is_playing,
+            s.is_loading,
+            s.volume,
+            s.cursor,
+            Arc::clone(&s.pcm_data),
+        )
+    };
+
+    // 加载中 / 未播放 / 无数据 → 静音
+    if is_loading || !is_playing || pcm.is_empty() {
         data.fill(0.0);
         return;
     }
 
+    // ---- 无锁段：填充 data（主要耗时）----
+    let mut cursor = cursor_start;
+    let mut ended = false;
+
     for frame in data.chunks_mut(channels) {
-        if state.cursor < state.pcm_data.len() {
-            let sample = state.pcm_data[state.cursor] * state.volume;
+        if cursor < pcm.len() {
+            let sample = pcm[cursor] * volume;
             frame.fill(sample);
-
-            // 更新示波器 ring buffer（先取 head 到局部变量，避免借用冲突）
-            let head = state.osc_head;
-            state.oscilloscope[head] = sample;
-            state.osc_head = (head + 1) % OSCILLOSCOPE_SIZE;
-
-            state.cursor += 1;
+            cursor += 1;
         } else {
             // 曲目结束
-            state.track_ended = true;
-            state.is_playing = false;
+            ended = true;
             frame.fill(0.0);
+        }
+    }
+
+    // ---- 第二段锁：写回状态 + 示波器 ----
+    {
+        let mut s = state.lock().unwrap();
+        // 防止写回时 pcm_data 已被 loader 替换（切歌）：若已替换则丢弃本次写回
+        if Arc::ptr_eq(&s.pcm_data, &pcm) {
+            s.cursor = cursor;
+            if ended {
+                s.track_ended = true;
+                s.is_playing = false;
+            }
+            // 示波器：写入本次播放的样本（不含结束后静音帧）
+            let write_end = if ended { pcm.len() } else { cursor };
+            let mut head = s.osc_head;
+            for i in cursor_start..write_end {
+                s.oscilloscope[head] = pcm[i] * volume;
+                head = (head + 1) % OSCILLOSCOPE_SIZE;
+            }
+            s.osc_head = head;
         }
     }
 }
@@ -233,11 +299,14 @@ fn audio_callback(data: &mut [f32], channels: usize, state: &Arc<Mutex<PlaybackS
 /// 返回 (pcm_data, title, duration_sec)。
 pub fn decode_file(path: &Path, target_sample_rate: u32) -> Option<(Vec<f32>, String, f64)> {
     use symphonia::core::audio::SampleBuffer;
-    use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
+    use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
     use symphonia::core::formats::FormatOptions;
     use symphonia::core::io::MediaSourceStream;
     use symphonia::core::meta::MetadataOptions;
     use symphonia::core::probe::Hint;
+
+    // 先取文件大小用于预分配 PCM 缓冲区，避免 Vec 从 0 增长的多次 realloc
+    let file_size = std::fs::metadata(path).ok().map(|m| m.len()).unwrap_or(0);
 
     let file = std::fs::File::open(path).ok()?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
@@ -248,7 +317,12 @@ pub fn decode_file(path: &Path, target_sample_rate: u32) -> Option<(Vec<f32>, St
     }
 
     let probed = symphonia::default::get_probe()
-        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
         .ok()?;
 
     let mut reader = probed.format;
@@ -258,11 +332,7 @@ pub fn decode_file(path: &Path, target_sample_rate: u32) -> Option<(Vec<f32>, St
         .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)?;
 
     let source_sample_rate = track.codec_params.sample_rate?;
-    let channels_count = track
-        .codec_params
-        .channels
-        .map(|c| c.count())
-        .unwrap_or(1);
+    let channels_count = track.codec_params.channels.map(|c| c.count()).unwrap_or(1);
 
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
@@ -275,7 +345,15 @@ pub fn decode_file(path: &Path, target_sample_rate: u32) -> Option<(Vec<f32>, St
         .unwrap_or("未知曲目")
         .to_string();
 
-    let mut pcm = Vec::new();
+    // 预分配 PCM 容量：按 MP3 最高比特率 320kbps（40KB/s）估算单声道样本数。
+    // 估算公式：file_size_bytes / 40000 * target_sample_rate
+    // 实际文件通常低于 320kbps，预估略大有富余，避免 realloc 但不多占太多内存。
+    let estimated_samples = if file_size > 0 {
+        ((file_size as f64 / 40000.0) * target_sample_rate as f64) as usize
+    } else {
+        0
+    };
+    let mut pcm = Vec::with_capacity(estimated_samples);
     let mut sample_buf: Option<SampleBuffer<f32>> = None;
 
     loop {
@@ -289,9 +367,17 @@ pub fn decode_file(path: &Path, target_sample_rate: u32) -> Option<(Vec<f32>, St
         };
 
         if sample_buf.is_none() {
-            sample_buf = Some(SampleBuffer::new(decoded.capacity() as u64, decoded.spec().clone()));
+            sample_buf = Some(SampleBuffer::new(
+                decoded.capacity() as u64,
+                decoded.spec().clone(),
+            ));
         }
         let sample_buf = sample_buf.as_mut().unwrap();
+        // 如果当前帧比 sample_buf 容量大，重建更大的缓冲区
+        let decoded_cap = decoded.capacity() as u64;
+        if decoded_cap > sample_buf.capacity() as u64 {
+            *sample_buf = SampleBuffer::new(decoded_cap, decoded.spec().clone());
+        }
         sample_buf.copy_interleaved_ref(decoded);
 
         // interleaved [L, R, L, R, ...] → 混合为单声道

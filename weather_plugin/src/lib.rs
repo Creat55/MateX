@@ -196,7 +196,8 @@ pub unsafe extern "C" fn plugin_fetch(mask: u32) -> *const MetricValueV2 {
                     return std::ptr::null();
                 }
                 let epoch = ROTATION_EPOCH.get_or_init(Instant::now);
-                let idx = (epoch.elapsed().as_millis() / (interval_sec * 1000) as u128) as usize % cache.pages.len();
+                let idx = (epoch.elapsed().as_millis() / (interval_sec * 1000) as u128) as usize
+                    % cache.pages.len();
                 cache.pages[idx].clone()
             }
         }
@@ -305,7 +306,7 @@ fn fetch_weather(city: &str) -> Option<WeatherCache> {
     let path = format!("/{}?format=j1&lang=zh", encoded);
 
     // WinHTTP 需要宽字符串（UTF-16，以 \0 结尾）
-    let user_agent = to_wide("MatexWeather");
+    let user_agent = to_wide("Mate∞Weather");
     let host_wide = to_wide("wttr.in");
     let path_wide = to_wide(&path);
 
