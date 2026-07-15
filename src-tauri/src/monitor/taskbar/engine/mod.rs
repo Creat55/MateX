@@ -4,42 +4,20 @@
 //  排版 + 渲染引擎的公共类型定义。
 //
 //  设计目标：
-//    1. layout 层纯逻辑、零图形依赖 —— 可单测、可复用。
+//    1. layout 层纯逻辑、零图形依赖 —— 只算网格坐标，可单测、可复用。
 //    2. render 层 trait 抽象 —— 当前 D2D 实现，v3 可接插件自绘后端。
-//    3. 数据流单向：PluginManager.collect → Vec<Tile> → layout →
-//       Vec<PlacedTile>（Scene）→ Renderer.render → 像素 → Compositor 上屏。
+//    3. 数据流单向：PluginManager.collect → Vec<Cell> → layout →
+//       Layout（网格坐标）→ Renderer.render → 像素 → Compositor 上屏。
 //
 //  版本模型：
-//    v1 metric → 1 个 1×1 Tile，content = V1Text（label/value/unit）
-//    v2 metric → 1 个 m×n Tile（m,n∈{1,2}），content = V2Text（cells 数组）
-//    v3 SelfRender → Tile content = Custom，插件通过 C ABI 拿 render Fn 自绘
-//
-//  快速上手：
-//  ```
-//  use crate::monitor::taskbar::engine::{Tile, Align, layout::{self, LayoutInput}};
-//  use monitor_plugin_abi::GridRequest;
-//
-//  // 1. 构造瓦片（v1 用 Tile::v1，v2 用 Tile::v2 + GridRequest 常量）
-//  let tiles = vec![
-//      Tile::v1("CPU", 65.3, 1, "%", 0),
-//      Tile::v2(vec!["北京".into(), "28°C ☀".into()], GridRequest::CELL_2X1, Align::Left, 0),
-//  ];
-//
-//  // 2. 排版（纯逻辑，可单测）
-//  let scene = layout::layout(LayoutInput {
-//      tiles: &tiles,
-//      area_w: 400, area_h: 40,
-//      cell_w: 96, cell_h: 18,
-//      gap_x: 4, gap_y: 2,
-//  });
-//
-//  // 3. 渲染（D2D 实现负责排版 + 绘制 + UpdateLayeredWindow 上屏）
-//  //    renderer.render(&tiles)?;
-//  ```
+//    v1 metric → 1 个 1×1 Cell，content = V1Text（label/value/unit）
+//    v2 metric → 1 个 m×n Cell（m,n∈{1,2}），content = V2Text（cells 数组）
+//    v3 SelfRender → Cell content = Custom，插件通过 C ABI 拿 render Fn 自绘
 // =====================================================================
 
 pub mod layout;
 pub mod render;
+pub mod scheduler;
 
 use monitor_plugin_abi::GridRequest;
 
@@ -90,7 +68,7 @@ pub enum Align {
     Center,
 }
 
-/// 一个待排版的瓦片：插件一个 metric 的全部显示信息。
+/// 一个待排版的瓦片（一个瓦片Tile可以占用多个单元格Cell）
 #[derive(Clone)]
 pub struct Tile {
     /// 排序/去重 key：`pluginId$metricId`。来自 MetricEnabledState 的顺序。
@@ -102,7 +80,7 @@ pub struct Tile {
 }
 
 impl Tile {
-    /// 构造 v1 瓦片（1×1，label + value + unit 三段式）。
+    /// 构造 v1 单元格（1×1，label + value + unit 三段式）。
     ///
     /// `decimals` 决定 value 的显示小数位；`level` 用于颜色分级（0=正常）。
     pub fn v1(label: impl Into<String>, value: f64, decimals: u32, unit: impl Into<String>, level: u32) -> Self {
@@ -113,7 +91,7 @@ impl Tile {
         }
     }
 
-    /// 构造 v2 瓦片（m×n，cells 数组整文本模式，支持 emoji）。
+    /// 构造 v2 单元格（m×n，cells 数组整文本模式，支持 emoji）。
     ///
     /// `grid` 应来自插件 `PluginInfoV2.grids`；`align` 由宿主 PluginConfigs 决定；
     /// `cells` 长度决定横跨合并方式（见 [`TileContent::V2Text`] 文档）。
@@ -121,7 +99,7 @@ impl Tile {
         Self { key: String::new(), grid, content: TileContent::V2Text { cells, align, level } }
     }
 
-    /// 构造 v3 瓦片（m×n，插件自绘）。
+    /// 构造 v3 单元格（m×n，插件自绘）。
     ///
     /// `grid` 来自插件 `PluginInfoV3.grid`（m∈{1,2}, n∈{1,2,3}）；
     /// `render_fn` 由宿主在调 plugin_render 时传入，插件用 init 时拿到的 HostRenderApi 画图。
@@ -136,7 +114,7 @@ impl Tile {
         self
     }
 
-    /// 该 tile 的告警 level（用于颜色分级）。v3 Custom 返回 0。
+    /// 该 Tile 的告警 level（用于颜色分级）。v3 Custom 返回 0。
     pub fn level(&self) -> u32 {
         match &self.content {
             TileContent::V1Text { level, .. } => *level,
@@ -146,12 +124,12 @@ impl Tile {
     }
 }
 
-/// 瓦片内容：决定渲染器怎么画。
+/// 单元格内容：决定渲染器怎么画。
 #[derive(Clone)]
 pub enum TileContent {
     /// v1：宿主按 label / value / unit 三段式渲染。
     V1Text { label: String, value: f64, decimals: u32, unit: String, level: u32 },
-    /// v2：宿主按 cells 数组渲染，每个 cell 一段文本（支持 emoji）。
+    /// v2：宿主按 cells 数组渲染，每个 cell 一段文本（支持 emoji）。 一个 Tile 可以占用多个单元格（一行Cell一个单元格）。
     /// align 由宿主 PluginConfigs 决定，不传给插件。
     V2Text { cells: Vec<String>, align: Align, level: u32 },
     /// v3：插件自绘。渲染器把 D2D render target 的子区域交给插件的 render_fn。
@@ -162,13 +140,13 @@ pub enum TileContent {
 // =====================================================================
 //  Renderable trait
 //  ---------------------------------------------------------------------
-//  把"数据 → Tile"的转换抽象出来。Metric（v1/v2 数据包装）实现此 trait，
-//  唯一的版本 match 发生在 render() 里，调用方拿到的是统一的 Tile。
+//  把"数据 → Cell"的转换抽象出来。Metric（v1/v2 数据包装）实现此 trait，
+//  唯一的版本 match 发生在 render() 里，调用方拿到的是统一的 Cell。
 //
 //  分层意义：
 //    - PluginCollector::collect 返回 Vec<Metric>（原始数据，不掺渲染逻辑）
-//    - PluginManager 调 metric.render(&ctx) 得到 Tile
-//    - 渲染器只认 Tile，不关心数据来源
+//    - PluginManager 调 metric.render(&ctx) 得到 Cell
+//    - 渲染器只认 Cell，不关心数据来源
 // =====================================================================
 
 /// 渲染上下文：Metric 转成 Tile 需要的宿主侧信息（插件 id、网格、对齐、render_fn）。
@@ -184,22 +162,28 @@ pub struct RenderCtx<'a> {
     pub render_fn: Option<monitor_plugin_abi::v3::PluginRenderFn>,
 }
 
-/// 可渲染：把数据转换成 Tile。
+/// 可渲染：把数据转换成 Tile
 pub trait Renderable {
     fn render(&self, ctx: &RenderCtx<'_>) -> Tile;
 }
 
 impl Renderable for Metric {
-    /// 把数据转换成 Tile。这里是唯一的版本 match。
+    /// 把数据转换成 Cell。这里是唯一的版本 match。
     /// v1：1×1 网格，label/value/unit 三段式。
-    /// v2：用 ctx.grid，cells 数组整文本，align 来自 ctx。
+    /// v2：用 ctx.grid，tiles 数组整文本，align 来自 ctx。
     /// v3：用 ctx.grid + ctx.render_fn，Custom 自绘。
     fn render(&self, ctx: &RenderCtx<'_>) -> Tile {
         match self {
             Metric::V1(v) => Tile {
                 key: MetricKey::new(ctx.plugin_id, &v.metric_id),
                 grid: GridRequest::CELL_1X1,
-                content: TileContent::V1Text { label: v.label.clone(), value: v.value, decimals: v.decimals, unit: v.unit.clone(), level: v.level },
+                content: TileContent::V1Text {
+                    label: v.label.clone(),
+                    value: v.value,
+                    decimals: v.decimals,
+                    unit: v.unit.clone(),
+                    level: v.level,
+                },
             },
             Metric::V2(v) => Tile {
                 // v2 一个插件 = 一个整体，key = pluginId$pluginId
@@ -217,30 +201,11 @@ impl Renderable for Metric {
 }
 
 /// metric key 拼接（pluginId$metricId），与 config.rs 的 MetricEnabledState::to_metric_key 对齐。
-/// 此处仅用于给 Tile.key 赋值，实际顺序/开关由 PluginManager 管理。
+/// 此处仅用于给 Cell.key 赋值，实际顺序/开关由 PluginManager 管理。
 struct MetricKey;
 
 impl MetricKey {
     fn new(plugin_id: &str, metric_id: &str) -> String {
         format!("{}${}", plugin_id, metric_id)
     }
-}
-
-/// 排版结果：一个 tile 在屏幕上的位置 + 实际显示格 rects。
-#[derive(Clone)]
-pub struct PlacedTile {
-    pub content: TileContent,
-    /// 整个 tile 的外框（含内部 gap）。
-    pub rect: PixelRect,
-    /// 实际显示格 rects：数量 = 显示段数（可能因横跨合并）。
-    /// 渲染器按此 rects 顺序画对应 cells 文本（V2Text）或单段文本（V1Text 固定 1 段）。
-    pub cell_rects: Vec<PixelRect>,
-}
-
-/// 一帧渲染场景：所有已排版的瓦片 + 尺寸信息。
-#[derive(Clone, Default)]
-pub struct Scene {
-    pub tiles: Vec<PlacedTile>,
-    pub width: i32,
-    pub height: i32,
 }

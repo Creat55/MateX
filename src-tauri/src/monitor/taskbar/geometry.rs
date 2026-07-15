@@ -100,7 +100,6 @@ pub struct TaskbarParams {
     pub tray_fallback_offset: i32,
     pub cell_width: i32,
     pub cell_gap_x: i32,
-    pub padding: i32,
     pub position_mode: PositionMode,
 }
 
@@ -115,7 +114,6 @@ impl TaskbarParams {
             tray_fallback_offset: DEFAULT_TRAY_FALLBACK_OFFSET,
             cell_width: 96,
             cell_gap_x: 4,
-            padding: 2,
             position_mode: PositionMode::Tray,
         }
     }
@@ -137,7 +135,6 @@ pub struct ScaledParams {
     pub tray_fallback_offset: i32,
     pub cell_width: i32,
     pub cell_gap_x: i32,
-    pub padding: i32,
     pub position_mode: PositionMode,
 }
 
@@ -152,7 +149,6 @@ impl TaskbarParams {
             tray_fallback_offset: dpi.scale(self.tray_fallback_offset),
             cell_width: dpi.scale(self.cell_width),
             cell_gap_x: dpi.scale(self.cell_gap_x),
-            padding: dpi.scale(self.padding),
             position_mode: self.position_mode,
         }
     }
@@ -226,7 +222,7 @@ impl GeometryManager {
         }
         let sp = self.params.scaled(self.dpi);
         let cols = column_count as i32;
-        sp.padding * 2 + cols * sp.cell_width + (cols - 1).max(0) * sp.cell_gap_x
+        cols * sp.cell_width + (cols - 1).max(0) * sp.cell_gap_x
     }
 
     /// 完整定位计算：返回 (x, y, w, h)。含 DPI 更新 + 任务栏探测 + fallback。
@@ -261,12 +257,16 @@ impl GeometryManager {
     /// 重新定位窗口（500ms 定时器 / 系统事件触发）。
     ///
     /// 全屏检测 → 隐藏；否则算目标 rect，与缓存比对，变化才 SetWindowPos。
-    /// Z 序乱了（但位置没变）也修复。返回 true = 定位成功。
-    pub unsafe fn reposition(&mut self, hwnd: HWND, column_count: usize) -> bool {
+    /// Z 序乱了（但位置没变）也修复。
+    ///
+    /// 返回值：Some((w, h)) = 窗口尺寸有变化，调用方必须调 renderer.resize 重建 DIB，
+    /// 否则 present() 中 UpdateLayeredWindow(psize=旧DIB尺寸) 会把窗口尺寸改回去。
+    /// None = 尺寸没变（或全屏隐藏），不需要 resize。
+    pub unsafe fn reposition(&mut self, hwnd: HWND, column_count: usize) -> Option<(u32, u32)> {
         if is_fullscreen_active(hwnd) {
             let _ = ShowWindow(hwnd, SW_HIDE);
             self.last_rect = None;
-            return false;
+            return None;
         }
 
         let (x, y, w, h) = self.compute_monitor_rect(column_count);
@@ -282,17 +282,17 @@ impl GeometryManager {
 
         if !need_update {
             if is_zorder_correct(hwnd) {
-                return true;
+                return None;
             }
             let after = compute_taskbar_insert_after();
             let _ = SetWindowPos(hwnd, after, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
-            return true;
+            return None;
         }
 
         let after = compute_taskbar_insert_after();
         let _ = SetWindowPos(hwnd, after, x, y, w, h, SWP_NOACTIVATE);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        true
+        Some((w as u32, h as u32))
     }
 
     /// 创建窗口时计算初始位置（不持有 last_rect，不调 SetWindowPos）。

@@ -13,7 +13,7 @@ fn main() {
     let out = PathBuf::from("resources");
     fs::create_dir_all(&out).ok();
 
-    for name in &["nvml_plugin.dll", "sysinfo_plugin.dll", "music_player_plugin.dll", "weather_plugin.dll", "clipboard_plugin.dll"] {
+    for name in &["nvml_plugin.dll", "sysinfo_plugin.dll", "music_player_plugin.dll", "weather_plugin.dll", "clipboard_plugin.dll", "email_monitor_plugin.dll"] {
         let src = target.join(name);
         if src.exists() {
             let _ = fs::copy(&src, out.join(name));

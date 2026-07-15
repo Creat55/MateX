@@ -1,14 +1,11 @@
 # 设置超长宽度
-max_width = 160
+max_width = 140
 
 # 极其激进的单行策略：尽可能不换行
 use_small_heuristics = "Max"
 
 # 防止函数参数括号换行（压扁在一起）
 fn_params_layout = "Tall"
-
-# 关键配置：将小的结构体/枚举实例放在单行
-struct_lit_single_line = true
 
 # 关键配置：允许结构体/枚举字面量在作为函数最后一个参数时保持单行
 overflow_delimited_expr = true

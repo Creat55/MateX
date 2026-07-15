@@ -27,6 +27,7 @@ use std::ffi::{CStr, CString, c_char};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::cell::RefCell;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -212,8 +213,75 @@ static REQUEST_LAYOUT_CHANGE: OnceLock<Option<extern "C" fn(plugin_id: *const c_
 /// fetch 返回值：是否有数据变化需要重绘
 static NEED_REDRAW: AtomicBool = AtomicBool::new(true);
 
-/// 歌名滚动帧计数（每帧 +1，用于计算滚动偏移）
-static SCROLL_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 歌名滚动起始时间（Instant 的纳秒值）。0 表示未开始。
+/// 用纳秒而非帧计数：即使 render 被节流跳帧，时间仍线性推进，动画始终平滑。
+static SCROLL_START_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 获取当前滚动偏移（像素）。基于时间驱动，与 render 帧率解耦。
+/// 暂停时 offset 冻结（SCROLL_START_NS 不变），恢复后从原位置继续。
+fn scroll_offset(speed_px_per_sec: f32, cycle_len: f32) -> f32 {
+    let start_ns = SCROLL_START_NS.load(Ordering::Relaxed);
+    if start_ns == 0 || cycle_len <= 0.0 {
+        return 0.0;
+    }
+    let now_ns = now_nanoseconds();
+    let elapsed_sec = (now_ns.saturating_sub(start_ns)) as f32 / 1_000_000_000.0;
+    let offset = elapsed_sec * speed_px_per_sec;
+    offset.rem_euclid(cycle_len)
+}
+
+/// 获取当前时间的纳秒值（单调时钟）
+fn now_nanoseconds() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+// ---- 标题滚动缓存 ----
+// 避免每帧重复 CString 分配和 text_width 估算。
+// title 不变时直接复用缓存的 CString 指针和宽度值。
+
+/// 估算文本像素宽度：中文字符按 1.0×字号，ASCII 按 0.6×字号
+fn estimate_text_width(text: &str, font_size: f32) -> f32 {
+    text.chars()
+        .map(|c| if c.is_ascii() { font_size * 0.6 } else { font_size * 1.0 })
+        .sum()
+}
+
+struct ScrollCache {
+    text: String,
+    text_cstr: CString,
+    text_width: f32,
+    font_size: f32,
+}
+
+impl ScrollCache {
+    fn new() -> Self {
+        Self {
+            text: String::new(),
+            text_cstr: CString::new("").unwrap(),
+            text_width: 0.0,
+            font_size: 0.0,
+        }
+    }
+
+    /// 获取或重建缓存。title/font_size 变化时重建 CString 和 text_width。
+    fn get(&mut self, text: &str, font_size: f32) -> (*const c_char, f32) {
+        if self.text != text || self.font_size != font_size {
+            self.text = text.to_string();
+            self.text_cstr = CString::new(text).unwrap_or_else(|_| CString::new("").unwrap());
+            self.text_width = estimate_text_width(text, font_size);
+            self.font_size = font_size;
+        }
+        (self.text_cstr.as_ptr(), self.text_width)
+    }
+}
+
+thread_local! {
+    static SCROLL_CACHE: RefCell<ScrollCache> = RefCell::new(ScrollCache::new());
+}
 
 /// 音频引擎（init 时创建，shutdown 时销毁）
 static ENGINE: Mutex<Option<AudioEngine>> = Mutex::new(None);
@@ -515,45 +583,38 @@ pub unsafe extern "C" fn plugin_render(
     let font_size = 12.0 * dpi_scale;
     let title_cell = [left, top, left + col_w, top + row_h];
 
-    // 估算文本宽度：中文字符按 1.0×字号，ASCII 按 0.6×字号（近似 DirectWrite 度量）
-    let text_width: f32 = title
-        .chars()
-        .map(|c| {
-            if c.is_ascii() {
-                font_size * 0.6
-            } else {
-                font_size * 1.0
-            }
-        })
-        .sum();
+    // 使用 ScrollCache 缓存 CString 和 text_width，避免每帧重复分配和估算
+    let (text_ptr, text_width) = SCROLL_CACHE.with(|c| {
+        c.borrow_mut().get(&title, font_size)
+    });
 
+    // 外层 clip 限定在 title_cell 内，防止滚动的文本溢出到示波器区域
     push_clip(api, target, &title_cell);
     if text_width > col_w {
         // 连续循环滚动（marquee）：文本从右向左移动，滚出左边后从右边重新进入
-        // 一个周期 = text_width + gap（gap 为分隔间距，取 20px）
+        // 时间驱动：offset = elapsed_sec * speed_px_per_sec，与 render 帧率解耦
+        // 即使 render 被节流跳帧（如 30fps 降到 20fps），动画仍线性平滑推进
         let gap = 20.0 * dpi_scale;
         let cycle_len = text_width + gap;
-        let speed = 0.8 * dpi_scale; // 每帧移动 0.8px
-        let frame = SCROLL_FRAME.load(Ordering::Relaxed) as f32;
-        let offset = (frame * speed) % cycle_len;
+        let speed_px_per_sec = 24.0 * dpi_scale; // 每秒移动 24 像素
+        let offset = scroll_offset(speed_px_per_sec, cycle_len);
 
-        // 绘制两份文本实现无缝循环，左右边缘按一个字宽做 4 级 alpha 淡入淡出
-        draw_scrolling_text_with_fade(
-            api,
-            target,
-            &title_cell,
-            &title,
-            font_size,
-            COLOR_WHITE,
-            offset,
-            cycle_len,
-        );
+        // 2 次 DrawText 实现无缝循环：
+        //   rect1 = 文本向左偏移 offset（正常位置）
+        //   rect2 = 文本向左偏移 offset - cycle_len（紧跟在 rect1 后面，填补右侧空缺）
+        // 垂直范围用 title_cell 的 top/bottom（= top ~ top+row_h），让文字在上半格居中
+        // 外层 clip 保证只显示 title_cell 范围内的内容
+        let title_bottom = top + row_h;
+        let rect1 = [left - offset, top, left - offset + text_width + gap, title_bottom];
+        let rect2 = [left - offset + cycle_len, top, left - offset + cycle_len + text_width + gap, title_bottom];
+        draw_text_cstr(api, target, &rect1, text_ptr, font_size, COLOR_WHITE, TEXT_ALIGN_LEFT);
+        draw_text_cstr(api, target, &rect2, text_ptr, font_size, COLOR_WHITE, TEXT_ALIGN_LEFT);
     } else {
-        draw_text(
+        draw_text_cstr(
             api,
             target,
             &title_cell,
-            &title,
+            text_ptr,
             font_size,
             COLOR_WHITE,
             TEXT_ALIGN_LEFT,
@@ -580,9 +641,14 @@ pub unsafe extern "C" fn plugin_render(
     ];
     render_oscilloscope(api, target, &osc_area, &snapshot, osc_mode, dpi_scale);
 
-    // 播放时递增滚动帧计数
+    // 播放时启动/维持滚动计时器；暂停时清零（下次播放重新从 0 开始）
     if snapshot.is_playing {
-        SCROLL_FRAME.fetch_add(1, Ordering::Relaxed);
+        // 首次播放或从暂停恢复时初始化 start 时间
+        if SCROLL_START_NS.load(Ordering::Relaxed) == 0 {
+            SCROLL_START_NS.store(now_nanoseconds(), Ordering::Relaxed);
+        }
+    } else {
+        SCROLL_START_NS.store(0, Ordering::Relaxed);
     }
 }
 
@@ -1340,6 +1406,22 @@ fn draw_text(
     }
 }
 
+/// draw_text 的 CString 缓存版本：直接接收 *const c_char，跳过 CString::new 分配。
+/// 用于高频调用场景（如标题滚动每帧 10+ 次 draw_text）。
+fn draw_text_cstr(
+    api: &HostRenderApi,
+    target: *const HostTarget,
+    rect: &[f32; 4],
+    text_ptr: *const c_char,
+    font_size: f32,
+    color: u32,
+    align: u32,
+) {
+    if let Some(f) = api.draw_text {
+        f(target, rect.as_ptr(), text_ptr, font_size, color, align);
+    }
+}
+
 fn fill_rect(api: &HostRenderApi, target: *const HostTarget, rect: &[f32; 4], color: u32) {
     if let Some(f) = api.fill_rect {
         f(target, rect.as_ptr(), color);
@@ -1356,71 +1438,6 @@ fn pop_clip(api: &HostRenderApi, target: *const HostTarget) {
     if let Some(f) = api.pop_clip {
         f(target);
     }
-}
-
-/// 绘制带边缘淡入淡出的滚动文本（marquee）。
-///
-/// 在 `cell` 区域内绘制两份文本（offset 和 offset + cycle_len）实现无缝循环滚动。
-/// 左右各 `fade_w`（≈一个字宽）宽度内，按 4 级 alpha 从透明渐变到不透明，
-/// 避免文字在边界硬截断。
-fn draw_scrolling_text_with_fade(
-    api: &HostRenderApi,
-    target: *const HostTarget,
-    cell: &[f32; 4],
-    text: &str,
-    font_size: f32,
-    color: u32,
-    offset: f32,
-    cycle_len: f32,
-) {
-    let [left, top, right, bottom] = *cell;
-    let cell_w = right - left;
-    let fade_w = font_size; // 淡出宽度 ≈ 一个字宽
-    let steps: u32 = 4;
-    let rgb = color & 0x00FFFFFF;
-
-    // 两份文本的 layout rect（draw_text 用 TEXT_ALIGN_LEFT，x 起点决定文字位置）
-    let rect1 = [left - offset, top, left + cell_w, bottom];
-    let rect2 = [left - offset + cycle_len, top, left + cell_w, bottom];
-
-    // 区域太窄则不做淡出，直接绘制
-    if cell_w <= 2.0 * fade_w {
-        draw_text(api, target, &rect1, text, font_size, color, TEXT_ALIGN_LEFT);
-        draw_text(api, target, &rect2, text, font_size, color, TEXT_ALIGN_LEFT);
-        return;
-    }
-
-    // 按条带绘制：左淡入(4) + 中间(1) + 右淡出(4)，每条带用 push_clip 限定可见区域
-    for i in 0..steps {
-        // 左淡入：alpha 从 1/4 到 4/4
-        let sl = left + (i as f32 / steps as f32) * fade_w;
-        let sr = left + ((i + 1) as f32 / steps as f32) * fade_w;
-        let a = (((i + 1) as f32 / steps as f32) * 255.0) as u32;
-        let c = (a << 24) | rgb;
-        let strip = [sl, top, sr, bottom];
-        push_clip(api, target, &strip);
-        draw_text(api, target, &rect1, text, font_size, c, TEXT_ALIGN_LEFT);
-        draw_text(api, target, &rect2, text, font_size, c, TEXT_ALIGN_LEFT);
-        pop_clip(api, target);
-
-        // 右淡出：alpha 从 4/4 到 1/4
-        let sl = right - fade_w + (i as f32 / steps as f32) * fade_w;
-        let sr = right - fade_w + ((i + 1) as f32 / steps as f32) * fade_w;
-        let a = (((steps - i) as f32 / steps as f32) * 255.0) as u32;
-        let c = (a << 24) | rgb;
-        let strip = [sl, top, sr, bottom];
-        push_clip(api, target, &strip);
-        draw_text(api, target, &rect1, text, font_size, c, TEXT_ALIGN_LEFT);
-        draw_text(api, target, &rect2, text, font_size, c, TEXT_ALIGN_LEFT);
-        pop_clip(api, target);
-    }
-
-    // 中间区域：全不透明
-    let strip = [left + fade_w, top, right - fade_w, bottom];
-    push_clip(api, target, &strip);
-    draw_text(api, target, &rect1, text, font_size, color, TEXT_ALIGN_LEFT);
-    draw_text(api, target, &rect2, text, font_size, color, TEXT_ALIGN_LEFT);
-    pop_clip(api, target);
 }
 
 fn format_time(sec: f64) -> String {

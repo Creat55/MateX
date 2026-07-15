@@ -8,6 +8,7 @@ members = [
     "weather_plugin",
     "clipboard_plugin",
     "music_player_plugin",
+    "email_monitor_plugin",
 ]
 resolver = "2"
 

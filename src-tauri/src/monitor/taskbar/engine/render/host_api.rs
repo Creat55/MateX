@@ -289,40 +289,34 @@ pub extern "C" fn pop_clip(target: *const HostTarget) {
 }
 
 // =====================================================================
-//  request_redraw：插件主动请求重绘（通过 PostMessage 通知窗口）
+//  request_redraw / request_layout_change
+//  ---------------------------------------------------------------------
+//  插件通过 hostapi 通知宿主：数据变了 / 布局变了。
+//  插件不直接 render，只标记 dirty，由 RenderScheduler 决定何时画。
 // =====================================================================
 
 pub extern "C" fn request_redraw(plugin_id: *const std::ffi::c_char) {
-    // 读取 plugin_id 仅用于日志，实际通知是对整个窗口
-    let _id = if plugin_id.is_null() {
+    let id = if plugin_id.is_null() {
         String::from("(null)")
     } else {
         unsafe { std::ffi::CStr::from_ptr(plugin_id) }.to_string_lossy().into_owned()
     };
-    // PostMessage 通知 monitor 窗口重绘
-    use std::sync::atomic::Ordering;
-    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-    let hwnd_raw = crate::monitor::MONITOR_HWND.load(Ordering::Relaxed);
-    if hwnd_raw != 0 {
-        let _ = unsafe { PostMessageW(HWND(hwnd_raw), crate::monitor::wm::WM_V3_REQUEST_REDRAW, WPARAM(0), LPARAM(0)) };
+    if let Some(s) = crate::monitor::taskbar::engine::scheduler::scheduler() {
+        // mark_dirty 内部通过 redraw_pending CAS 决定是否 PostMessage WAKE
+        s.mark_dirty(&id);
     }
 }
 
 /// 请求布局重建（tile 可见性变化：出现/消失）。
 /// 触发完整 fetch + layout + reposition。
 pub extern "C" fn request_layout_change(plugin_id: *const std::ffi::c_char) {
-    let _id = if plugin_id.is_null() {
+    let id = if plugin_id.is_null() {
         String::from("(null)")
     } else {
         unsafe { std::ffi::CStr::from_ptr(plugin_id) }.to_string_lossy().into_owned()
     };
-    use std::sync::atomic::Ordering;
-    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-    let hwnd_raw = crate::monitor::MONITOR_HWND.load(Ordering::Relaxed);
-    if hwnd_raw != 0 {
-        let _ = unsafe { PostMessageW(HWND(hwnd_raw), crate::monitor::wm::WM_V3_LAYOUT_CHANGED, WPARAM(0), LPARAM(0)) };
+    if let Some(s) = crate::monitor::taskbar::engine::scheduler::scheduler() {
+        s.mark_layout_dirty(&id);
     }
 }
 

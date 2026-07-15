@@ -239,18 +239,6 @@ function handleReset() {
                 <span class="unit">px</span>
               </div>
             </div>
-
-            <div class="row">
-              <div class="info">
-                <div class="label">左右内边距</div>
-                <div class="desc">窗口左右内边距</div>
-              </div>
-              <div class="ctrl">
-                <NSlider :value="p.padding" :min="0" :max="20" :step="1" class="slider" @update:value="(v: number) => setField('padding', v as never)" />
-                <NInputNumber :value="p.padding" :min="0" :max="20" :step="1" size="small" class="num" @update:value="(v: number | null) => setNumber('padding', v, 2)" />
-                <span class="unit">px</span>
-              </div>
-            </div>
           </NCard>
 
           <!-- ==================== 字体 ==================== -->

@@ -1,13 +1,13 @@
 // =====================================================================
 //  plugin_manager/mod.rs
 //  ---------------------------------------------------------------------
-//  监控数据：自动发现插件 → 采集 → Tile 列表 → 交付渲染。
+//  监控数据：自动发现插件 → 采集 → Cell 列表 → 交付渲染。
 //
 //  主程序不预设任何指标（不区分 CPU/GPU/内存/网络）。
 //  插件提供什么，就显示什么。
 //
 //  架构：PluginManager 持有 Vec<Box<dyn PluginCollector>>，
-//  collect_tiles 直接调 trait 方法的 collect_tiles 拿 Tile，不再有中间 enum。
+//  fetch_cells 直接调 trait 方法的 fetch 拿 Cell，不再有中间 enum。
 //
 //  显示开关：
 //   - JSON 配置 metric_enabled 有值时以 JSON 为准
@@ -37,7 +37,7 @@ pub struct PluginManager {
     /// 由 update_order fetch 时短锁读取，避免每秒重建索引。
     order_index: Mutex<IndexMap<String, usize>>,
     /// v2 插件文字对齐缓存：plugin_id → Align。由 update_alignments 写入。
-    /// fetch 时短锁读取，传给 fetch_tiles。
+    /// fetch 时短锁读取，传给 fetch_cells。
     alignments: Mutex<IndexMap<String, Align>>,
 }
 
@@ -74,15 +74,10 @@ impl PluginManager {
         for plugin in &self.plugins {
             let pid = plugin.id();
             let align = align_map.get(pid).copied().unwrap_or(Align::Right);
-            let ctx = RenderCtx {
-                plugin_id: pid,
-                grid: plugin.grid(),
-                align,
-                render_fn: plugin.render_fn(),
-            };
+            let ctx = RenderCtx { plugin_id: pid, grid: plugin.grid(), align, render_fn: plugin.render_fn() };
             for metric in plugin.fetch() {
-                let tile = metric.render(&ctx);
-                keyed.push((tile.key.clone(), tile));
+                let cell = metric.render(&ctx);
+                keyed.push((cell.key.clone(), cell));
             }
         }
 
@@ -91,7 +86,7 @@ impl PluginManager {
         keyed.sort_by_key(|(k, _)| order.get(k).copied().unwrap_or(usize::MAX));
         drop(order);
 
-        keyed.into_iter().map(|(_, t)| t).collect()
+        keyed.into_iter().map(|(_, c)| c).collect()
     }
 
     /// 根据用户的开关配置重算所有插件的 mask 并写入缓存。
@@ -113,7 +108,7 @@ impl PluginManager {
     }
 
     /// 更新 v2 插件文字对齐缓存。从 PluginConfigs 读取每个插件的对齐值，
-    /// 转为 Align 枚举缓存，fetch 时短锁读取传给 fetch_tiles。
+    /// 转为 Align 枚举缓存，fetch 时短锁读取传给 fetch_cells。
     /// 由启动时 init_taskbar_monitor 和前端 set_plugin_alignment 命令调用。
     pub fn update_alignments(&self, configs: &PluginConfigs) {
         let mut guard = self.alignments.lock().unwrap();

@@ -33,6 +33,7 @@ use crate::config::{save_settings_to_disk, DisplayState, MetricEnabledState};
 use crate::error::AppError;
 use crate::monitor::taskbar::engine::render::d2d::D2dRenderer;
 use crate::monitor::taskbar::engine::render::Renderer;
+use crate::monitor::taskbar::engine::scheduler::{self, RenderReason};
 use crate::monitor::taskbar::engine::{Align, Tile, TileContent};
 use crate::monitor::wm::*;
 
@@ -56,22 +57,45 @@ struct AppState {
     running: Arc<AtomicBool>,
     /// 任务栏窗口的尺寸/位置/DPI 状态管理（实例化，不再用全局 static）。
     geometry: taskbar::GeometryManager,
-    /// 上一次重绘时的数据指纹：用于判断新数据是否真的变化，避免无意义重绘（闪烁）。
-    /// 指纹 = (tiles.len, 所有文本哈希, 所有 level 之和, 最后一个 value bits)
-    last_data_fingerprint: Mutex<(usize, u64, u64, u64)>,
+    /// 上一次重绘时的数据指纹：采集线程据此判断数据是否变化，只在变化时 mark dirty。
+    /// 指纹 = (cells.len, 所有文本哈希, 所有 level 之和, 最后一个 value bits)
+    /// Arc 共享给采集线程，避免无变化时频繁唤醒 monitor 线程。
+    last_data_fingerprint: Arc<Mutex<(usize, u64, u64, u64)>>,
     /// 上一次的全屏状态：用于 WM_FOREGROUND_CHANGED 时判断是否真的发生变化。
     /// 只有全屏状态变化时才 ShowWindow，避免每次切窗口都调 reposition（UIA 慢）。
     last_fullscreen: AtomicBool,
     /// Tauri AppHandle：用于在 window_proc 中访问 managed state（如 DisplayState）。
     /// AppHandle 是 Clone + Send + Sync，存这里安全。
     app: AppHandle,
-    /// PluginManager 引用：WM_V3_LAYOUT_CHANGED 时重新 fetch tiles 用。
-    /// 命名为 plugins（而非 monitor），避免与模块名 / MONITOR_HWND / monitor_data 混淆。
+    /// PluginManager 引用：LayoutChanged 时重新 fetch cells 用。
     plugins: Arc<plugin_manager::PluginManager>,
 }
 
 unsafe fn get_state(hwnd: HWND) -> &'static mut AppState {
     &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState)
+}
+
+/// 窗口位置/尺寸变更的唯一入口。
+///
+/// 单一尺寸链（不存在多个真相）：
+///   layout → reposition(SetWindowPos 设位置+尺寸) → resize(重建 DIB) → render(present/ULW 上屏)
+///
+/// reposition 返回 Some(w,h) 表示窗口尺寸变了，必须 resize 重建 DIB，
+/// 否则 present() 中 UpdateLayeredWindow(psize=旧DIB尺寸) 会把窗口尺寸改回去。
+/// 分层窗口的 SetWindowPos 不发送 WM_SIZE，不能依赖 WM_SIZE 触发 resize。
+unsafe fn reposition_and_render(state: &mut AppState, hwnd: HWND, cells: &[Tile], reason: RenderReason) {
+    let layout = taskbar::engine::layout::layout(cells);
+    if let Some((w, h)) = state.geometry.reposition(hwnd, layout.total_cols) {
+        let _ = state.renderer.resize(w, h);
+    }
+    let _ = state.renderer.render(cells, &layout, reason);
+}
+
+/// 仅渲染（不 reposition）。用于数据内容变化但结构未变的场景。
+/// Layout 由缓存提供（结构指纹匹配时零计算）。
+unsafe fn render_only(state: &mut AppState, cells: &[Tile], reason: RenderReason) {
+    let layout = taskbar::engine::layout::layout(cells);
+    let _ = state.renderer.render(cells, &layout, reason);
 }
 
 // =====================================================================
@@ -146,17 +170,16 @@ pub fn init_taskbar_monitor(app: &AppHandle, pm: Arc<plugin_manager::PluginManag
             tray_fallback_offset: 200,
             cell_width: display_state.cell_width as i32,
             cell_gap_x: display_state.cell_gap_x as i32,
-            padding: display_state.padding as i32,
             position_mode: taskbar::PositionMode::from_str(&display_state.position_mode),
         });
 
-        // 算初始列数：构造占位 tiles 走 count_columns 贪心排版，与运行时一致。
+        // 算初始列数：构造占位 cells 走 count_columns 贪心排版，与运行时一致。
         // v3 插件初始不可见（fetch 返回 false），不计入；首个 collect 周期后由
         // count_columns 精确校正（v3 激活时 WM_V3_LAYOUT_CHANGED 会触发 reposition）。
         let initial_column_count = {
             let metric_state = app.state::<Mutex<MetricEnabledState>>();
             let guard = metric_state.lock().unwrap();
-            let mut tiles: Vec<Tile> = Vec::new();
+            let mut cells: Vec<Tile> = Vec::new();
             for plugin in pm.all_plugins() {
                 // v3 初始不可见，跳过
                 if plugin.info().abi_version >= 3 {
@@ -167,14 +190,14 @@ pub fn init_taskbar_monitor(app: &AppHandle, pm: Arc<plugin_manager::PluginManag
                     let key = MetricEnabledState::to_metric_key(pid, m.id.as_str());
                     if guard.metrics.get(&key).copied().unwrap_or(false) {
                         if plugin.info().abi_version >= 2 {
-                            tiles.push(Tile::v2(Vec::new(), plugin.grid(), Align::default(), 0));
+                            cells.push(Tile::v2(Vec::new(), plugin.grid(), Align::default(), 0));
                         } else {
-                            tiles.push(Tile::v1("", 0.0, 0, "", 0));
+                            cells.push(Tile::v1("", 0.0, 0, "", 0));
                         }
                     }
                 }
             }
-            taskbar::engine::layout::count_columns(&tiles)
+            taskbar::engine::layout::count_columns(&cells)
         };
 
         let _atom = taskbar::create_window_class(hinstance);
@@ -212,12 +235,15 @@ pub fn init_taskbar_monitor(app: &AppHandle, pm: Arc<plugin_manager::PluginManag
         // D2D 渲染器：需要 hwnd 查 DPI + 通过 UpdateLayeredWindow 上屏到此窗口。
         // 创建后立即 resize 一次，让 render target / DIB section 就绪。
         let renderer = D2dRenderer::new(hwnd, display_state)?;
+        // 初始化全局 RenderScheduler（必须在采集线程启动前完成）
+        scheduler::init_scheduler();
+        let last_data_fingerprint = Arc::new(Mutex::new((0, 0, 0, 0)));
         let app_state = Box::new(AppState {
             monitor_data: monitor_data.clone(),
             renderer,
             running: running.clone(),
             geometry,
-            last_data_fingerprint: Mutex::new((0, 0, 0, 0)),
+            last_data_fingerprint: last_data_fingerprint.clone(),
             last_fullscreen: AtomicBool::new(false),
             app: app.clone(),
             plugins: pm.clone(),
@@ -237,27 +263,40 @@ pub fn init_taskbar_monitor(app: &AppHandle, pm: Arc<plugin_manager::PluginManag
         }
 
         // ---- 启动数据采集线程 ----
-        //    直接用插件缓存的 mask 采集，不读 metric_enabled state。
-        //    mask 由 set_metric_enabled 命令或启动时 init_taskbar_monitor 写入。
-        //    采集完成后 PostMessage(WM_NEW_DATA) 主动通知窗口重绘——
-        //    不再等下个 WM_TIMER，反应更快且只在数据变化时重绘（减少闪烁）。
+        //    采集数据 → 比较指纹 → 只在数据变化时 mark dirty + wake monitor 线程。
+        //    RenderScheduler 统一调度渲染：数据更新和渲染刷新彻底分离。
         let monitor_data_bg = monitor_data.clone();
         let running_bg = running.clone();
         let pm_bg = pm.clone();
+        let last_fp_bg = last_data_fingerprint.clone();
 
         std::thread::spawn(move || {
             let interval = Duration::from_millis(UPDATE_INTERVAL_MS);
             let mut next_tick = Instant::now();
 
             while running_bg.load(Ordering::Relaxed) {
-                // 直接用插件缓存的 mask，不读取 metric_enabled state（mask 由 set_metric_enabled 命令更新）
-                let tiles = pm_bg.fetch_tiles();
+                let cells = pm_bg.fetch_tiles();
+                let fp = data_fingerprint(&cells);
+                // 只在数据指纹变化时 mark dirty + wake，避免无变化时的无意义渲染
+                let changed = {
+                    let mut last = last_fp_bg.lock().unwrap();
+                    if *last != fp {
+                        *last = fp;
+                        true
+                    } else {
+                        false
+                    }
+                };
                 {
                     let mut data_guard = monitor_data_bg.lock().unwrap();
-                    *data_guard = tiles;
+                    *data_guard = cells;
                 }
-                // 主动通知窗口：有新数据了，立即重绘（不等下次 tick）
-                let _ = PostMessageW(hwnd, WM_NEW_DATA, WPARAM(0), LPARAM(0));
+                if changed {
+                    if let Some(s) = scheduler::scheduler() {
+                        s.mark_dirty("collector");
+                        scheduler::wake_monitor();
+                    }
+                }
 
                 next_tick += interval;
                 let now = Instant::now();
@@ -270,15 +309,24 @@ pub fn init_taskbar_monitor(app: &AppHandle, pm: Arc<plugin_manager::PluginManag
         });
 
         // ---- 设置定时器 ----
-        // 重绘不再用定时器：由采集线程 PostMessage(WM_NEW_DATA) 驱动，数据一到立即重绘。
-        // 只保留 reposition 定时器（处理 Explorer 重启 / 分辨率变化）和动画定时器。
+        // 重绘由 RenderScheduler 调度（采集线程 mark dirty + 插件 invalidate）。
+        // reposition 定时器处理 Explorer 重启 / 分辨率变化等系统事件。
+        // 动画定时器驱动基于时间的动画（天气滚动等）。
         SetTimer(hwnd, WM_REPOSITION_TIMER, REPOSITION_INTERVAL_MS as u32, None);
         SetTimer(hwnd, WM_ANIM_TIMER, ANIM_INTERVAL_MS as u32, None);
 
         // ---- 安装前台窗口变化钩子 ----
         // 用户切到全屏游戏/视频时，前台窗口变化事件比 500ms 轮询快得多，
         // 能在进入/退出全屏的瞬间触发 reposition（含全屏检测），立即隐藏/恢复。
-        let _hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(foreground_changed_callback), 0, 0, WINEVENT_OUTOFCONTEXT);
+        let _hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(foreground_changed_callback),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
 
         // ---- 安装任务栏位置变化钩子 ----
         // 监听 EVENT_OBJECT_LOCATIONCHANGE，回调中过滤 Shell_TrayWnd，
@@ -326,32 +374,6 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     match msg {
-        // ---- 采集线程发来的"新数据已就绪"通知 ----
-        // D2D 主动 present 模式：数据指纹变化时直接调 renderer.render 上屏，
-        // 不再走 InvalidateRect → WM_PAINT 路径（分层窗口不接收 WM_PAINT）。
-        WM_NEW_DATA => {
-            let state = get_state(hwnd);
-            let (need_redraw, tiles) = match state.monitor_data.lock() {
-                Ok(d) => {
-                    let fp = data_fingerprint(&d);
-                    let need = {
-                        let mut last = state.last_data_fingerprint.lock().unwrap();
-                        if *last != fp {
-                            *last = fp;
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    (need, d.clone())
-                }
-                Err(_) => (false, Vec::new()),
-            };
-            if need_redraw {
-                let _ = state.renderer.render(&tiles);
-            }
-            LRESULT(0)
-        }
         // ---- 前台窗口变化钩子发来的通知 ----
         // 关键：这里只做快速全屏检测 + ShowWindow，不调 reposition_window。
         // 原因：reposition_window 在 Win11 上会做 UIA 遍历（很慢），如果每次切窗口
@@ -383,11 +405,8 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             state.renderer.set_display(new_display);
             // 从全局 CONFIG 同步最新参数（同时清 last_rect 缓存，强制 SetWindowPos）
             state.geometry.sync_from_global();
-            let count = state.monitor_data.lock().map(|d| taskbar::engine::layout::count_columns(&d)).unwrap_or(0);
-            let _ = state.geometry.reposition(hwnd, count);
-            // 强制重绘：set_display 可能改了颜色/字体，必须立即刷新
-            let tiles = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
-            let _ = state.renderer.render(&tiles);
+            let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
+            reposition_and_render(state, hwnd, &cells, RenderReason::DisplayChanged);
             LRESULT(0)
         }
         // ---- 任务栏位置/大小变化钩子发来的通知 ----
@@ -395,21 +414,21 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         // 立即重新定位 + 修复 Z 序（0 延迟，替代 500ms 轮询）。
         WM_TASKBAR_LOCATION_CHANGED => {
             let state = get_state(hwnd);
-            let count = state.monitor_data.lock().map(|d| taskbar::engine::layout::count_columns(&d)).unwrap_or(0);
-            let _ = state.geometry.reposition(hwnd, count);
+            let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
+            reposition_and_render(state, hwnd, &cells, RenderReason::Resize);
             LRESULT(0)
         }
         WM_TIMER => {
             if wparam.0 == WM_ANIM_TIMER {
                 // 动画定时器：强制重绘（不检查指纹），让天气滚动等基于时间的动画流畅
                 let state = get_state(hwnd);
-                let tiles = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
-                let _ = state.renderer.render(&tiles);
+                let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
+                render_only(state, &cells, RenderReason::Timer);
             } else if wparam.0 == WM_REPOSITION_TIMER {
                 // 从 monitor_data 算当前 metric 数量，让宽度随启用的 metric 动态变化
                 let state = get_state(hwnd);
-                let count = state.monitor_data.lock().map(|d| taskbar::engine::layout::count_columns(&d)).unwrap_or(0);
-                let _ = state.geometry.reposition(hwnd, count);
+                let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
+                reposition_and_render(state, hwnd, &cells, RenderReason::Timer);
             }
             LRESULT(0)
         }
@@ -420,14 +439,39 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             // 任务栏可见性检测放在 reposition 里统一做
             LRESULT(0)
         }
-        // ---- 系统显示参数变化（分辨率/DPI/多显示器）----
+        // ---- 系统显示参数变化（分辨率/多显示器）----
         WM_DISPLAYCHANGE => {
             let state = get_state(hwnd);
-            let count = state.monitor_data.lock().map(|d| taskbar::engine::layout::count_columns(&d)).unwrap_or(0);
-            let _ = state.geometry.reposition(hwnd, count);
-            // 分辨率/DPI 变化：强制重绘（reposition 会触发 WM_SIZE → resize + render）
-            let tiles = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
-            let _ = state.renderer.render(&tiles);
+            // 分辨率变化：清缓存强制重新探测位置
+            state.geometry.invalidate_cache();
+            let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
+            reposition_and_render(state, hwnd, &cells, RenderReason::Resize);
+            LRESULT(0)
+        }
+        // ---- DPI 变化（拖动到不同缩放的显示器 / 系统显示缩放调整）----
+        // lparam 指向系统建议的窗口 rect。先用建议 rect 调 SetWindowPos，
+        // 再清 geometry 缓存（让下次 reposition 用新 DPI 重新算位置/尺寸）。
+        // renderer 的 text_format 会因 font_size_physical 变化自动失效重建。
+        WM_DPICHANGED => {
+            let state = get_state(hwnd);
+            state.geometry.invalidate_cache();
+            // 应用系统建议的 rect（DefWindowProc 对分层窗口也建议这样做）
+            if lparam.0 != 0 {
+                let suggested = unsafe { &*(lparam.0 as *const RECT) };
+                let _ = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        suggested.left,
+                        suggested.top,
+                        suggested.right - suggested.left,
+                        suggested.bottom - suggested.top,
+                        SWP_NOACTIVATE | SWP_NOZORDER,
+                    )
+                };
+            }
+            let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
+            reposition_and_render(state, hwnd, &cells, RenderReason::DpiChanged);
             LRESULT(0)
         }
         // ---- 全屏应用启动/退出时系统会广播此消息 ----
@@ -436,12 +480,13 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             let _ = DefWindowProcW(hwnd, msg, wparam, lparam);
             // 设置变化可能影响任务栏可见性，立即重新定位（含显隐判断）
             let state = get_state(hwnd);
-            let count = state.monitor_data.lock().map(|d| taskbar::engine::layout::count_columns(&d)).unwrap_or(0);
-            let _ = state.geometry.reposition(hwnd, count);
+            let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
+            reposition_and_render(state, hwnd, &cells, RenderReason::Resize);
             LRESULT(0)
         }
-        // ---- 窗口尺寸变化（reposition 调 SetWindowPos 触发）----
-        // D2D render target / DIB section 依赖窗口尺寸，必须 resize 重建。
+        // ---- 窗口尺寸变化（兜底）----
+        // 分层窗口通常不发送 WM_SIZE，正常流程由 reposition_and_render 统一处理。
+        // 保留作为系统消息（DPI 变化等极端场景）的防御性兜底。
         WM_SIZE => {
             let state = get_state(hwnd);
             let lparam_val = lparam.0 as u32;
@@ -449,9 +494,8 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             let h = (lparam_val >> 16) & 0xFFFF;
             if w > 0 && h > 0 {
                 let _ = state.renderer.resize(w, h);
-                // resize 后立即重绘当前数据
-                let tiles = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
-                let _ = state.renderer.render(&tiles);
+                let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
+                render_only(state, &cells, RenderReason::Resize);
             }
             LRESULT(0)
         }
@@ -460,8 +504,8 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             let state = get_state(hwnd);
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut ps);
-            let tiles = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
-            let _ = state.renderer.render(&tiles);
+            let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
+            render_only(state, &cells, RenderReason::Timer);
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -472,36 +516,40 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             input::dispatch_clipboard_event();
             LRESULT(0)
         }
-        // ---- v3 插件主动请求重绘 ----
-        // 插件通过 HostApiV3.request_redraw 回调 PostMessage 此消息，
-        // 用于驱动自身动画（如音乐示波器 30fps）。
-        // 只用缓存 tiles 重新渲染，不重新 fetch——避免 v1/v2 被高频拖累刷新。
-        // 需要改变 tile 可见性时插件应发 WM_V3_LAYOUT_CHANGED。
-        WM_V3_REQUEST_REDRAW => {
+        // ---- RenderScheduler 唤醒 ----
+        // 采集线程 / 插件 / Tauri 命令线程通过 scheduler.mark_dirty / mark_layout_dirty
+        // 标记 dirty 后 PostMessage 此 WAKE 信号。monitor 线程收到后 consume dirty，
+        // 根据 RenderReason 决定渲染策略。
+        //
+        // 帧节流原理：
+        //   - redraw_pending：mark_dirty 时 CAS 设 true，只在 false→true 时 PostMessage
+        //   - consume() 时设 pending=false，render 期间的新 dirty 会触发新的 WAKE
+        //   - consume() 返回 None 表示无 dirty（pending 被消费但 dirty 已被上个 consume
+        //     取走），此时跳过 render，避免重复绘制
+        //   - 积压的 WAKE 消息：monitor 线程 render 完后处理下个 WAKE，consume 返回
+        //     None 直接跳过，不会重复 render → 实现帧合并
+        WM_HOST_COMMAND_WAKE => {
             let state = get_state(hwnd);
-            let tiles = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
-            let _ = state.renderer.render(&tiles);
-            LRESULT(0)
-        }
-        // ---- v3 插件 tile 可见性变化 ----
-        // 插件状态变化导致需要出现/消失时发此消息（如剪贴板进入 Browsing、
-        // 音乐播放器开始播放）。触发完整 fetch + layout + reposition。
-        WM_V3_LAYOUT_CHANGED => {
-            let state = get_state(hwnd);
-            let tiles = state.plugins.fetch_tiles();
-            {
-                let mut data_guard = state.monitor_data.lock().unwrap();
-                *data_guard = tiles.clone();
+            if let Some(reason) = scheduler::scheduler().and_then(|s| s.consume()) {
+                match reason {
+                    RenderReason::LayoutChanged => {
+                        // 布局结构变化（tile 增删 / grid 变化 / metric 开关切换）：
+                        // 重新 fetch tiles → 更新 monitor_data → reposition + render
+                        let cells = state.plugins.fetch_tiles();
+                        let fp = data_fingerprint(&cells);
+                        { *state.monitor_data.lock().unwrap() = cells.clone(); }
+                        { *state.last_data_fingerprint.lock().unwrap() = fp; }
+                        reposition_and_render(state, hwnd, &cells, RenderReason::LayoutChanged);
+                    }
+                    _ => {
+                        // tile 内容变化 / 动画帧：
+                        // 用缓存 cells 直接 render（采集线程已更新 monitor_data）
+                        let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
+                        render_only(state, &cells, reason);
+                    }
+                }
             }
-            // 更新指纹，避免下个 WM_NEW_DATA 又重绘一次
-            let fp = data_fingerprint(&tiles);
-            {
-                let mut last = state.last_data_fingerprint.lock().unwrap();
-                *last = fp;
-            }
-            let _ = state.renderer.render(&tiles);
-            let new_cols = taskbar::engine::layout::count_columns(&tiles);
-            let _ = state.geometry.reposition(hwnd, new_cols);
+            // consume 返回 None：dirty 已被上个 WAKE 消费，跳过（帧合并）
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -529,17 +577,17 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
 }
 
 /// 计算数据指纹：用于判断数据是否真的变化，避免无意义重绘。
-/// 指纹 = (tiles.len, 所有文本/对齐哈希, 所有 level 之和, 最后一个 value bits)
+/// 指纹 = (cells.len, 所有文本/对齐哈希, 所有 level 之和, 最后一个 value bits)
 /// v2 插件靠 cells 哈希区分变化；v1 插件靠 label/value/decimals/unit 哈希。
-fn data_fingerprint(tiles: &[Tile]) -> (usize, u64, u64, u64) {
+fn data_fingerprint(cells: &[Tile]) -> (usize, u64, u64, u64) {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
-    let len = tiles.len();
+    let len = cells.len();
     let mut hasher = DefaultHasher::new();
     let mut level_sum: u64 = 0;
     let mut last_val_bits: u64 = 0;
-    for tile in tiles {
-        match &tile.content {
+    for cell in cells {
+        match &cell.content {
             TileContent::V1Text { label, value, decimals, unit, level } => {
                 label.hash(&mut hasher);
                 value.to_bits().hash(&mut hasher);

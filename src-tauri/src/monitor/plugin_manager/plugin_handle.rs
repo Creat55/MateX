@@ -13,7 +13,7 @@
 //
 //  架构：trait PluginHandle 抽象插件行为，PluginHandleV1 / PluginHandleV2
 //  各自实现 trait，PluginManager 持有 Vec<Box<dyn PluginHandle>>。
-//  fetch 直接返回 Tile（渲染引擎的输入），不再经过中间 enum 层。
+//  fetch 直接返回 Cell（渲染引擎的输入），不再经过中间 enum 层。
 //
 //  插件 C ABI 接口（定义在 monitor_plugin_abi）：
 //   plugin_abi_version() -> u32        (1=v1, 2=v2)
@@ -324,8 +324,9 @@ impl PluginHandle for PluginHandleV3 {
         // 插件基于内部稳定状态决定可见性，不会 per-frame 抖动：
         //   - 音乐播放器：有音乐 → true，无音乐/无设备 → false
         //   - 剪贴板：Browsing 模式 → true，其他 → false
-        // 状态变化时插件通过 request_redraw 触发 WM_V3_REQUEST_REDRAW，
+        // 状态变化时插件必须调 request_layout_change 触发 LayoutChanged 命令，
         // 宿主重新 fetch + layout + reposition，窗口宽度自动适应。
+        // 注意：request_redraw 只触发轻量重绘（不 reposition），不能用于可见性变化。
         let visible = unsafe { (self.fetch_fn)(mask) };
         if visible {
             vec![Metric::V3(V3Marker { plugin_id: self.info.id.clone() })]
@@ -683,9 +684,9 @@ pub struct SafeConfigItem {
 //  ---------------------------------------------------------------------
 //  FFI 返回的 MetricValue / MetricValueV2 含裸指针，不能长期持有。
 //  这里转成 owned 的 SafeMetricValue / SafeMetricValueV2，再用 Metric enum
-//  包装，统一交给 Renderable::render 转成 Tile。
+//  包装，统一交给 Renderable::render 转成 Cell。
 //
-//  分层：FFI 裸数据 → Metric（owned 数据）→ Tile（渲染输入）
+//  分层：FFI 裸数据 → Metric（owned 数据）→ Cell（渲染输入）
 //  唯一的版本 match 在 impl Renderable for Metric 里。
 // =====================================================================
 

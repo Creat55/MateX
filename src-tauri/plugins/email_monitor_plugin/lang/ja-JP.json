@@ -1,0 +1,38 @@
+{
+  "name": "メール監視",
+  "description": "IMAP 新着メール通知、主要プロバイダ対応、Webメールを開くホットキー",
+  "config": {
+    "provider": {
+      "label": "メールプロバイダー",
+      "desc": "メールプロバイダーを選択（IMAPサーバーを自動入力）"
+    },
+    "imap_host": {
+      "label": "IMAPサーバー",
+      "desc": "IMAPサーバーアドレス（例: imap.gmail.com）"
+    },
+    "imap_port": {
+      "label": "IMAPポート",
+      "desc": "IMAPポート（SSL通常993）"
+    },
+    "username": {
+      "label": "アカウント",
+      "desc": "メールアドレス（例: user@gmail.com）"
+    },
+    "password": {
+      "label": "パスワード",
+      "desc": "メールパスワードまたはアプリパスワード（DPAPI暗号化）"
+    },
+    "poll_interval": {
+      "label": "ポール間隔(秒)",
+      "desc": "IDLE非対応のポーリング間隔（60-300秒推奨）"
+    },
+    "display_duration": {
+      "label": "表示時間(秒)",
+      "desc": "新着メール通知の表示時間"
+    },
+    "open_webmail_key": {
+      "label": "Webメールを開く",
+      "desc": "対応するWebメールログインページを開くホットキー"
+    }
+  }
+}

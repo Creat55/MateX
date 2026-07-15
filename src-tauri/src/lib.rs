@@ -106,6 +106,9 @@ fn set_metric_enabled(
     plugin_manager.update_order(&state.metrics);
     drop(state);
     save_settings_to_disk(&app)?;
+    // metric 开关变化会改变 cells 数量 → 窗口宽度需调整，立即触发 reposition
+    // （不等 500ms 定时器，避免视觉延迟）
+    crate::monitor::taskbar::engine::scheduler::invalidate_layout();
     Ok(())
 }
 
@@ -234,7 +237,6 @@ fn set_display_state(app: tauri::AppHandle, display_state: State<'_, Mutex<Displ
     p.window_y_offset = new_state.window_y_offset;
     p.cell_width = new_state.cell_width as i32;
     p.cell_gap_x = new_state.cell_gap_x as i32;
-    p.padding = new_state.padding as i32;
     p.position_mode = monitor::taskbar::PositionMode::from_str(&new_state.position_mode);
     monitor::taskbar::set_params(p);
     // 4. 清空位置缓存由 GeometryManager.sync_from_global() 在 WM_DISPLAY_CHANGED 时完成

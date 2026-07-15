@@ -1,0 +1,38 @@
+{
+  "name": "Moniteur d'e-mail",
+  "description": "Notification IMAP de nouveaux e-mails, supporte les principaux fournisseurs, raccourci pour ouvrir le webmail",
+  "config": {
+    "provider": {
+      "label": "Fournisseur e-mail",
+      "desc": "Sélectionner le fournisseur (remplit automatiquement le serveur IMAP)"
+    },
+    "imap_host": {
+      "label": "Serveur IMAP",
+      "desc": "Adresse du serveur IMAP (ex: imap.gmail.com)"
+    },
+    "imap_port": {
+      "label": "Port IMAP",
+      "desc": "Port IMAP (SSL généralement 993)"
+    },
+    "username": {
+      "label": "Compte",
+      "desc": "Adresse e-mail (ex: user@gmail.com)"
+    },
+    "password": {
+      "label": "Mot de passe",
+      "desc": "Mot de passe e-mail ou mot de passe d'application (chiffré DPAPI)"
+    },
+    "poll_interval": {
+      "label": "Intervalle de poll (s)",
+      "desc": "Intervalle pour les fournisseurs sans IDLE (60-300s recommandé)"
+    },
+    "display_duration": {
+      "label": "Durée d'affichage (s)",
+      "desc": "Durée d'affichage de la notification de nouveau mail"
+    },
+    "open_webmail_key": {
+      "label": "Ouvrir webmail",
+      "desc": "Raccourci pour ouvrir la page de connexion webmail"
+    }
+  }
+}

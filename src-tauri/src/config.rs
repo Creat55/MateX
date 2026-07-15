@@ -43,8 +43,6 @@ pub struct DisplayState {
     pub cell_height: u32,
     pub cell_gap_x: u32,
     pub cell_gap_y: u32,
-    /// 窗口左右内边距（左右对称，单个值）
-    pub padding: u32,
 
     /// 任务栏定位模式：
     ///   ""      → 未初始化（首次启动时自动检测并写入 "icons" 或 "tray"）
@@ -80,7 +78,6 @@ impl Default for DisplayState {
             cell_height: 18,
             cell_gap_x: 4,
             cell_gap_y: 2,
-            padding: 2,
             position_mode: String::new(),
         }
     }
