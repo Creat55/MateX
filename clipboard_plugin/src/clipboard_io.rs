@@ -21,7 +21,13 @@ pub const CF_DIBV5: u32 = 17;
 /// 读取系统剪贴板的最佳内容。
 ///
 /// 不依赖宿主传入的单一 format，而是主动打开剪贴板枚举所有可用格式，
-/// 按优先级选取：图片 > 文件 > 文本（含 HTML/RTF）。
+/// 按优先级选取：文本（含 HTML/RTF）> 文件 > 图片。
+///
+/// 为什么文本优先于图片？
+///   Excel / Word / 浏览器等富文本应用复制时，会同时放入「文本 + HTML/RTF + DIB 截图」，
+///   其中 DIB 只是内容的视觉快照（供不支持富文本的目标使用），真正承载信息的是文本。
+///   若优先读 DIB，Excel 单元格会被误识别为图片。
+///   纯截屏工具（Win+Shift+S）只放 DIB 不放文本，仍能正确识别为图片。
 pub fn read_clipboard_best() -> Option<ClipContent> {
     #[cfg(windows)]
     {
@@ -63,17 +69,17 @@ pub fn read_clipboard_best() -> Option<ClipContent> {
                 fmt = EnumClipboardFormats(fmt);
             }
 
-            // 按优先级读取（图片 > 文件 > 文本）
-            let result = if has_dibv5 {
-                read_dib(CF_DIBV5)
-            } else if has_dib {
-                read_dib(CF_DIB)
-            } else if has_hdrop {
-                read_files()
-            } else if has_text {
+            // 按优先级读取（文本 > 文件 > 图片）
+            let result = if has_text {
                 let html = html_format_id.and_then(|id| read_registered_format(id));
                 let rtf = rtf_format_id.and_then(|id| read_registered_format(id));
                 read_text(html, rtf)
+            } else if has_hdrop {
+                read_files()
+            } else if has_dibv5 {
+                read_dib(CF_DIBV5)
+            } else if has_dib {
+                read_dib(CF_DIB)
             } else {
                 None
             };

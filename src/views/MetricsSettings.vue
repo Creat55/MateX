@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onMounted, computed, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import {
   NCard,
   NCheckbox,
@@ -15,6 +16,7 @@ import { listen } from '@tauri-apps/api/event'
 import { useMetricStore } from '@/stores/metric'
 import type { SafePluginInfo } from '@/api'
 
+const { t } = useI18n()
 const store = useMetricStore()
 const message = useMessage()
 const loadErrors = ref<string[]>([])
@@ -25,8 +27,8 @@ const dirty = computed(() => store.isDirty())
 function inputTags(plugin: SafePluginInfo): string[] {
   if (plugin.abi_version !== 3 || plugin.input_mask === 0) return []
   const tags: string[] = []
-  if (plugin.input_mask & 1) tags.push('键盘钩子')
-  if (plugin.input_mask & 2) tags.push('剪贴板')
+  if (plugin.input_mask & 1) tags.push(t('tags.keyboard_hook'))
+  if (plugin.input_mask & 2) tags.push(t('tags.clipboard'))
   return tags
 }
 
@@ -35,7 +37,7 @@ const orderedEnabledKeys = computed(() => store.orderPending)
 
 onMounted(() => {
   store.load().catch((e) => {
-    message.error(`加载插件失败：${e}`)
+    message.error(t('toast.plugin_load_failed', [e]))
   })
   // 监听后端插件加载错误（dll 找到了但加载失败，如依赖缺失）
   listen<string[]>('plugin-load-error', (event) => {
@@ -52,15 +54,15 @@ function handleToggle(pluginId: string, metricId: string, value: boolean) {
 async function handleSave() {
   try {
     await store.save()
-    message.success('已保存')
+    message.success(t('toast.saved'))
   } catch (e) {
-    message.error(`保存失败：${e}`)
+    message.error(t('toast.save_failed', [e]))
   }
 }
 
 function handleReset() {
   store.reset()
-  message.info('已撤销修改')
+  message.info(t('toast.undone'))
 }
 
 function handleMoveUp(key: string) {
@@ -77,9 +79,9 @@ function handleMoveDown(key: string) {
     <!-- 顶部标题 + 操作区 -->
     <div class="flex-between mb-4">
       <div>
-        <h2 class="text-xl font-medium m-0">指标开关</h2>
+        <h2 class="text-xl font-medium m-0">{{ t('metrics.title') }}</h2>
         <p class="text-sm text-[var(--n-text-color-3)] mt-1 mb-0">
-          勾选要显示在任务栏上的监控指标
+          {{ t('metrics.subtitle') }}
         </p>
       </div>
       <NSpace>
@@ -87,7 +89,7 @@ function handleMoveDown(key: string) {
           :disabled="!dirty || store.saving"
           @click="handleReset"
         >
-          撤销
+          {{ t('common.undo') }}
         </NButton>
         <NButton
           type="primary"
@@ -95,7 +97,7 @@ function handleMoveDown(key: string) {
           :disabled="!dirty"
           @click="handleSave"
         >
-          保存
+          {{ t('common.save') }}
         </NButton>
       </NSpace>
     </div>
@@ -108,14 +110,14 @@ function handleMoveDown(key: string) {
           v-if="loadErrors.length > 0"
           type="error"
           class="mb-4"
-          title="部分插件加载失败"
+          :title="t('metrics.partial_failed')"
         >
           <div v-for="(err, i) in loadErrors" :key="i" class="text-sm">{{ err }}</div>
         </NAlert>
 
         <NEmpty
           v-if="!store.loading && store.plugins.length === 0"
-          description="未发现任何插件"
+          :description="t('metrics.no_plugins')"
           class="py-20"
         />
 
@@ -130,19 +132,19 @@ function handleMoveDown(key: string) {
             <template #header-extra>
               <NSpace size="small" align="center">
                 <NTag
-                  v-for="t in inputTags(plugin)"
-                  :key="t"
+                  v-for="tag in inputTags(plugin)"
+                  :key="tag"
                   size="small"
                   :bordered="false"
                   type="warning"
                 >
-                  {{ t }}
+                  {{ tag }}
                 </NTag>
                 <NTag size="small" :bordered="false" type="info">
                   v{{ plugin.version }}
                 </NTag>
                 <span class="text-xs text-[var(--n-text-color-3)]">
-                  by {{ plugin.author }}
+                  {{ t('metrics.by_author', [plugin.author]) }}
                 </span>
               </NSpace>
             </template>
@@ -181,16 +183,16 @@ function handleMoveDown(key: string) {
         <!-- 显示顺序排序区 -->
         <NCard
           v-if="!store.loading && store.plugins.length > 0"
-          title="显示顺序"
+          :title="t('metrics.display_order')"
           size="small"
           class="card-shadow mt-4"
         >
           <p class="text-sm text-[var(--n-text-color-3)] mt-0 mb-3">
-            调整已启用指标在任务栏上的左右排列顺序（仅影响渲染顺序）
+            {{ t('metrics.order_desc') }}
           </p>
           <NEmpty
             v-if="orderedEnabledKeys.length === 0"
-            description="尚未勾选任何指标"
+            :description="t('metrics.no_selection')"
             size="small"
             class="py-8"
           />

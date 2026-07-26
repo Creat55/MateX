@@ -1,17 +1,24 @@
+use std::sync::atomic::Ordering;
+
 use tauri::{AppHandle, Emitter, Manager};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
-use crate::PetBounds;
+use crate::monitor::taskbar::is_fullscreen_active;
+use crate::{PetBounds, PetUserVisible};
 // VK_LBUTTON = 0x01（左鼠标键），windows 0.57 中是 VIRTUAL_KEY 结构体，
 // 这里直接用裸 i32 值传给 GetAsyncKeyState 更简洁。
 const VK_LBUTTON: i32 = 0x01;
 
-/// 启动桌宠穿透巡逻后台线程
+/// 启动桌面伴侣穿透巡逻后台线程
+///
+/// 同时承担全屏隐藏职责：与 monitor 一致，前台应用全屏时隐藏桌面伴侣，
+/// 退出全屏后自动恢复。实际可见性 = 用户期望可见性（托盘开/关） && !全屏。
 pub fn spawn_pet_patrol(app_handle: AppHandle) {
     let mut currently_ignoring = false; // 当前是否已开启穿透
+    let mut currently_visible = true; // pet 窗口当前实际可见性（tauri.conf.json visible:true）
     loop {
         std::thread::sleep(std::time::Duration::from_millis(30));
 
@@ -27,6 +34,26 @@ pub fn spawn_pet_patrol(app_handle: AppHandle) {
         };
         let hwnd = HWND(hwnd_raw.0 as isize);
 
+        // 用户期望可见性（托盘开/关）+ 全屏检测：实际可见 = user_visible && !fullscreen。
+        // 复用 monitor 的 is_fullscreen_active，与任务栏窗口行为一致。
+        let user_visible = app_handle
+            .try_state::<PetUserVisible>()
+            .map(|v| v.0.load(Ordering::Relaxed))
+            .unwrap_or(true);
+        let should_show = user_visible && !is_fullscreen_active(hwnd);
+        if should_show != currently_visible {
+            if should_show {
+                let _ = pet_window.show();
+            } else {
+                let _ = pet_window.hide();
+            }
+            currently_visible = should_show;
+        }
+        // 隐藏状态下跳过穿透逻辑（节省 CPU，避免隐藏时还在切换穿透）
+        if !currently_visible {
+            continue;
+        }
+
         // 1. Win32 获取鼠标屏幕坐标（物理像素，全局）
         let mut screen_pt = POINT::default();
         let cursor_ok = unsafe { GetCursorPos(&mut screen_pt) }.is_ok();
@@ -38,7 +65,7 @@ pub fn spawn_pet_patrol(app_handle: AppHandle) {
         let mut client_pt = screen_pt;
         let _ = unsafe { ScreenToClient(hwnd, &mut client_pt) };
 
-        // 3. 读取前端上报的桌宠矩形（逻辑像素）+ scale_factor + 拖拽标志
+        // 3. 读取前端上报的桌面伴侣矩形（逻辑像素）+ scale_factor + 拖拽标志
         let pet_state = {
             let b = app_handle.state::<PetBounds>();
             let guard = b.0.lock().unwrap();
@@ -80,17 +107,17 @@ pub fn spawn_pet_patrol(app_handle: AppHandle) {
             continue;
         }
 
-        // 4. AABB 碰撞检测（鼠标客户区物理坐标 vs 桌宠物理矩形）
+        // 4. AABB 碰撞检测（鼠标客户区物理坐标 vs 桌面伴侣物理矩形）
         let in_bounds =
             client_pt.x >= px as i32 && client_pt.x <= (px + pw) as i32 && client_pt.y >= py as i32 && client_pt.y <= (py + ph) as i32;
 
         // 5. 状态翻转（去重，避免重复调 API）
         if in_bounds && currently_ignoring {
-            // 进入桌宠：关闭穿透，接收点击
+            // 进入桌面伴侣：关闭穿透，接收点击
             let _ = pet_window.set_ignore_cursor_events(false);
             currently_ignoring = false;
         } else if !in_bounds && !currently_ignoring {
-            // 离开桌宠：开启穿透
+            // 离开桌面伴侣：开启穿透
             let _ = pet_window.set_ignore_cursor_events(true);
             currently_ignoring = true;
         }

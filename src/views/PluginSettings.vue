@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
 import {
   NCard,
   NInput,
@@ -21,6 +22,7 @@ import { usePluginConfigStore } from '@/stores/pluginConfig'
 import { getPluginAlignments, setPluginAlignment } from '@/api'
 import type { SafeConfigItem, SafePluginInfo } from '@/api'
 
+const { t } = useI18n()
 const store = usePluginConfigStore()
 const message = useMessage()
 
@@ -28,8 +30,8 @@ const message = useMessage()
 function inputTags(plugin: SafePluginInfo): string[] {
   if (plugin.abi_version !== 3 || plugin.input_mask === 0) return []
   const tags: string[] = []
-  if (plugin.input_mask & 1) tags.push('键盘钩子')
-  if (plugin.input_mask & 2) tags.push('剪贴板')
+  if (plugin.input_mask & 1) tags.push(t('tags.keyboard_hook'))
+  if (plugin.input_mask & 2) tags.push(t('tags.clipboard'))
   return tags
 }
 
@@ -44,7 +46,7 @@ async function loadAlignments() {
     savedAlignments.value = await getPluginAlignments()
     for (const k of Object.keys(alignDrafts)) delete alignDrafts[k]
   } catch (e) {
-    message.error(`加载对齐配置失败：${e}`)
+    message.error(t('toast.align_load_failed', [e]))
   }
 }
 
@@ -88,7 +90,7 @@ function selectOptions(item: SafeConfigItem) {
 // ==================== 目录选择器 ====================
 
 async function pickDirectory(pluginId: string, key: string) {
-  const selected = await open({ directory: true, multiple: false, title: '选择目录' })
+  const selected = await open({ directory: true, multiple: false, title: t('plugins.select_dir') })
   if (typeof selected === 'string') {
     setDraft(pluginId, key, selected)
   }
@@ -205,10 +207,10 @@ async function saveAll() {
   if (alignTasks.length === 0 && cfgTasks.length === 0) return
 
   const alignResults = await Promise.all(
-    alignTasks.map((t) => setPluginAlignment(t.pluginId, t.align).then(() => true).catch(() => false)),
+    alignTasks.map((task) => setPluginAlignment(task.pluginId, task.align).then(() => true).catch(() => false)),
   )
   const cfgResults = await Promise.all(
-    cfgTasks.map((t) => store.setValue(t.pluginId, t.key, t.value)),
+    cfgTasks.map((task) => store.setValue(task.pluginId, task.key, task.value)),
   )
 
   const success = alignResults.filter((r) => r).length + cfgResults.filter((r) => r).length
@@ -222,17 +224,17 @@ async function saveAll() {
   }
 
   if (fail === 0) {
-    message.success(`已保存 ${success} 项`)
+    message.success(t('toast.plugins_saved', [success]))
   } else if (success === 0) {
-    message.error(`保存失败 ${fail} 项`)
+    message.error(t('toast.plugins_save_failed', [fail]))
   } else {
-    message.warning(`保存 ${success} 项，失败 ${fail} 项`)
+    message.warning(t('toast.plugins_partial', [success, fail]))
   }
 }
 
 onMounted(() => {
   store.load().catch((e) => {
-    message.error(`加载失败：${e}`)
+    message.error(t('toast.load_failed', [e]))
   })
   loadAlignments()
 })
@@ -243,15 +245,15 @@ onMounted(() => {
     <!-- 顶部标题 + 操作区（与指标开关/窗口调整页一致） -->
     <div class="flex-between mb-4">
       <div>
-        <h2 class="text-xl font-medium m-0">插件配置</h2>
+        <h2 class="text-xl font-medium m-0">{{ t('plugins.title') }}</h2>
         <p class="text-sm text-[var(--n-text-color-3)] mt-1 mb-0">
-          配置 v2/v3 ABI 插件的自定义配置项
+          {{ t('plugins.subtitle') }}
         </p>
       </div>
       <NSpace>
-        <NButton :disabled="!dirty || store.saving" @click="handleReset">撤销</NButton>
+        <NButton :disabled="!dirty || store.saving" @click="handleReset">{{ t('common.undo') }}</NButton>
         <NButton type="primary" :loading="store.saving" :disabled="!dirty" @click="saveAll">
-          保存{{ dirtyCount > 0 ? ` (${dirtyCount})` : '' }}
+          {{ t('common.save') }}{{ dirtyCount > 0 ? ` (${dirtyCount})` : '' }}
         </NButton>
       </NSpace>
     </div>
@@ -259,13 +261,13 @@ onMounted(() => {
     <!-- 内容区 -->
     <div class="flex-1 overflow-auto pr-1">
       <NSpin :show="store.loading">
-        <NEmpty v-if="!store.loading && store.plugins.length === 0" description="暂无支持配置的插件" class="py-16" />
+        <NEmpty v-if="!store.loading && store.plugins.length === 0" :description="t('plugins.no_configurable')" class="py-16" />
         <div v-else class="flex flex-col gap-4">
           <NCard v-for="p in store.plugins" :key="p.id" size="small" class="card-shadow">
             <template #header>
               <span class="text-base font-medium">{{ p.name }}</span>
-              <NTag v-for="t in inputTags(p)" :key="t" size="small" :bordered="false" type="warning" round class="ml-2">
-                {{ t }}
+              <NTag v-for="tag in inputTags(p)" :key="tag" size="small" :bordered="false" type="warning" round class="ml-2">
+                {{ tag }}
               </NTag>
               <NTag size="small" :bordered="false" type="info" round class="ml-2">
                 v{{ p.version }}
@@ -281,19 +283,19 @@ onMounted(() => {
             <div v-if="p.abi_version === 2" class="cfg-row">
               <div class="cfg-head">
                 <div class="cfg-label">
-                  文字对齐
-                  <span v-if="isAlignDirty(p.id)" class="dirty-dot" title="未保存" />
+                  {{ t('plugins.text_align') }}
+                  <span v-if="isAlignDirty(p.id)" class="dirty-dot" :title="t('plugins.unsaved')" />
                 </div>
                 <div class="cfg-ctrl">
                   <NRadioGroup :value="getAlignDraft(p.id)" size="small" @update:value="(v: string) => setAlignDraft(p.id, v)">
-                    <NRadioButton value="left">左对齐</NRadioButton>
-                    <NRadioButton value="center">居中</NRadioButton>
-                    <NRadioButton value="right">右对齐</NRadioButton>
+                    <NRadioButton value="left">{{ t('plugins.align_left') }}</NRadioButton>
+                    <NRadioButton value="center">{{ t('plugins.align_center') }}</NRadioButton>
+                    <NRadioButton value="right">{{ t('plugins.align_right') }}</NRadioButton>
                   </NRadioGroup>
                 </div>
               </div>
               <NText depth="3" class="cfg-desc">
-                单元格内文字的对齐方式（默认居中，超出 96px 自动隐藏）
+                {{ t('plugins.align_desc') }}
               </NText>
             </div>
 
@@ -301,7 +303,7 @@ onMounted(() => {
               <div class="cfg-head">
                 <div class="cfg-label">
                   {{ item.label }}
-                  <span v-if="store.isDirty(p.id, item.key, getDraft(p.id, item))" class="dirty-dot" title="未保存" />
+                  <span v-if="store.isDirty(p.id, item.key, getDraft(p.id, item))" class="dirty-dot" :title="t('plugins.unsaved')" />
                 </div>
                 <div class="cfg-ctrl">
                   <!-- kind=0 文本 -->
@@ -312,16 +314,16 @@ onMounted(() => {
                   <NSelect v-else-if="item.kind === 2" :value="getDraft(p.id, item)" :options="selectOptions(item)" size="small" :disabled="store.saving" @update:value="(v: string) => setDraft(p.id, item.key, v)" />
                   <!-- kind=3 目录选择器 -->
                   <div v-else-if="item.kind === 3" class="dir-picker">
-                    <NInput :value="getDraft(p.id, item)" size="small" :placeholder="item.default_value || '点击右侧按钮选择目录'" :disabled="store.saving" readonly class="dir-input" @update:value="(v: string) => setDraft(p.id, item.key, v)" />
+                    <NInput :value="getDraft(p.id, item)" size="small" :placeholder="item.default_value || t('plugins.dir_placeholder')" :disabled="store.saving" readonly class="dir-input" @update:value="(v: string) => setDraft(p.id, item.key, v)" />
                     <NButton size="small" :disabled="store.saving" @click="pickDirectory(p.id, item.key)">
                       <span class="i-ion-folder-open-outline text-base align-middle" />
                     </NButton>
                   </div>
                   <!-- kind=4 快捷键录入器 -->
                   <div v-else-if="item.kind === 4" class="hotkey-recorder">
-                    <NInput :value="isRecording(p.id, item.key) ? '按下快捷键…' : getDraft(p.id, item)" size="small" :disabled="store.saving" readonly :class="{ recording: isRecording(p.id, item.key) }" @click="startRecording(p.id, item.key)" />
+                    <NInput :value="isRecording(p.id, item.key) ? t('plugins.hotkey_placeholder') : getDraft(p.id, item)" size="small" :disabled="store.saving" readonly :class="{ recording: isRecording(p.id, item.key) }" @click="startRecording(p.id, item.key)" />
                     <NButton v-if="isRecording(p.id, item.key)" size="small" @click="stopRecording">
-                      取消
+                      {{ t('common.cancel') }}
                     </NButton>
                   </div>
                   <!-- kind=5 复选框 -->
@@ -335,7 +337,7 @@ onMounted(() => {
 
             <!-- 该插件没有配置项时的兜底 -->
             <NText v-if="p.config_items.length === 0" depth="3" class="text-xs">
-              此插件未声明任何配置项
+              {{ t('plugins.no_configs') }}
             </NText>
           </NCard>
         </div>

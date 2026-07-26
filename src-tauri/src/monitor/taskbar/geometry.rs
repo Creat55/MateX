@@ -183,18 +183,22 @@ pub fn current_params() -> TaskbarParams {
 pub struct GeometryManager {
     dpi: DpiScale,
     last_rect: Option<RECT>,
+    /// 上次 reposition 用的列数。WAKE Dirty 分支据此检测列数变化，
+    /// 升级为 reposition（防止插件误调 request_redraw 而非 request_layout_change）。
+    last_column_count: Option<usize>,
     params: TaskbarParams,
 }
 
 impl GeometryManager {
     pub fn new(params: TaskbarParams) -> Self {
-        Self { dpi: DpiScale(1.0), last_rect: None, params }
+        Self { dpi: DpiScale(1.0), last_rect: None, last_column_count: None, params }
     }
 
     /// 从全局 CONFIG 读取最新配置并更新实例（清缓存）。
     pub fn sync_from_global(&mut self) {
         self.params = current_params();
         self.last_rect = None;
+        self.last_column_count = None;
     }
 
     /// 更新 DPI 缓存（reposition / create_window 入口调用）。
@@ -213,6 +217,18 @@ impl GeometryManager {
     /// 清空 last_rect 缓存，强制下次 reposition 调 SetWindowPos。
     pub fn invalidate_cache(&mut self) {
         self.last_rect = None;
+        self.last_column_count = None;
+    }
+
+    /// 返回上次 reposition 的列数。WAKE Dirty 分支用此判断列数是否变化。
+    pub fn last_column_count(&self) -> Option<usize> {
+        self.last_column_count
+    }
+
+    /// 返回上次 reposition 的窗口位置 (left, top)。
+    /// Compositor.present 需要此位置传给 UpdateLayeredWindow 的 pptDst。
+    pub fn last_position(&self) -> Option<(i32, i32)> {
+        self.last_rect.map(|r| (r.left, r.top))
     }
 
     /// 按列数动态计算窗口宽度（物理像素，已含 DPI 缩放）。
@@ -257,7 +273,14 @@ impl GeometryManager {
     /// 重新定位窗口（500ms 定时器 / 系统事件触发）。
     ///
     /// 全屏检测 → 隐藏；否则算目标 rect，与缓存比对，变化才 SetWindowPos。
-    /// Z 序乱了（但位置没变）也修复。
+    /// 位置没变时不调 SetWindowPos，避免 DWM 重新合成导致闪烁。
+    ///
+    /// Z 序策略：
+    ///   monitor 创建时已带 WS_EX_TOPMOST（见 monitor/mod.rs 的 CreateWindowExW），
+    ///   与系统任务栏同在 TOPMOST 层。但 TranslucentTb/Win11 任务栏在切换窗口时
+    ///   会主动 SetWindowPos 提升自己到 TOPMOST 顶部，导致 monitor 被盖住。
+    ///   仅在 Z 序被破坏（上方有窗口）时才调 SetWindowPos(HWND_TOP) 修复，
+    ///   避免每 500ms 盲目调用触发 DWM 重绘导致闪烁。
     ///
     /// 返回值：Some((w, h)) = 窗口尺寸有变化，调用方必须调 renderer.resize 重建 DIB，
     /// 否则 present() 中 UpdateLayeredWindow(psize=旧DIB尺寸) 会把窗口尺寸改回去。
@@ -266,37 +289,58 @@ impl GeometryManager {
         if is_fullscreen_active(hwnd) {
             let _ = ShowWindow(hwnd, SW_HIDE);
             self.last_rect = None;
+            self.last_column_count = None;
             return None;
         }
 
         let (x, y, w, h) = self.compute_monitor_rect(column_count);
+        self.last_column_count = Some(column_count);
         let new_rect = RECT { left: x, top: y, right: x + w, bottom: y + h };
 
+        // ★ 位置迟滞：rect 变化小于阈值时不触发 reposition。
+        // 原因：任务栏图标区（MSTaskSwWClass）的 rect 会在窗口增删时抖动
+        // （例如 Tauri 主窗口打开/关闭、Ctrl+D 显示桌面时多个窗口在任务栏增删），
+        // 导致 monitor 位置反复横跳 → 视觉闪烁。
+        // 阈值 8px：吸收图标区微小抖动，同时不影响用户切换 PositionMode 时的明显位移。
+        const POSITION_HYSTERESIS: i32 = 8;
         let need_update = match self.last_rect {
-            Some(old) => old != new_rect,
+            Some(old) => {
+                let dx = (old.left - new_rect.left).abs();
+                let dy = (old.top - new_rect.top).abs();
+                let dw = (old.right - old.left - (new_rect.right - new_rect.left)).abs();
+                let dh = (old.bottom - old.top - (new_rect.bottom - new_rect.top)).abs();
+                dx > POSITION_HYSTERESIS || dy > POSITION_HYSTERESIS
+                    || dw > POSITION_HYSTERESIS || dh > POSITION_HYSTERESIS
+            }
             None => true,
         };
+
         if need_update {
             self.last_rect = Some(new_rect);
-        }
-
-        if !need_update {
-            if is_zorder_correct(hwnd) {
-                return None;
+            // HWND_TOP：同层内排到顶部。窗口已是 TOPMOST（创建时设置），
+            // 不需要 HWND_TOPMOST 强制提升，避免与 Explorer 竞争。
+            let _ = SetWindowPos(hwnd, HWND_TOP, x, y, w, h, SWP_NOACTIVATE);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            Some((w as u32, h as u32))
+        } else {
+            // rect 没变：检查 Z 序是否被破坏（上方有窗口）。
+            // monitor 带 WS_EX_TOPMOST，正常在 TOPMOST 层顶部（无前驱窗口）。
+            // TranslucentTb/Win11 任务栏切换窗口时会主动提升自己，导致 monitor 被盖住。
+            // 仅在 Z 序被破坏时才调 SetWindowPos 修复，避免盲目调用导致闪烁。
+            let need_z_fix = unsafe {
+                let prev = GetWindow(hwnd, GW_HWNDPREV);
+                prev.0 != 0
+            };
+            if need_z_fix {
+                let _ = SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
             }
-            let after = compute_taskbar_insert_after();
-            let _ = SetWindowPos(hwnd, after, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
-            return None;
+            None
         }
-
-        let after = compute_taskbar_insert_after();
-        let _ = SetWindowPos(hwnd, after, x, y, w, h, SWP_NOACTIVATE);
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        Some((w as u32, h as u32))
     }
 
     /// 创建窗口时计算初始位置（不持有 last_rect，不调 SetWindowPos）。
     pub fn initial_rect(&mut self, column_count: usize) -> (i32, i32, i32, i32) {
+        self.last_column_count = Some(column_count);
         self.compute_monitor_rect(column_count)
     }
 }
@@ -371,31 +415,19 @@ fn compute_position(sp: &ScaledParams, dpi: DpiScale, taskbar_hwnd: HWND, taskba
 // ---------------------------------------------------------------------
 //  Z 序管理
 //  ---------------------------------------------------------------------
-
-fn is_zorder_correct(hwnd: HWND) -> bool {
-    unsafe {
-        let taskbar = FindWindowW(w!("Shell_TrayWnd"), None);
-        if taskbar.0 == 0 {
-            return true;
-        }
-        GetWindow(hwnd, GW_HWNDNEXT) == taskbar
-    }
-}
-
-fn compute_taskbar_insert_after() -> HWND {
-    unsafe {
-        let taskbar = FindWindowW(w!("Shell_TrayWnd"), None);
-        if taskbar.0 == 0 {
-            return HWND_TOP;
-        }
-        let prev = GetWindow(taskbar, GW_HWNDPREV);
-        if prev.0 == 0 {
-            HWND_TOP
-        } else {
-            prev
-        }
-    }
-}
+//  monitor 创建时带 WS_EX_TOPMOST（见 monitor/mod.rs 的 CreateWindowExW），
+//  与系统任务栏（也是 TOPMOST）同在 TOPMOST 层。
+//
+//  reposition 的 Z 序修复策略（避免闪烁）：
+//   1. 位置/尺寸变化时：SetWindowPos(HWND_TOP, x, y, w, h) 顺带修复 Z 序
+//   2. 位置没变时：用 GetWindow(GW_HWNDPREV) 检测上方是否有窗口
+//      - 无前驱（monitor 在顶部）：不调 SetWindowPos，避免 DWM 重绘闪烁
+//      - 有前驱（Z 序被破坏）：调 SetWindowPos(HWND_TOP, SWP_NOMOVE|SWP_NOSIZE) 修复
+//   这样正常情况下不触发 DWM 重绘，仅在 TranslucentTb/任务栏提升自己后才修复。
+//
+//  不在 WM_FOREGROUND_CHANGED 里动 Z 序（高频事件，会与 Explorer 竞争
+//  导致 DWM 把 layered window 标记为 inactive）。
+//  ---------------------------------------------------------------------
 
 // ---------------------------------------------------------------------
 //  全屏检测（多显示器安全）
@@ -406,6 +438,13 @@ fn compute_taskbar_insert_after() -> HWND {
 /// 多显示器场景：副屏全屏游戏不应导致主屏的 monitor 窗口被隐藏。
 /// 用 MonitorFromWindow 分别取前台窗口和 monitor 窗口所在显示器，
 /// 仅当两者在同一显示器且前台盖满该屏幕时才判定为全屏。
+///
+/// 排除项（不视为全屏应用）：
+///   1. class name 为 Progman / WorkerW / Shell_TrayWnd（桌面 / 任务栏）
+///   2. 前台窗口所属进程为 explorer.exe（显示桌面 / 文件资源管理器等）
+///      ★ 关键：Win+D / Ctrl+D 显示桌面时，系统会发多次 EVENT_SYSTEM_FOREGROUND，
+///      第一次的过渡窗口可能不是 Progman/WorkerW，但它的 rect 盖满屏幕会导致误判。
+///      通过进程名检查彻底排除 explorer 的所有窗口。
 pub fn is_fullscreen_active(monitor_hwnd: HWND) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
@@ -413,7 +452,7 @@ pub fn is_fullscreen_active(monitor_hwnd: HWND) -> bool {
             return false;
         }
 
-        // 排除桌面和任务栏
+        // 1. 排除桌面和任务栏（class name 检查）
         let mut class_name = [0u16; 64];
         let len = GetClassNameW(fg, &mut class_name);
         if len > 0 {
@@ -421,6 +460,13 @@ pub fn is_fullscreen_active(monitor_hwnd: HWND) -> bool {
             if name == "Progman" || name == "WorkerW" || name == "Shell_TrayWnd" {
                 return false;
             }
+        }
+
+        // 2. 排除 explorer.exe 进程的所有窗口
+        //    Win+D 显示桌面时，过渡窗口可能是 explorer 的其他窗口（非 Progman/WorkerW），
+        //    但 rect 盖满屏幕会导致误判。通过进程名彻底排除。
+        if is_explorer_process(fg) {
+            return false;
         }
 
         let mut fg_rect = RECT::default();
@@ -448,6 +494,46 @@ pub fn is_fullscreen_active(monitor_hwnd: HWND) -> bool {
         } else {
             false
         }
+    }
+}
+
+/// 检查窗口所属进程是否为 explorer.exe。
+///
+/// 用于 is_fullscreen_active：排除 explorer 的所有窗口（显示桌面 / 文件资源管理器等），
+/// 避免 Win+D 显示桌面时的过渡窗口被误判为全屏应用。
+///
+/// 实现：GetWindowThreadProcessId → OpenProcess → QueryFullProcessImageNameW
+/// 比较 exe 路径结尾是否为 "explorer.exe"（不区分大小写）。
+fn is_explorer_process(hwnd: HWND) -> bool {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    unsafe {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+
+        let handle = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => h,
+            Err(_) => return false,
+        };
+
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, PROCESS_NAME_FORMAT(0), PWSTR(buf.as_mut_ptr()), &mut len);
+        let _ = CloseHandle(handle);
+
+        if ok.is_err() || len == 0 {
+            return false;
+        }
+
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        path.to_ascii_lowercase().ends_with("explorer.exe")
     }
 }
 

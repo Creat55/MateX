@@ -25,15 +25,15 @@ mod player;
 
 use std::ffi::{CStr, CString, c_char};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::cell::RefCell;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use monitor_plugin_abi::v3::{
-    HostApiV3, HostRenderApi, HostTarget, INPUT_KEYBOARD, KeyEvent, MOD_ALT, MOD_CTRL, MOD_SHIFT,
-    MOD_WIN, PluginInfoV3, TEXT_ALIGN_LEFT, TEXT_ALIGN_RIGHT,
+    DisplayMode, HostApiV3, HostRenderApi, HostTarget, INPUT_KEYBOARD, KeyEvent, MOD_ALT, MOD_CTRL,
+    MOD_SHIFT, MOD_WIN, PluginInfoV3, TEXT_ALIGN_LEFT, TEXT_ALIGN_RIGHT,
 };
 use monitor_plugin_abi::{
     ABI_VERSION_V3, CONFIG_KIND_CHECKBOX, CONFIG_KIND_DIRECTORY, CONFIG_KIND_HOTKEY,
@@ -64,11 +64,8 @@ const FPS_30_INTERVAL: Duration = Duration::from_millis(33);
 const IDLE_INTERVAL: Duration = Duration::from_millis(200);
 
 // 示波器渲染采样点数 & 频谱柱数
-pub const WAVE_POINTS: usize = 64;
+pub const WAVE_POINTS: usize = 32;
 pub const SPECTRUM_BARS: usize = 32;
-
-// 音量调节步长
-const VOLUME_STEP: f32 = 0.1;
 
 // =====================================================================
 //  静态元数据
@@ -90,86 +87,70 @@ static OSC_OPTIONS: OscOptions = OscOptions {
     ],
 };
 
-static CONFIG_ITEMS: [ConfigItem; 9] = [
+static CONFIG_ITEMS: [ConfigItem; 7] = [
     ConfigItem {
         key: c"music_dir".as_ptr(),
-        label: c"音乐目录".as_ptr(),
+        label: c"config.music_dir.label".as_ptr(),
         kind: CONFIG_KIND_DIRECTORY,
         default_value: c"".as_ptr(),
         options: std::ptr::null(),
-        description: c"扫描此目录下的音频文件（mp3/wav/flac/ogg）".as_ptr(),
+        description: c"config.music_dir.description".as_ptr(),
     },
     ConfigItem {
         key: c"include_subdirectories".as_ptr(),
-        label: c"包含子目录".as_ptr(),
+        label: c"config.include_subdirectories.label".as_ptr(),
         kind: CONFIG_KIND_CHECKBOX,
         default_value: c"0".as_ptr(),
         options: std::ptr::null(),
-        description: c"勾选后递归扫描子目录下的音频文件".as_ptr(),
+        description: c"config.include_subdirectories.description".as_ptr(),
     },
     ConfigItem {
         key: c"shuffle_play".as_ptr(),
-        label: c"随机播放".as_ptr(),
+        label: c"config.shuffle_play.label".as_ptr(),
         kind: CONFIG_KIND_CHECKBOX,
         default_value: c"1".as_ptr(),
         options: std::ptr::null(),
-        description: c"勾选后下一首随机选择，否则按列表顺序播放".as_ptr(),
+        description: c"config.shuffle_play.description".as_ptr(),
     },
     ConfigItem {
         key: c"play_pause_key".as_ptr(),
-        label: c"播放/暂停".as_ptr(),
+        label: c"config.play_pause_key.label".as_ptr(),
         kind: CONFIG_KIND_HOTKEY,
         default_value: c"Ctrl+Shift+P".as_ptr(),
         options: std::ptr::null(),
-        description: c"点击后按下快捷键组合".as_ptr(),
+        description: c"config.play_pause_key.description".as_ptr(),
     },
     ConfigItem {
         key: c"next_key".as_ptr(),
-        label: c"下一首".as_ptr(),
+        label: c"config.next_key.label".as_ptr(),
         kind: CONFIG_KIND_HOTKEY,
         default_value: c"Ctrl+Shift+N".as_ptr(),
         options: std::ptr::null(),
-        description: c"点击后按下快捷键组合".as_ptr(),
+        description: c"config.next_key.description".as_ptr(),
     },
     ConfigItem {
         key: c"prev_key".as_ptr(),
-        label: c"上一首".as_ptr(),
+        label: c"config.prev_key.label".as_ptr(),
         kind: CONFIG_KIND_HOTKEY,
         default_value: c"Ctrl+Shift+B".as_ptr(),
         options: std::ptr::null(),
-        description: c"点击后按下快捷键组合".as_ptr(),
-    },
-    ConfigItem {
-        key: c"volume_up_key".as_ptr(),
-        label: c"音量+ ".as_ptr(),
-        kind: CONFIG_KIND_HOTKEY,
-        default_value: c"Ctrl+Shift+Up".as_ptr(),
-        options: std::ptr::null(),
-        description: c"点击后按下快捷键组合".as_ptr(),
-    },
-    ConfigItem {
-        key: c"volume_down_key".as_ptr(),
-        label: c"音量-".as_ptr(),
-        kind: CONFIG_KIND_HOTKEY,
-        default_value: c"Ctrl+Shift+Down".as_ptr(),
-        options: std::ptr::null(),
-        description: c"点击后按下快捷键组合".as_ptr(),
+        description: c"config.prev_key.description".as_ptr(),
     },
     ConfigItem {
         key: c"show_oscilloscope".as_ptr(),
-        label: c"示波器".as_ptr(),
+        label: c"config.show_oscilloscope.label".as_ptr(),
         kind: CONFIG_KIND_SELECT,
         default_value: c"wave".as_ptr(),
         options: OSC_OPTIONS.ptrs.as_ptr(),
-        description: c"示波器模式：off/wave/spectrum".as_ptr(),
+        description: c"config.show_oscilloscope.description".as_ptr(),
     },
 ];
 
 static PLUGIN_ID: &CStr = c"music_player";
-static PLUGIN_NAME: &CStr = c"音乐播放器";
+static PLUGIN_NAME: &CStr = c"plugin.name";
 static PLUGIN_VERSION: &CStr = c"0.1.0";
 static PLUGIN_AUTHOR: &CStr = c"Creat.Wu";
-static PLUGIN_DESC: &CStr = c"简易音乐播放器，全局快捷键控制，实时示波器";
+static PLUGIN_DESC: &CStr = c"plugin.description";
 
 static INFO: PluginInfoV3 = PluginInfoV3 {
     id: PLUGIN_ID.as_ptr(),
@@ -181,6 +162,7 @@ static INFO: PluginInfoV3 = PluginInfoV3 {
     configs: CONFIG_ITEMS.as_ptr(),
     grid: GridRequest { rows: 2, cols: 2 },
     input_mask: INPUT_KEYBOARD,
+    display_mode: DisplayMode::Tile as u8,
 };
 
 /// 配置项默认值（init 时读取配置用）
@@ -191,8 +173,6 @@ const CONFIG_DEFAULTS: &[(&str, &str)] = &[
     ("play_pause_key", "Ctrl+Shift+P"),
     ("next_key", "Ctrl+Shift+N"),
     ("prev_key", "Ctrl+Shift+B"),
-    ("volume_up_key", "Ctrl+Shift+Up"),
-    ("volume_down_key", "Ctrl+Shift+Down"),
     ("show_oscilloscope", "wave"),
 ];
 
@@ -210,33 +190,60 @@ static REQUEST_REDRAW: OnceLock<Option<extern "C" fn(plugin_id: *const c_char)>>
 static REQUEST_LAYOUT_CHANGE: OnceLock<Option<extern "C" fn(plugin_id: *const c_char)>> =
     OnceLock::new();
 
+/// translate 回调（init 时从 HostApiV3 获取，用于插件自绘文本翻译）
+static TRANSLATE_FN: OnceLock<extern "C" fn(*const c_char, *const c_char, *mut c_char, u32) -> u32> =
+    OnceLock::new();
+static PLUGIN_ID_CSTR: OnceLock<CString> = OnceLock::new();
+
+fn init_translate(host: &HostApiV3) {
+    if let Some(fn_ptr) = host.translate {
+        let _ = TRANSLATE_FN.set(fn_ptr);
+    }
+}
+
+fn tr(key: &str) -> String {
+    let Some(fn_ptr) = TRANSLATE_FN.get() else {
+        return key.to_string();
+    };
+    let Some(plugin_id) = PLUGIN_ID_CSTR.get() else {
+        return key.to_string();
+    };
+    let c_key = match CString::new(key) {
+        Ok(c) => c,
+        Err(_) => return key.to_string(),
+    };
+    let mut buf = vec![0u8; 512];
+    let written = fn_ptr(
+        plugin_id.as_ptr(),
+        c_key.as_ptr(),
+        buf.as_mut_ptr() as *mut c_char,
+        buf.len() as u32,
+    );
+    if written == 0 {
+        return key.to_string();
+    }
+    String::from_utf8_lossy(&buf[..written as usize - 1]).into_owned()
+}
+
 /// fetch 返回值：是否有数据变化需要重绘
 static NEED_REDRAW: AtomicBool = AtomicBool::new(true);
 
-/// 歌名滚动起始时间（Instant 的纳秒值）。0 表示未开始。
-/// 用纳秒而非帧计数：即使 render 被节流跳帧，时间仍线性推进，动画始终平滑。
-static SCROLL_START_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 歌名滚动起始时间（纳秒，UNIX_EPOCH 基准）。0 = 未开始。
+/// 用 AtomicU64 无锁：标题滚动对时钟精度要求极低，
+/// SystemTime 偶发的 NTP 微调对视觉无影响，不值得为"理论正确"引入 Mutex。
+static SCROLL_START_NS: AtomicU64 = AtomicU64::new(0);
 
-/// 获取当前滚动偏移（像素）。基于时间驱动，与 render 帧率解耦。
-/// 暂停时 offset 冻结（SCROLL_START_NS 不变），恢复后从原位置继续。
 fn scroll_offset(speed_px_per_sec: f32, cycle_len: f32) -> f32 {
     let start_ns = SCROLL_START_NS.load(Ordering::Relaxed);
     if start_ns == 0 || cycle_len <= 0.0 {
         return 0.0;
     }
-    let now_ns = now_nanoseconds();
-    let elapsed_sec = (now_ns.saturating_sub(start_ns)) as f32 / 1_000_000_000.0;
-    let offset = elapsed_sec * speed_px_per_sec;
-    offset.rem_euclid(cycle_len)
-}
-
-/// 获取当前时间的纳秒值（单调时钟）
-fn now_nanoseconds() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0)
+        .unwrap_or(0);
+    let elapsed_sec = (now_ns.saturating_sub(start_ns)) as f32 / 1_000_000_000.0;
+    (elapsed_sec * speed_px_per_sec).rem_euclid(cycle_len)
 }
 
 // ---- 标题滚动缓存 ----
@@ -337,8 +344,6 @@ struct Config {
     play_pause: KeyCombo,
     next: KeyCombo,
     prev: KeyCombo,
-    vol_up: KeyCombo,
-    vol_down: KeyCombo,
     osc_mode: OscMode,
 }
 
@@ -361,14 +366,6 @@ impl Config {
                 modifiers: MOD_CTRL | MOD_SHIFT,
                 vk: 0x42,
             }, // B
-            vol_up: KeyCombo {
-                modifiers: MOD_CTRL | MOD_SHIFT,
-                vk: VK_UP,
-            },
-            vol_down: KeyCombo {
-                modifiers: MOD_CTRL | MOD_SHIFT,
-                vk: VK_DOWN,
-            },
             osc_mode: OscMode::Wave,
         }
     }
@@ -428,6 +425,8 @@ pub unsafe extern "C" fn plugin_init(host: *const monitor_plugin_abi::HostApi) -
     }
     let _ = REQUEST_REDRAW.set(host_v3.request_redraw);
     let _ = REQUEST_LAYOUT_CHANGE.set(host_v3.request_layout_change);
+    init_translate(host_v3);
+    let _ = PLUGIN_ID_CSTR.set(CString::new(PLUGIN_ID.to_str().unwrap()).unwrap());
 
     // 创建音频引擎（可能失败：无音频设备）
     if let Some(engine) = AudioEngine::new() {
@@ -529,6 +528,7 @@ pub unsafe extern "C" fn plugin_render(
 
     // 无音频设备
     if snapshot.is_none() {
+        let msg = tr("status.no_device");
         render_message(
             api,
             target,
@@ -537,7 +537,7 @@ pub unsafe extern "C" fn plugin_render(
             right,
             bottom,
             dpi_scale,
-            "🎵 无音频设备",
+            &msg,
         );
         return;
     }
@@ -561,6 +561,7 @@ pub unsafe extern "C" fn plugin_render(
 
     // 加载中
     if snapshot.pcm_empty {
+        let msg = tr("status.loading");
         render_message(
             api,
             target,
@@ -569,7 +570,7 @@ pub unsafe extern "C" fn plugin_render(
             right,
             bottom,
             dpi_scale,
-            "🎵 加载中...",
+            &msg,
         );
         return;
     }
@@ -641,11 +642,14 @@ pub unsafe extern "C" fn plugin_render(
     ];
     render_oscilloscope(api, target, &osc_area, &snapshot, osc_mode, dpi_scale);
 
-    // 播放时启动/维持滚动计时器；暂停时清零（下次播放重新从 0 开始）
+    // 播放时启动/维持滚动计时器；暂停时清零
     if snapshot.is_playing {
-        // 首次播放或从暂停恢复时初始化 start 时间
         if SCROLL_START_NS.load(Ordering::Relaxed) == 0 {
-            SCROLL_START_NS.store(now_nanoseconds(), Ordering::Relaxed);
+            let now_ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            SCROLL_START_NS.store(now_ns, Ordering::Relaxed);
         }
     } else {
         SCROLL_START_NS.store(0, Ordering::Relaxed);
@@ -670,15 +674,9 @@ pub unsafe extern "C" fn plugin_keyboard_hook(event: *const KeyEvent) -> bool {
     };
 
     // 从 STATE 读取快捷键配置（Copy 类型，直接取出）
-    let (play_pause, next, prev, vol_up, vol_down) = {
+    let (play_pause, next, prev) = {
         let state = STATE.lock().unwrap();
-        (
-            state.config.play_pause,
-            state.config.next,
-            state.config.prev,
-            state.config.vol_up,
-            state.config.vol_down,
-        )
+        (state.config.play_pause, state.config.next, state.config.prev)
     };
 
     if combo == play_pause {
@@ -691,14 +689,6 @@ pub unsafe extern "C" fn plugin_keyboard_hook(event: *const KeyEvent) -> bool {
     }
     if combo == prev {
         prev_track();
-        return true;
-    }
-    if combo == vol_up {
-        adjust_volume(VOLUME_STEP);
-        return true;
-    }
-    if combo == vol_down {
-        adjust_volume(-VOLUME_STEP);
         return true;
     }
 
@@ -794,79 +784,38 @@ fn ensure_shuffle_order(state: &mut State) {
     }
 }
 
-/// 下一首：随机模式在 shuffle_order 中前进，顺序模式 +1 循环。
+/// 切换曲目：+1 前进 / -1 后退。
+/// 随机模式在 shuffle_order 中移动，顺序模式按 playlist 索引循环。
+fn advance_track(direction: i32) {
+    {
+        let mut state = STATE.lock().unwrap();
+        if state.playlist.is_empty() {
+            return;
+        }
+        let len = state.playlist.len();
+        if state.config.shuffle_play {
+            ensure_shuffle_order(&mut state);
+            // 加 len 再取模，避免 direction=-1 时负数
+            state.shuffle_pos = (state.shuffle_pos as i32 + direction + len as i32) as usize % len;
+            state.current_index = state.shuffle_order[state.shuffle_pos];
+        } else {
+            state.current_index =
+                (state.current_index as i32 + direction + len as i32) as usize % len;
+        }
+    }
+    spawn_loader(0);
+}
+
 fn next_track() {
-    {
-        let mut state = STATE.lock().unwrap();
-        if state.playlist.is_empty() {
-            return;
-        }
-        let len = state.playlist.len();
-        if state.config.shuffle_play {
-            ensure_shuffle_order(&mut state);
-            state.shuffle_pos = (state.shuffle_pos + 1) % len;
-            state.current_index = state.shuffle_order[state.shuffle_pos];
-        } else {
-            state.current_index = (state.current_index + 1) % len;
-        }
-    }
-    spawn_loader(0);
+    advance_track(1);
 }
 
-/// 上一首：随机模式在 shuffle_order 中后退，顺序模式 -1 循环。
 fn prev_track() {
-    {
-        let mut state = STATE.lock().unwrap();
-        if state.playlist.is_empty() {
-            return;
-        }
-        let len = state.playlist.len();
-        if state.config.shuffle_play {
-            ensure_shuffle_order(&mut state);
-            state.shuffle_pos = if state.shuffle_pos == 0 {
-                len - 1
-            } else {
-                state.shuffle_pos - 1
-            };
-            state.current_index = state.shuffle_order[state.shuffle_pos];
-        } else {
-            state.current_index = if state.current_index == 0 {
-                len - 1
-            } else {
-                state.current_index - 1
-            };
-        }
-    }
-    spawn_loader(0);
+    advance_track(-1);
 }
 
-/// 音量调节
-fn adjust_volume(delta: f32) {
-    if let Some(ps_arc) = PLAYBACK_STATE.get() {
-        let mut ps = ps_arc.lock().unwrap();
-        ps.volume = (ps.volume + delta).clamp(0.0, 1.0);
-    }
-    NEED_REDRAW.store(true, Ordering::Relaxed);
-}
-
-/// 曲目结束自动切下一首（driver thread 检测 track_ended 后调用）。
-/// 与 next_track 同语义：随机模式在 shuffle_order 中前进，顺序模式 +1 循环。
 fn on_track_ended() {
-    {
-        let mut state = STATE.lock().unwrap();
-        if state.playlist.is_empty() {
-            return;
-        }
-        let len = state.playlist.len();
-        if state.config.shuffle_play {
-            ensure_shuffle_order(&mut state);
-            state.shuffle_pos = (state.shuffle_pos + 1) % len;
-            state.current_index = state.shuffle_order[state.shuffle_pos];
-        } else {
-            state.current_index = (state.current_index + 1) % len;
-        }
-    }
-    spawn_loader(0);
+    advance_track(1);
 }
 
 // =====================================================================
@@ -908,16 +857,19 @@ fn spawn_loader(retry: usize) {
                 .unwrap_or(44100);
 
             match player::decode_file(&path, sample_rate) {
-                Some((pcm, title, duration)) => {
+                Some((pcm, channels, title, duration)) => {
                     if let Some(ps_arc) = PLAYBACK_STATE.get() {
                         let mut ps = ps_arc.lock().unwrap();
                         ps.pcm_data = Arc::new(pcm);
+                        ps.source_channels = channels;
                         ps.cursor = 0;
                         ps.current_title = title;
                         ps.duration_sec = duration;
                         ps.is_playing = true;
                         ps.is_loading = false;
                         ps.track_ended = false;
+                        // 重置斜坡音量为 0：新曲目从静音渐入，避免切歌 click
+                        ps.ramp_volume = 0.0;
                     }
                     STATE.lock().unwrap().all_failed = false;
                     NEED_REDRAW.store(true, Ordering::Relaxed);
@@ -925,7 +877,8 @@ fn spawn_loader(retry: usize) {
                     request_layout_change();
                 }
                 None => {
-                    // 解码失败，按当前模式跳到下一首重试
+                    // 解码失败：advance_track(1) 切下一首并重试
+                    // 注意：advance_track 内部会调 spawn_loader，但此处需要保留 retry 计数
                     {
                         let mut state = STATE.lock().unwrap();
                         if !state.playlist.is_empty() {
@@ -1016,6 +969,38 @@ fn read_config_string(host: &HostApiV3, key: &str) -> Option<String> {
     Some(s.to_string())
 }
 
+/// 重新扫描播放列表并重置 shuffle_order（music_dir/include_subdirs 变化时调用）。
+/// 启动阶段（!IS_RUNNING）：随机起点；运行时：从头开始。
+fn rescan_playlist(state: &mut State) {
+    state.playlist = player::scan_music_dir(&state.config.music_dir, state.config.include_subdirs);
+    state.current_index = 0;
+    if state.config.shuffle_play && !state.playlist.is_empty() {
+        state.shuffle_order = generate_shuffle_order(state.playlist.len());
+        if !IS_RUNNING.load(Ordering::Relaxed) {
+            state.current_index = state.shuffle_order[0];
+        }
+        state.shuffle_pos = 0;
+    } else {
+        state.shuffle_order.clear();
+    }
+    state.all_failed = false;
+}
+
+/// 重置播放状态（切目录、shutdown 时调用）
+fn reset_playback_state() {
+    if let Some(ps_arc) = PLAYBACK_STATE.get() {
+        let mut ps = ps_arc.lock().unwrap();
+        ps.is_playing = false;
+        ps.is_loading = false;
+        ps.pcm_data = Arc::new(Vec::new());
+        ps.source_channels = 1;
+        ps.cursor = 0;
+        ps.ramp_volume = 0.0;
+        ps.current_title.clear();
+        ps.duration_sec = 0.0;
+    }
+}
+
 /// 应用配置项（init 和 config_update 共用）
 fn apply_config(key: &str, value: &str) {
     let needs_playback_reset = {
@@ -1023,59 +1008,29 @@ fn apply_config(key: &str, value: &str) {
         match key {
             "music_dir" => {
                 state.config.music_dir = value.to_string();
-                state.playlist = player::scan_music_dir(value, state.config.include_subdirs);
-                state.current_index = 0;
-                // 重新扫描后 playlist 变化，旧的 shuffle_order 失效，需重新生成
-                if state.config.shuffle_play && !state.playlist.is_empty() {
-                    state.shuffle_order = generate_shuffle_order(state.playlist.len());
-                    // 启动阶段：随机起点（current_index = shuffle_order[0]）
-                    // 运行时：保持第 0 首（用户改了目录，从头开始）
-                    if !IS_RUNNING.load(Ordering::Relaxed) {
-                        state.current_index = state.shuffle_order[0];
-                    }
-                    state.shuffle_pos = 0;
-                } else {
-                    state.shuffle_order.clear();
-                }
-                state.all_failed = false;
+                rescan_playlist(&mut state);
                 true
             }
             "include_subdirectories" => {
                 state.config.include_subdirs = value == "1" || value.eq_ignore_ascii_case("true");
-                // 子目录开关变化时需要重新扫描
-                state.playlist =
-                    player::scan_music_dir(&state.config.music_dir, state.config.include_subdirs);
-                state.current_index = 0;
-                if state.config.shuffle_play && !state.playlist.is_empty() {
-                    state.shuffle_order = generate_shuffle_order(state.playlist.len());
-                    if !IS_RUNNING.load(Ordering::Relaxed) {
-                        state.current_index = state.shuffle_order[0];
-                    }
-                    state.shuffle_pos = 0;
-                } else {
-                    state.shuffle_order.clear();
-                }
-                state.all_failed = false;
+                rescan_playlist(&mut state);
                 true
             }
             "shuffle_play" => {
                 let new_shuffle = value == "1" || value.eq_ignore_ascii_case("true");
                 state.config.shuffle_play = new_shuffle;
                 if new_shuffle && !state.playlist.is_empty() {
-                    // 生成随机排列
                     state.shuffle_order = generate_shuffle_order(state.playlist.len());
                     if IS_RUNNING.load(Ordering::Relaxed) {
                         // 运行时开启 shuffle：当前播放的歌移到首位，不中断播放
                         let cur = state.current_index;
                         move_to_front(&mut state.shuffle_order, cur);
-                        state.shuffle_pos = 0;
                     } else {
                         // 启动阶段：随机起点
                         state.current_index = state.shuffle_order[0];
-                        state.shuffle_pos = 0;
                     }
+                    state.shuffle_pos = 0;
                 } else {
-                    // 关闭随机：清空顺序表
                     state.shuffle_order.clear();
                 }
                 false
@@ -1098,18 +1053,6 @@ fn apply_config(key: &str, value: &str) {
                 }
                 false
             }
-            "volume_up_key" => {
-                if let Some(kc) = parse_key_combo(value) {
-                    state.config.vol_up = kc;
-                }
-                false
-            }
-            "volume_down_key" => {
-                if let Some(kc) = parse_key_combo(value) {
-                    state.config.vol_down = kc;
-                }
-                false
-            }
             "show_oscilloscope" => {
                 state.config.osc_mode = OscMode::from_str(value);
                 false
@@ -1118,17 +1061,8 @@ fn apply_config(key: &str, value: &str) {
         }
     };
 
-    // STATE 锁已释放，安全访问 PLAYBACK_STATE
     if needs_playback_reset {
-        if let Some(ps_arc) = PLAYBACK_STATE.get() {
-            let mut ps = ps_arc.lock().unwrap();
-            ps.is_playing = false;
-            ps.is_loading = false;
-            ps.pcm_data = Arc::new(Vec::new());
-            ps.cursor = 0;
-            ps.current_title.clear();
-            ps.duration_sec = 0.0;
-        }
+        reset_playback_state();
     }
 
     NEED_REDRAW.store(true, Ordering::Relaxed);
@@ -1250,21 +1184,21 @@ fn render_no_music(
     let bot_rect = [left, top + row_h, right, bottom];
 
     let title = if playlist_empty {
-        "🎵 无音乐"
+        tr("status.no_music")
     } else {
-        "🎵 无法播放"
+        tr("status.cannot_play")
     };
     let hint = if playlist_empty {
-        "请在设置中配置音乐目录"
+        tr("hint.configure_dir")
     } else {
-        "音频文件可能已损坏"
+        tr("hint.may_corrupted")
     };
 
     draw_text(
         api,
         target,
         &top_rect,
-        title,
+        &title,
         12.0 * dpi_scale,
         COLOR_WHITE,
         TEXT_ALIGN_LEFT,
@@ -1273,7 +1207,7 @@ fn render_no_music(
         api,
         target,
         &bot_rect,
-        hint,
+        &hint,
         10.0 * dpi_scale,
         COLOR_DIM,
         TEXT_ALIGN_LEFT,

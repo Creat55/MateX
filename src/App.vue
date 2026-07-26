@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, defineComponent, h, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { useI18n } from 'vue-i18n'
 import {
   NConfigProvider,
   NMessageProvider,
@@ -19,6 +20,7 @@ import { listen } from '@tauri-apps/api/event'
 import { useThemeStore } from '@/stores/theme'
 import { getPluginLoadErrors } from '@/api'
 
+const { t } = useI18n()
 const themeStore = useThemeStore()
 const route = useRoute()
 const router = useRouter()
@@ -26,13 +28,13 @@ const router = useRouter()
 // naive-ui 主题：跟随 themeStore.mode
 const theme = computed(() => (themeStore.mode === 'dark' ? darkTheme : null))
 
-// 侧边栏菜单（从 router 配置的 meta 生成，排除 standalone 路由如桌宠）
+// 侧边栏菜单（从 router 配置的 meta 生成，排除 standalone 路由如桌面伴侣）
 const menuOptions = computed<MenuOption[]>(() => {
   const items: MenuOption[] = []
   for (const r of router.getRoutes()) {
-    if (r.meta?.title && !r.meta?.standalone) {
+    if (r.meta?.titleKey && !r.meta?.standalone) {
       items.push({
-        label: r.meta.title as string,
+        label: t(r.meta.titleKey as string),
         key: r.path,
         icon: r.meta.icon ? () => h('i', { class: r.meta.icon }) : undefined,
       })
@@ -48,6 +50,14 @@ function handleMenuSelect(key: string) {
 }
 
 // ============================================================
+//  全局右键屏蔽：Tauri 窗口不应弹出浏览器式右键菜单
+//  （包括保存图像、检查元素等）。对所有路由（含 standalone 桌面伴侣）生效。
+// ============================================================
+const preventContextMenu = (e: MouseEvent) => e.preventDefault()
+onMounted(() => window.addEventListener('contextmenu', preventContextMenu))
+onUnmounted(() => window.removeEventListener('contextmenu', preventContextMenu))
+
+// ============================================================
 //  全局事件监听组件（必须放在 NDialogProvider 内部才能用 useDialog）
 //  - 主动 invoke 查询插件加载错误（避免 setup 阶段 emit 时前端还没注册 listener）
 //  - 同时监听 plugin-load-error 事件作为补充
@@ -56,6 +66,7 @@ function handleMenuSelect(key: string) {
 const GlobalEventListener = defineComponent({
   name: 'GlobalEventListener',
   setup() {
+    const { t } = useI18n()
     const dialog = useDialog()
     let unlisten: (() => void) | null = null
     const shown = ref(false) // 避免重复弹窗
@@ -64,14 +75,14 @@ const GlobalEventListener = defineComponent({
       if (errors.length === 0 || shown.value) return
       shown.value = true
       dialog.error({
-        title: `插件加载失败（${errors.length} 项）`,
+        title: t('dialog.plugin_error_title', [errors.length]),
         content: () =>
           h(
             NScrollbar,
             { style: 'max-height: 50vh; white-space: pre-wrap; word-break: break-all;' },
             () => errors.map((e, i) => h('div', { style: 'margin-bottom: 8px;' }, `${i + 1}. ${e}`)),
           ),
-        positiveText: '确定',
+        positiveText: t('common.confirm'),
         style: { width: '720px' },
         onClose: () => { shown.value = false },
         onPositiveClick: () => { shown.value = false },
@@ -101,7 +112,7 @@ const GlobalEventListener = defineComponent({
 
 <template>
   <NConfigProvider :theme="theme">
-    <!-- standalone 路由（如桌宠窗口）：全屏渲染，不带侧边栏布局 -->
+    <!-- standalone 路由（如桌面伴侣窗口）：全屏渲染，不带侧边栏布局 -->
     <NMessageProvider v-if="route.meta?.standalone">
       <NDialogProvider>
         <GlobalEventListener />
@@ -121,7 +132,7 @@ const GlobalEventListener = defineComponent({
             <div class="p-3 border-t border-[var(--n-border-color)]">
               <NButton quaternary block @click="themeStore.toggle()">
                 <span :class="themeStore.mode === 'dark' ? 'i-ion-moon' : 'i-ion-sunny'" class="text-base mr-1 align-middle" />
-                <span class="align-middle">{{ themeStore.mode === 'dark' ? '深色' : '浅色' }}</span>
+                <span class="align-middle">{{ themeStore.mode === 'dark' ? t('theme.dark') : t('theme.light') }}</span>
               </NButton>
             </div>
           </NLayoutSider>

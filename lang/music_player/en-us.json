@@ -1,0 +1,22 @@
+{
+  "plugin": { "name": "Music Player", "description": "Simple player, global hotkeys, live oscilloscope" },
+  "config": {
+    "music_dir": { "label": "Music Dir", "description": "Scan for audio files (mp3/wav/flac/ogg)" },
+    "include_subdirectories": { "label": "Subdirs", "description": "Recursively scan subdirectories" },
+    "shuffle_play": { "label": "Shuffle", "description": "Random next track, else sequential" },
+    "play_pause_key": { "label": "Play/Pause", "description": "Click then press key combo" },
+    "next_key": { "label": "Next", "description": "Click then press key combo" },
+    "prev_key": { "label": "Prev", "description": "Click then press key combo" },
+    "show_oscilloscope": { "label": "Scope", "description": "Choose wave or spectrum display (or off)" }
+  },
+  "status": {
+    "no_device": "🎵 No Dev",
+    "loading": "🎵 Loading…",
+    "no_music": "🎵 None",
+    "cannot_play": "🎵 Error"
+  },
+  "hint": {
+    "configure_dir": "Set music dir in settings",
+    "may_corrupted": "File may be corrupted"
+  }
+}

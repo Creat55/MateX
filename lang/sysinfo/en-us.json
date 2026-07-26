@@ -1,0 +1,52 @@
+{
+  "plugin": {
+    "name": "System Info",
+    "description": "CPU/RAM/Temp/Network"
+  },
+  "metric": {
+    "cpu_usage": {
+      "name": "CPU Usage",
+      "description": "CPU overall usage (%)"
+    },
+    "cpu_temp": {
+      "name": "CPU Temp",
+      "description": "CPU package temp (°C)"
+    },
+    "mem_used": {
+      "name": "Mem Used",
+      "description": "Used memory (GB)"
+    },
+    "mem_total": {
+      "name": "Mem Total",
+      "description": "Total memory (GB)"
+    },
+    "mem_usage": {
+      "name": "Mem Usage",
+      "description": "Memory usage (%)"
+    },
+    "net_download": {
+      "name": "Download",
+      "description": "Network download speed (auto-scaled)"
+    },
+    "net_upload": {
+      "name": "Upload",
+      "description": "Network upload speed (auto-scaled)"
+    }
+  },
+  "label": {
+    "cpu": "CPU:",
+    "memory": "Mem:",
+    "total_memory": "Total:",
+    "download": "DL↓",
+    "upload": "UL↑"
+  },
+  "unit": {
+    "percent": "%",
+    "celsius": "℃",
+    "gb": "GB",
+    "kb_s": "KB/s",
+    "mb_s": "MB/s",
+    "gb_s": "GB/s",
+    "b_s": "B/s"
+  }
+}

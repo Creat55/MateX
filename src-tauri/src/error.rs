@@ -3,32 +3,43 @@ use thiserror::Error;
 use windows::core::Error as WinError;
 
 // 1. 定义你自己的应用错误
+// #[error("...")] 仅用于内部 Display/Debug 日志；发给前端的文案由 Serialize impl 用 t!() 翻译
 #[derive(Debug, Error)]
 pub enum AppError {
-    #[error("IO 错误: {0}")]
-    Io(#[from] std::io::Error), // 自动将 std::io::Error 转换过来
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
 
-    #[error("Tauri 内部错误: {0}")]
-    Tauri(#[from] tauri::Error), // 自动将 tauri::Error 转换过来
+    #[error("Tauri error: {0}")]
+    Tauri(#[from] tauri::Error),
 
     #[error("Windows API Error: {0}")]
-    WinApi(#[from] WinError), // 自动实现 From<WinError>
+    WinApi(#[from] WinError),
 
-    #[error("启动错误：{0}")]
+    #[error("Startup failed: {0}")]
     StartupFailed(String),
 
-    #[error("业务逻辑错误: {0}")]
+    #[error("Business logic error: {0}")]
     BusinessLogic(String),
 
-    #[error("插件错误：{0}")]
+    #[error("Plugin error: {0}")]
     PluginError(String),
 
-    #[error("载入插件错误：{0}")]
+    #[error("Plugin load error: {0}")]
     PluginLoadError(#[from] libloading::Error),
 }
+
 impl Serialize for AppError {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // 这一步就是把上面 #[error("...")] 里的文字，变成普通字符串发给前端
-        serializer.serialize_str(&self.to_string())
+        // 发给前端的错误文案走 i18n（t! 宏），按错误类型映射到 error.* 翻译 key
+        let msg = match self {
+            AppError::Io(e) => crate::t!("error.io", e),
+            AppError::Tauri(e) => crate::t!("error.tauri", e),
+            AppError::WinApi(e) => crate::t!("error.windows_api", e),
+            AppError::StartupFailed(s) => crate::t!("error.startup", s),
+            AppError::BusinessLogic(s) => crate::t!("error.business", s),
+            AppError::PluginError(s) => crate::t!("error.plugin", s),
+            AppError::PluginLoadError(e) => crate::t!("error.plugin_load", e),
+        };
+        serializer.serialize_str(&msg)
     }
 }

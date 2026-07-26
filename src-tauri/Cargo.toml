@@ -18,7 +18,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2.0.0", features = [ "tray-icon" ] }
+tauri = { version = "2.0.0", features = [ "tray-icon", "protocol-asset" ] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-autostart = "2"
@@ -26,7 +26,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 indexmap = { version = "2", features = ["serde"] }
 thiserror = "2.0.18"
-# 原monitor配置
 monitor_plugin_abi = { path = "../monitor_plugin_abi" }
 windows = { version = "0.57", features = [
     "Win32_Foundation",
@@ -45,6 +44,7 @@ windows = { version = "0.57", features = [
     "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_Registry",
+    "Win32_System_Variant",
     "Win32_Security",
     "Win32_UI_HiDpi",
     "Win32_UI_Accessibility",
@@ -52,13 +52,9 @@ windows = { version = "0.57", features = [
 ] }
 libloading = "0.8"
 png = "0.17"
-
-
-
-# Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
-[profile.release]
-codegen-units = 1
-lto = true
-opt-level = 3
-panic = "abort"
-strip = true
+sys-locale = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+sha2 = "0.10"
+rand = "0.8"
+urlencoding = "2"
+log = "0.4"

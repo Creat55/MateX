@@ -49,13 +49,6 @@ impl MailState {
         }
         false
     }
-
-    /// 获取显示文本（发件人 + 主题）
-    pub fn display_text(&self) -> Option<(String, String)> {
-        self.latest_mail
-            .as_ref()
-            .map(|m| (m.from.clone(), m.subject.clone()))
-    }
 }
 
 /// 轮询/IDLE 线程管理器
@@ -70,13 +63,11 @@ impl PollThread {
     /// 参数：
     /// - config: 邮箱配置（host/port/username/password）
     /// - poll_interval: 轮询间隔（秒），用于不支持 IDLE 的邮箱或 IDLE 超时后
-    /// - display_duration: 新邮件显示时长（秒）
     /// - state: 共享邮件状态
     /// - on_new_mail: 新邮件回调（调 request_redraw / request_layout_change）
     pub fn start<F>(
         config: MailAccountConfig,
         poll_interval_secs: u64,
-        display_duration_secs: u64,
         state: Arc<Mutex<MailState>>,
         on_new_mail: F,
     ) -> Self
@@ -93,7 +84,6 @@ impl PollThread {
                 poll_loop(
                     &config,
                     poll_interval_secs,
-                    display_duration_secs,
                     state,
                     on_new_mail,
                     shutdown_clone,
@@ -126,12 +116,10 @@ pub struct MailAccountConfig {
 fn poll_loop(
     config: &MailAccountConfig,
     poll_interval_secs: u64,
-    display_duration_secs: u64,
     state: Arc<Mutex<MailState>>,
     on_new_mail: Arc<dyn Fn() + Send + Sync>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let display_duration = Duration::from_secs(display_duration_secs);
     let poll_interval = Duration::from_secs(poll_interval_secs);
     let idle_timeout = Duration::from_secs(60); // IDLE 每 60 秒超时一次（比 RFC 2177 建议的 29 分钟短，方便快速检测断线）
     let reconnect_delay = Duration::from_secs(30);
@@ -254,17 +242,4 @@ fn sleep_with_shutdown(shutdown: &AtomicBool, duration: Duration) {
         std::thread::sleep(sleep_time);
         remaining = remaining.saturating_sub(sleep_time);
     }
-}
-
-/// 主线程定时检查：新邮件显示超时后自动隐藏
-pub fn check_display_timeout(
-    state: &Arc<Mutex<MailState>>,
-    display_duration: Duration,
-) -> bool {
-    if let Ok(s) = state.lock() {
-        if !s.should_show(display_duration) && s.latest_mail.is_some() {
-            return true; // 需要隐藏
-        }
-    }
-    false
 }

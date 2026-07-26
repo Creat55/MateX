@@ -34,6 +34,7 @@ use tauri::{AppHandle, Manager};
 use libloading::{Library, Symbol};
 
 use crate::error::AppError;
+use crate::i18n::translate_with_pipe;
 use monitor_plugin_abi::{
     ConfigItem, GridRequest, HostApi, MetricInfo, PluginAbiVersionFn, PluginConfigUpdateFn, PluginFetchFn, PluginFetchV2Fn, PluginGetInfoFn, PluginGetInfoV2Fn,
     PluginInfo, PluginInfoV2, PluginInitFn, PluginShutdownFn, ABI_VERSION_V1, ABI_VERSION_V2,
@@ -88,6 +89,12 @@ pub trait PluginHandle: Send + Sync {
     /// v3 输入事件掩码。v1/v2 返回 0。
     fn input_mask(&self) -> u32 {
         0
+    }
+
+    /// 是否为覆盖模式（DisplayMode::Overlay）。v1/v2 返回 false。
+    /// true = 不新起 tile，而是临时覆盖已排好的 v1 metrics 区域。
+    fn is_overlay(&self) -> bool {
+        false
     }
 
     /// v3 键盘事件回调。返回 true=拦截。v1/v2 返回 false。
@@ -159,15 +166,18 @@ impl PluginHandle for PluginHandleV1 {
         if v_ptr.is_null() || count == 0 {
             return Vec::new();
         }
+        let pid = &self.info.id;
         unsafe { std::slice::from_raw_parts(v_ptr, count as usize) }
             .iter()
             .map(|mv| {
+                let label_key = unsafe { ffi_str(mv.label) };
+                let unit_key = unsafe { ffi_str(mv.unit) };
                 Metric::V1(SafeMetricValue {
                     metric_id: unsafe { ffi_str(mv.metric_id) },
-                    label: unsafe { ffi_str(mv.label) },
+                    label: translate_with_pipe(pid, &label_key),
                     value: mv.value,
                     decimals: mv.decimals,
-                    unit: unsafe { ffi_str(mv.unit) },
+                    unit: translate_with_pipe(pid, &unit_key),
                     level: mv.level,
                 })
             })
@@ -200,10 +210,16 @@ pub struct PluginHandleV2 {
     config_update_fn: Option<PluginConfigUpdateFn>,
     /// shutdown 函数指针
     shutdown_fn: Option<PluginShutdownFn>,
+    /// 键盘钩子函数指针（input_mask & INPUT_KEYBOARD 时存在）
+    keyboard_hook_fn: Option<PluginKeyboardHookFn>,
     /// 本插件的 metric 位掩码（bit 0 = 插件整体开关）
     mask: AtomicU32,
     /// 网格申请（来自 PluginInfoV2.grid，单个）
     grid: GridRequest,
+    /// 输入事件掩码（来自 PluginInfoV2.input_mask）
+    input_mask: u32,
+    /// 是否为覆盖模式（来自 PluginInfoV2.display_mode == 1）
+    is_overlay: bool,
 }
 
 impl PluginHandle for PluginHandleV2 {
@@ -225,6 +241,10 @@ impl PluginHandle for PluginHandleV2 {
 
     fn grid(&self) -> GridRequest {
         self.grid
+    }
+
+    fn is_overlay(&self) -> bool {
+        self.is_overlay
     }
 
     fn fetch(&self) -> Vec<Metric> {
@@ -253,6 +273,14 @@ impl PluginHandle for PluginHandleV2 {
             Err(_) => return false,
         };
         unsafe { fn_ptr(c_key.as_ptr(), c_val.as_ptr()) }
+    }
+
+    fn input_mask(&self) -> u32 {
+        self.input_mask
+    }
+
+    fn keyboard_hook_fn_ptr(&self) -> Option<PluginKeyboardHookFn> {
+        self.keyboard_hook_fn
     }
 }
 impl Drop for PluginHandleV2 {
@@ -292,6 +320,8 @@ pub struct PluginHandleV3 {
     grid: GridRequest,
     /// 输入事件掩码（INPUT_KEYBOARD / INPUT_CLIPBOARD）
     input_mask: u32,
+    /// 是否为覆盖模式（来自 PluginInfoV3.display_mode == Overlay）
+    is_overlay: bool,
 }
 
 impl PluginHandle for PluginHandleV3 {
@@ -313,6 +343,10 @@ impl PluginHandle for PluginHandleV3 {
 
     fn grid(&self) -> GridRequest {
         self.grid
+    }
+
+    fn is_overlay(&self) -> bool {
+        self.is_overlay
     }
 
     fn fetch(&self) -> Vec<Metric> {
@@ -435,7 +469,7 @@ impl dyn PluginHandle {
             .cloned()
             .ok_or_else(|| {
                 let tried = candidates.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join("; ");
-                AppError::StartupFailed(format!("未找到包含插件的资源目录。尝试过的路径: [{}]", tried))
+                AppError::StartupFailed(crate::t!("error.resource_dir", tried))
             })?;
 
         let entries = std::fs::read_dir(&scan_dir)?;
@@ -467,7 +501,7 @@ impl dyn PluginHandle {
 fn load_plugin(resource_dir: &std::path::Path, plugin_name: &str) -> Result<Option<Box<dyn PluginHandle>>, AppError> {
     let path = resource_dir.join(plugin_name);
     let library =
-        unsafe { Library::new(&path) }.map_err(|e| AppError::PluginError(format!("无法加载插件:{} | 原因:{} | 路径:{}", plugin_name, e, path.display())))?;
+        unsafe { Library::new(&path) }.map_err(|e| AppError::PluginError(crate::t!("error.load_dll", plugin_name, e, path.display())))?;
 
     // 1. 查 abi_version（必须存在）。无此符号说明不是本 ABI 插件，跳过
     let abi_version: u32 = {
@@ -482,8 +516,42 @@ fn load_plugin(resource_dir: &std::path::Path, plugin_name: &str) -> Result<Opti
         ABI_VERSION_V1 => load_v1(library, plugin_name).map(|opt| opt.map(|p| Box::new(p) as Box<dyn PluginHandle>)),
         ABI_VERSION_V2 => load_v2(library, plugin_name).map(|opt| opt.map(|p| Box::new(p) as Box<dyn PluginHandle>)),
         ABI_VERSION_V3 => load_v3(library, plugin_name).map(|opt| opt.map(|p| Box::new(p) as Box<dyn PluginHandle>)),
-        _ => Err(AppError::PluginError(format!("插件 {} 不支持的 ABI 版本: {}", plugin_name, abi_version))),
+        _ => Err(AppError::PluginError(crate::t!("error.unknown_abi", plugin_name, abi_version))),
     }
+}
+
+/// 翻译回调：插件通过 HostApi.translate 请求主程序翻译 i18n key。
+///
+/// 参数：
+///   - `plugin_id`: 插件标识符（如 "weather"），与 lang/{plugin_id}/ 目录对应
+///   - `key`: 翻译键（如 "status.loading"）
+///   - `buffer`: 输出缓冲区（UTF-8，NUL 结尾）
+///   - `buffer_size`: buffer 容量（字节）
+///
+/// 返回值：实际写入的字节数（含 NUL），0 表示翻译失败或缓冲区不足。
+extern "C" fn translate_callback(
+    plugin_id: *const c_char,
+    key: *const c_char,
+    buffer: *mut c_char,
+    buffer_size: u32,
+) -> u32 {
+    if plugin_id.is_null() || key.is_null() || buffer.is_null() || buffer_size == 0 {
+        return 0;
+    }
+    let pid = unsafe { CStr::from_ptr(plugin_id) }.to_string_lossy();
+    let key_str = unsafe { CStr::from_ptr(key) }.to_string_lossy();
+    let translated = translate_with_pipe(&pid, &key_str);
+
+    let bytes = translated.as_bytes();
+    let needed = bytes.len() + 1; // +1 for NUL
+    if needed > buffer_size as usize {
+        return 0;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer as *mut u8, bytes.len());
+        *buffer.add(bytes.len()) = 0; // NUL terminator
+    }
+    needed as u32
 }
 
 // ---- v1 加载路径 ----
@@ -491,12 +559,19 @@ fn load_plugin(resource_dir: &std::path::Path, plugin_name: &str) -> Result<Opti
 fn load_v1(library: Library, plugin_name: &str) -> Result<Option<PluginHandleV1>, AppError> {
     // 1. init：1=成功，0=系统不支持（静默跳过），其他=失败
     if let Ok(init_fn) = unsafe { library.get::<PluginInitFn>(b"plugin_init") } {
-        let host = HostApi { alert: None, log: None, get_config: None, get_timestamp: None };
+        let host = HostApi {
+            alert: None,
+            log: None,
+            get_config: None,
+            get_timestamp: None,
+            translate: Some(translate_callback),
+            request_pet_motion: Some(crate::pet::host::request_pet_motion),
+        };
         let rc = unsafe { init_fn(&host) };
         match rc {
             1 => {}
             0 => return Ok(None),
-            _ => return Err(AppError::PluginError(format!("初始化插件失败:{} (code={})", plugin_name, rc))),
+            _ => return Err(AppError::PluginError(crate::t!("error.init_failed", plugin_name, rc))),
         }
     }
 
@@ -504,7 +579,7 @@ fn load_v1(library: Library, plugin_name: &str) -> Result<Option<PluginHandleV1>
     let get_info_fn_ptr: Symbol<PluginGetInfoFn> = unsafe { library.get(b"plugin_get_info") }?;
     let info_ptr = unsafe { get_info_fn_ptr() };
     if info_ptr.is_null() {
-        return Err(AppError::PluginError(format!("插件格式不匹配:{}", plugin_name)));
+        return Err(AppError::PluginError(crate::t!("error.format_mismatch", plugin_name)));
     }
     let raw_info: &PluginInfo = unsafe { &*info_ptr };
     let safe_info = unsafe { convert_plugin_info_v1(raw_info) };
@@ -521,12 +596,19 @@ fn load_v1(library: Library, plugin_name: &str) -> Result<Option<PluginHandleV1>
 fn load_v2(library: Library, plugin_name: &str) -> Result<Option<PluginHandleV2>, AppError> {
     // 1. init
     if let Ok(init_fn) = unsafe { library.get::<PluginInitFn>(b"plugin_init") } {
-        let host = HostApi { alert: None, log: None, get_config: None, get_timestamp: None };
+        let host = HostApi {
+            alert: None,
+            log: None,
+            get_config: None,
+            get_timestamp: None,
+            translate: Some(translate_callback),
+            request_pet_motion: Some(crate::pet::host::request_pet_motion),
+        };
         let rc = unsafe { init_fn(&host) };
         match rc {
             1 => {}
             0 => return Ok(None),
-            _ => return Err(AppError::PluginError(format!("初始化插件失败:{} (code={})", plugin_name, rc))),
+            _ => return Err(AppError::PluginError(crate::t!("error.init_failed", plugin_name, rc))),
         }
     }
 
@@ -534,7 +616,7 @@ fn load_v2(library: Library, plugin_name: &str) -> Result<Option<PluginHandleV2>
     let get_info_fn_ptr: Symbol<PluginGetInfoV2Fn> = unsafe { library.get(b"plugin_get_info") }?;
     let info_ptr = unsafe { get_info_fn_ptr() };
     if info_ptr.is_null() {
-        return Err(AppError::PluginError(format!("插件格式不匹配:{}", plugin_name)));
+        return Err(AppError::PluginError(crate::t!("error.format_mismatch", plugin_name)));
     }
     let raw_info: &PluginInfoV2 = unsafe { &*info_ptr };
     let safe_info = unsafe { convert_plugin_info_v2(raw_info) };
@@ -542,15 +624,36 @@ fn load_v2(library: Library, plugin_name: &str) -> Result<Option<PluginHandleV2>
     // 3. fetch / config_update / shutdown
     let fetch_fn: PluginFetchV2Fn = {
         let sym: Symbol<PluginFetchV2Fn> =
-            unsafe { library.get(b"plugin_fetch").map_err(|_| AppError::PluginError(format!("插件格式不匹配:{}", plugin_name)))? };
+            unsafe { library.get(b"plugin_fetch").map_err(|_| AppError::PluginError(crate::t!("error.format_mismatch", plugin_name)))? };
         *sym
     };
     let config_update_fn = unsafe { library.get::<PluginConfigUpdateFn>(b"plugin_config_update").ok().map(|sym| *sym) };
     let shutdown_fn = unsafe { library.get::<PluginShutdownFn>(b"plugin_shutdown").ok().map(|sym| *sym) };
 
-    let grid = if raw_info.grid.is_valid() { raw_info.grid } else { GridRequest::CELL_2X1 };
+    // 4. 键盘钩子（v2 与 v3 共用签名 PluginKeyboardHookFn）。
+    //    仅当 input_mask & INPUT_KEYBOARD 时加载符号，避免无谓的 dlsym 调用。
+    let keyboard_hook_fn = if (raw_info.input_mask & INPUT_KEYBOARD) != 0 {
+        unsafe { library.get::<PluginKeyboardHookFn>(b"plugin_keyboard_hook").ok().map(|sym| *sym) }
+    } else {
+        None
+    };
 
-    Ok(Some(PluginHandleV2 { library, info: safe_info, fetch_fn, config_update_fn, shutdown_fn, mask: AtomicU32::new(0), grid }))
+    let grid = if raw_info.grid.is_valid() { raw_info.grid } else { GridRequest::CELL_2X1 };
+    // display_mode：0=Tile（默认），1=Overlay。与 v3 复用同一组值。
+    let is_overlay = raw_info.display_mode == monitor_plugin_abi::v3::DisplayMode::Overlay as u8;
+
+    Ok(Some(PluginHandleV2 {
+        library,
+        info: safe_info,
+        fetch_fn,
+        config_update_fn,
+        shutdown_fn,
+        keyboard_hook_fn,
+        mask: AtomicU32::new(0),
+        grid,
+        input_mask: raw_info.input_mask,
+        is_overlay,
+    }))
 }
 
 // ---- v3 加载路径 ----
@@ -580,11 +683,13 @@ fn load_v3(library: Library, plugin_name: &str) -> Result<Option<PluginHandleV3>
         log: None,
         get_config: None,
         get_timestamp: None,
+        translate: Some(translate_callback),
         render_api: render_api as *const HostRenderApi,
         create_bitmap: Some(crate::monitor::taskbar::engine::render::host_api::create_bitmap),
         destroy_bitmap: Some(crate::monitor::taskbar::engine::render::host_api::destroy_bitmap),
         request_redraw: Some(crate::monitor::taskbar::engine::render::host_api::request_redraw),
         request_layout_change: Some(crate::monitor::taskbar::engine::render::host_api::request_layout_change),
+        request_pet_motion: Some(crate::pet::host::request_pet_motion),
     };
 
     // 2. init：传 HostApiV3 指针（与 v1/v2 的 HostApi 布局前缀一致，但 v3 插件按 HostApiV3 读取）
@@ -593,7 +698,7 @@ fn load_v3(library: Library, plugin_name: &str) -> Result<Option<PluginHandleV3>
         match rc {
             1 => {}
             0 => return Ok(None),
-            _ => return Err(AppError::PluginError(format!("初始化插件失败:{} (code={})", plugin_name, rc))),
+            _ => return Err(AppError::PluginError(crate::t!("error.init_failed", plugin_name, rc))),
         }
     }
 
@@ -601,14 +706,14 @@ fn load_v3(library: Library, plugin_name: &str) -> Result<Option<PluginHandleV3>
     let get_info_fn_ptr: Symbol<PluginGetInfoV3Fn> = unsafe { library.get(b"plugin_get_info") }?;
     let info_ptr = unsafe { get_info_fn_ptr() };
     if info_ptr.is_null() {
-        return Err(AppError::PluginError(format!("插件格式不匹配:{}", plugin_name)));
+        return Err(AppError::PluginError(crate::t!("error.format_mismatch", plugin_name)));
     }
     let raw_info: &PluginInfoV3 = unsafe { &*info_ptr };
     let safe_info = unsafe { convert_plugin_info_v3(raw_info) };
 
     // 4. fetch / render / 可选 hooks / config_update / shutdown
-    let fetch_fn: PluginFetchV3Fn = *unsafe { library.get(b"plugin_fetch").map_err(|_| AppError::PluginError(format!("插件格式不匹配:{}", plugin_name)))? };
-    let render_fn: PluginRenderFn = *unsafe { library.get(b"plugin_render").map_err(|_| AppError::PluginError(format!("v3 插件缺少 plugin_render:{}", plugin_name)))? };
+    let fetch_fn: PluginFetchV3Fn = *unsafe { library.get(b"plugin_fetch").map_err(|_| AppError::PluginError(crate::t!("error.format_mismatch", plugin_name)))? };
+    let render_fn: PluginRenderFn = *unsafe { library.get(b"plugin_render").map_err(|_| AppError::PluginError(crate::t!("error.missing_render", plugin_name)))? };
 
     let keyboard_hook_fn = if (raw_info.input_mask & INPUT_KEYBOARD) != 0 {
         unsafe { library.get::<PluginKeyboardHookFn>(b"plugin_keyboard_hook").ok().map(|sym| *sym) }
@@ -625,6 +730,8 @@ fn load_v3(library: Library, plugin_name: &str) -> Result<Option<PluginHandleV3>
 
     // v3 允许 cols=3，v2 不允许。grid.is_valid() 已校验 rows/cols 范围。
     let grid = if raw_info.grid.is_valid() { raw_info.grid } else { GridRequest::CELL_2X2 };
+    // display_mode：0=Tile（默认），1=Overlay。其他值统一按 Tile 处理。
+    let is_overlay = raw_info.display_mode == monitor_plugin_abi::v3::DisplayMode::Overlay as u8;
 
     Ok(Some(PluginHandleV3 {
         library,
@@ -638,6 +745,7 @@ fn load_v3(library: Library, plugin_name: &str) -> Result<Option<PluginHandleV3>
         mask: AtomicU32::new(0),
         grid,
         input_mask: raw_info.input_mask,
+        is_overlay,
     }))
 }
 
@@ -658,6 +766,8 @@ pub struct SafePluginInfo {
     pub config_items: Vec<SafeConfigItem>,
     /// v3 输入事件掩码（INPUT_KEYBOARD / INPUT_CLIPBOARD）。v1/v2 为 0。
     pub input_mask: u32,
+    /// v3 显示模式（0=Tile 独立瓦片，1=Overlay 覆盖 v1 区域）。v1/v2 为 0。
+    pub display_mode: u8,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -749,6 +859,7 @@ unsafe fn convert_plugin_info_v1(raw: &PluginInfo) -> SafePluginInfo {
         metrics,
         config_items: Vec::new(),
         input_mask: 0,
+        display_mode: 0,
     }
 }
 
@@ -776,7 +887,8 @@ unsafe fn convert_plugin_info_v2(raw: &PluginInfoV2) -> SafePluginInfo {
         abi_version: ABI_VERSION_V2,
         metrics,
         config_items: configs,
-        input_mask: 0,
+        input_mask: raw.input_mask,
+        display_mode: raw.display_mode,
     }
 }
 
@@ -803,6 +915,7 @@ unsafe fn convert_plugin_info_v3(raw: &PluginInfoV3) -> SafePluginInfo {
         metrics,
         config_items: configs,
         input_mask: raw.input_mask,
+        display_mode: raw.display_mode,
     }
 }
 

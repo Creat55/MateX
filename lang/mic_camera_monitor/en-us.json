@@ -1,0 +1,12 @@
+{
+  "plugin": { "name": "Mic/Cam Monitor", "description": "Shows process when mic/cam is in use" },
+  "config": {
+    "check_interval": { "label": "Scan (s)", "description": "Device check interval (1-5s recommended)" },
+    "scroll_interval": { "label": "Scroll (s)", "description": "Page duration when multiple devices active" },
+    "enable_camera": { "label": "Monitor Cam", "description": "Monitor camera usage" },
+    "enable_microphone": { "label": "Monitor Mic", "description": "Monitor microphone usage" }
+  },
+  "status": { "in_use": "In Use" },
+  "label": { "process": "Proc:" },
+  "device": { "camera": "Cam", "microphone": "Mic" }
+}

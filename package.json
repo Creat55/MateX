@@ -8,28 +8,33 @@
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "setup:plugins:dev": "cargo build -p nvml_plugin -p sysinfo_plugin -p amdgpu_plugin -p weather_plugin -p music_player_plugin -p clipboard_plugin  -p email_monitor_plugin && node scripts/copy-plugins.mjs debug",
-    "setup:plugins:release": "cargo build -p nvml_plugin -p sysinfo_plugin -p amdgpu_plugin -p weather_plugin -p music_player_plugin -p clipboard_plugin  -p email_monitor_plugin --release && node scripts/copy-plugins.mjs release",
-    "predev": "pnpm setup:plugins:dev",
+    "setup:plugins:dev": "cargo build -p nvml_plugin -p sysinfo_plugin -p smzdm_plugin -p amdgpu_plugin -p weather_plugin -p music_player_plugin -p clipboard_plugin -p mic_camera_monitor -p email_monitor_plugin && node scripts/copy-plugins.mjs debug",
+    "setup:plugins:release": "cargo build -p nvml_plugin -p sysinfo_plugin -p smzdm_plugin -p amdgpu_plugin -p weather_plugin -p music_player_plugin -p clipboard_plugin -p mic_camera_monitor -p email_monitor_plugin --release && node scripts/copy-plugins.mjs release",
     "prebuild": "pnpm setup:plugins:release"
   },
   "dependencies": {
+    "@pixiv/three-vrm": "^3.5.5",
+    "@pixiv/three-vrm-animation": "^3.5.5",
     "@tauri-apps/api": "^2",
     "@tauri-apps/plugin-dialog": "^2.7.1",
     "@tauri-apps/plugin-opener": "^2",
     "@vicons/ionicons5": "^0.13.0",
     "pinia": "^3.0.4",
+    "three": "^0.185.1",
     "vue": "^3.5.13",
+    "vue-i18n": "^9.14.0",
     "vue-router": "^5.1.0"
   },
   "devDependencies": {
     "@iconify-json/ion": "^1.2.7",
     "@tauri-apps/cli": "^2",
+    "@types/three": "^0.185.1",
     "@vitejs/plugin-vue": "^6.0.7",
     "naive-ui": "^2.44.1",
     "typescript": "~6.0.3",
     "unocss": "^66.7.2",
     "vite": "^8.0.16",
     "vue-tsc": "^3.3.5"
-  }
+  },
+  "packageManager": "pnpm@11.15.1+sha512.81350b07e53c9538a02f1f2303b4290fa2d7be04e56e2a970c4cc4b417dc761de196edabd49d55c7dc9580db81007c44143e4e3d7e462b3000d23c255122d065"
 }

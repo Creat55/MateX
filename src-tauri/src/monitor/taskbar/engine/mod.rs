@@ -77,6 +77,10 @@ pub struct Tile {
     pub grid: GridRequest,
     /// 渲染内容。
     pub content: TileContent,
+    /// 是否为覆盖模式（来自 PluginInfoV3.display_mode == Overlay）。
+    /// true = 不新起 tile，而是临时覆盖已排好的 v1 metrics 区域。
+    /// v1/v2 恒为 false。
+    pub is_overlay: bool,
 }
 
 impl Tile {
@@ -88,6 +92,7 @@ impl Tile {
             key: String::new(),
             grid: GridRequest::CELL_1X1,
             content: TileContent::V1Text { label: label.into(), value, decimals, unit: unit.into(), level },
+            is_overlay: false,
         }
     }
 
@@ -96,15 +101,16 @@ impl Tile {
     /// `grid` 应来自插件 `PluginInfoV2.grids`；`align` 由宿主 PluginConfigs 决定；
     /// `cells` 长度决定横跨合并方式（见 [`TileContent::V2Text`] 文档）。
     pub fn v2(cells: Vec<String>, grid: GridRequest, align: Align, level: u32) -> Self {
-        Self { key: String::new(), grid, content: TileContent::V2Text { cells, align, level } }
+        Self { key: String::new(), grid, content: TileContent::V2Text { cells, align, level }, is_overlay: false }
     }
 
     /// 构造 v3 单元格（m×n，插件自绘）。
     ///
     /// `grid` 来自插件 `PluginInfoV3.grid`（m∈{1,2}, n∈{1,2,3}）；
     /// `render_fn` 由宿主在调 plugin_render 时传入，插件用 init 时拿到的 HostRenderApi 画图。
-    pub fn v3(render_fn: monitor_plugin_abi::v3::PluginRenderFn, grid: GridRequest, plugin_id: impl Into<String>) -> Self {
-        Self { key: String::new(), grid, content: TileContent::V3Custom { render_fn, plugin_id: plugin_id.into() } }
+    /// `is_overlay` 来自插件 `PluginInfoV3.display_mode`。
+    pub fn v3(render_fn: monitor_plugin_abi::v3::PluginRenderFn, grid: GridRequest, plugin_id: impl Into<String>, is_overlay: bool) -> Self {
+        Self { key: String::new(), grid, content: TileContent::V3Custom { render_fn, plugin_id: plugin_id.into() }, is_overlay }
     }
 
     /// 设置排序 key（builder 风格，链式调用）。
@@ -160,6 +166,8 @@ pub struct RenderCtx<'a> {
     pub align: Align,
     /// v3 render 函数指针。v1/v2 为 None。
     pub render_fn: Option<monitor_plugin_abi::v3::PluginRenderFn>,
+    /// 是否为覆盖模式（v3 来自 PluginInfoV3.display_mode == Overlay）。v1/v2 恒为 false。
+    pub is_overlay: bool,
 }
 
 /// 可渲染：把数据转换成 Tile
@@ -184,17 +192,19 @@ impl Renderable for Metric {
                     unit: v.unit.clone(),
                     level: v.level,
                 },
+                is_overlay: false,
             },
             Metric::V2(v) => Tile {
                 // v2 一个插件 = 一个整体，key = pluginId$pluginId
                 key: MetricKey::new(ctx.plugin_id, ctx.plugin_id),
                 grid: ctx.grid,
                 content: TileContent::V2Text { cells: v.cells.clone(), align: ctx.align, level: v.level },
+                is_overlay: false,
             },
             Metric::V3(m) => {
                 // v3：key = pluginId$pluginId，Custom 自绘
                 let render_fn = ctx.render_fn.expect("v3 Metric 缺少 render_fn");
-                Tile::v3(render_fn, ctx.grid, &m.plugin_id).with_key(MetricKey::new(&m.plugin_id, &m.plugin_id))
+                Tile::v3(render_fn, ctx.grid, &m.plugin_id, ctx.is_overlay).with_key(MetricKey::new(&m.plugin_id, &m.plugin_id))
             }
         }
     }

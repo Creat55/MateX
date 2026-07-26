@@ -21,44 +21,33 @@
 //  v3 metric 由 PluginInfoV3.grid 声明（cols ≤ 3）。
 //  cell 不可分割：必须一次性分配整个 rows×cols 的连续矩形。
 //
-//  排版算法
-//  --------
-//  贪心列优先扫描。对每个 cell，按「从左到右、每列内从上到下」的顺序
-//  逐格试探，找首个能完整容纳该 cell 矩形的空闲位置，立即占位。
+//  两阶段排版算法
+//  --------------
+//  阶段 1（贪心列优先扫描）：对所有 non-overlay tiles 按现有算法排版，
+//    得到基础 layout（每个 tile 的网格坐标）。
 //
-//  举例（2 行网格，放入 2×1 的 cell）：
+//  阶段 2（覆盖匹配）：对每个 overlay tile，在已排好的网格中找一块
+//    rows×cols 的连续矩形，要求矩形内所有 cell 都是 v1 且未被覆盖。
+//    找到后：标记这些 v1 cell 为 suppressed（本帧不渲染），overlay
+//    占用此位置（grid 坐标 = 矩形左上角）。
+//    找不到：降级为普通 tile，走贪心扫描新起一列。
 //
-//      列 0    列 1
-//     ┌─────┬─────┐
-//     │  A  │  ?  │  row 0   ← 已被 A 占用
-//     ├─────┼─────┤
-//     │  ?  │  ?  │  row 1   ← 空闲
-//     └─────┴─────┘
-//
-//  2×1 需要一整列两行都空。列 0 的 row 1 虽空但 row 0 被占，放不下；
-//  扫描到列 1，row 0 和 row 1 都空，占位成功。
-//
-//  占位图容量
-//  ----------
-//  Occupancy 在创建时按 `3 * cells.len() + 1` 预分配列数。每个 cell 最多
-//  占 3 列，N 个 cell 最坏占 3N 列，预分配 3N+1 保证扫描必定命中空闲位。
-//  因此无需懒扩展、无需 ensure_col、无需兜底分支。
+//  自愈机制：overlay 插件 fetch 返回 false 时不产生 tile → layout 中
+//    无 overlay → v1 cell 不被标记 suppressed → 自动恢复显示。
 //
 //  缓存策略
 //  --------
-//  layout / count_columns 会在 window_proc 多处高频调用（WM_TIMER、
-//  WM_HOST_COMMAND_WAKE、WM_DISPLAY_CHANGED 等），每次都重排太浪费。模块内部
-//  维护一个全局 Occupancy + LayoutCache：
-//    1. 结构指纹 = 每个 cell 的 (grid.rows, grid.cols) 序列。
+//  layout / count_columns 会在 window_proc 多处高频调用，模块内部维护
+//  全局 Occupancy + LayoutCache：
+//    1. 结构指纹 = 每个 cell 的 (rows, cols, is_overlay) 序列。
 //    2. 指纹匹配 → 直接返回缓存的 Layout（零计算）。
-//    3. 指纹不匹配 → 清空 Occupancy → 重新贪心排版 → 更新缓存。
-//  文本/数值变化不改变指纹，不触发重排。只有插件增删、grid 变化、
-//  顺序调整才重排。
+//    3. 指纹不匹配 → 清空 Occupancy → 重新排版 → 更新缓存。
+//  文本/数值变化不改变指纹，不触发重排。
 // =====================================================================
 
 use std::sync::Mutex;
 
-use super::Tile;
+use super::{Tile, TileContent};
 
 /// 网格固定 2 行。
 pub const GRID_ROWS: usize = 2;
@@ -75,13 +64,11 @@ pub const GRID_ROWS: usize = 2;
 // =====================================================================
 
 /// 占位图：每列 GRID_ROWS 个 bool，true = 已被占用。全局复用，按需扩容。
-/// 2维数组，默认2行n列，全false
 struct Occupancy {
     cols: Vec<[bool; GRID_ROWS]>,
 }
 
 impl Occupancy {
-    /// 空的占位图（用于 const 初始化全局变量）。
     const fn new() -> Self {
         Self { cols: Vec::new() }
     }
@@ -94,7 +81,6 @@ impl Occupancy {
         }
     }
 
-    /// 查询 (col, row) 是否空闲。
     #[inline]
     fn is_free(&self, col: usize, row: usize) -> bool {
         !self.cols[col][row]
@@ -103,7 +89,6 @@ impl Occupancy {
     /// 为一个 cols×rows 的矩形寻找首个可放置位置，找到后立即占位并返回坐标。
     ///
     /// 扫描顺序：列优先——外层遍历列（从左到右），内层遍历行（从上到下）。
-    /// row 上界：矩形高度为 rows，起点需满足 `row + rows <= GRID_ROWS`。
     fn occupy_rectangle(&mut self, cols: usize, rows: usize) -> (usize, usize) {
         for col in 0..self.cols.len() {
             let row_limit = GRID_ROWS - rows;
@@ -117,7 +102,6 @@ impl Occupancy {
         panic!("逻辑错误：预分配空间绝对足够放置 {}×{} 矩形", cols, rows)
     }
 
-    /// 检查以 (col, row) 为左上角的 cols×rows 矩形是否全部空闲。
     fn rect_free(&self, col: usize, row: usize, cols: usize, rows: usize) -> bool {
         for y in row..row + rows {
             for x in col..col + cols {
@@ -129,7 +113,6 @@ impl Occupancy {
         true
     }
 
-    /// 标记以 (col, row) 为左上角的 cols×rows 矩形为已占用。
     fn mark_rect(&mut self, col: usize, row: usize, cols: usize, rows: usize) {
         for y in row..row + rows {
             for x in col..col + cols {
@@ -142,27 +125,25 @@ impl Occupancy {
     fn used_column_count(&self) -> usize {
         for (idx, col) in self.cols.iter().enumerate() {
             if !col[0] && !col[1] {
-                return idx; // 改为 idx
+                return idx;
             }
         }
-        self.cols.len() // 全部占满
+        self.cols.len()
     }
 }
 
 // =====================================================================
 //  公开 API
-//  ---------------------------------------------------------------------
-//  layout：把 cells 排入网格，返回每个 cell 的网格坐标 + 总列数。
-//  count_columns：仅统计列数（供窗口宽度计算用）。
 // =====================================================================
 
 /// 一个 cell 在网格中的放置位置（纯网格坐标，无像素信息）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PlacedCell {
-    /// 左上角列索引
     pub col: usize,
-    /// 左上角行索引
     pub row: usize,
+    /// 是否被 overlay 覆盖（true = 该 v1 cell 本帧不渲染，位置让给 overlay）。
+    /// 仅 non-overlay tile 可能为 true；overlay tile 恒为 false。
+    pub suppressed: bool,
 }
 
 /// 排版结果：每个 cell 的网格位置 + 总列数。
@@ -178,91 +159,183 @@ pub struct Layout {
 //  LayoutCache：全局排版缓存
 //  ---------------------------------------------------------------------
 //  Occupancy 全局复用（不每次 new），Layout 缓存按结构指纹命中。
-//  指纹 = 每个 cell 的 (grid.rows, grid.cols) 序列，顺序敏感。
+//  指纹 = 每个 cell 的 (rows, cols, is_overlay) 序列，顺序敏感。
 //  文本/数值变化不改变指纹 → 不触发重排。
 // =====================================================================
 
 struct LayoutCache {
-    /// 全局复用的占位图，清空时只重置 bool 不重新分配。
     occupancy: Occupancy,
-    /// 上次排版时的结构指纹，用于判断是否可以命中缓存。
-    fingerprint: Vec<(u8, u8)>,
-    /// 缓存的排版结果。
+    /// 结构指纹：(rows, cols, is_overlay) 三元组序列
+    fingerprint: Vec<(u8, u8, bool)>,
     cached: Option<Layout>,
-    /// 缓存版本号：每次缓存失效（invalidate 或重新排版）时 +1。
-    /// 外部可通过 version() 对比判断布局是否变化。
-    version: u64,
 }
 
 impl LayoutCache {
     const fn new() -> Self {
-        Self { occupancy: Occupancy::new(), fingerprint: Vec::new(), cached: None, version: 0 }
+        Self { occupancy: Occupancy::new(), fingerprint: Vec::new(), cached: None }
     }
 
     /// 判断 tiles 的结构指纹是否与缓存一致（命中则无需重排）。
     fn matches(&self, tiles: &[Tile]) -> bool {
         self.cached.is_some()
             && self.fingerprint.len() == tiles.len()
-            && tiles.iter().zip(self.fingerprint.iter()).all(|(c, &(rows, cols))| c.grid.rows == rows && c.grid.cols == cols)
+            && tiles
+                .iter()
+                .zip(self.fingerprint.iter())
+                .all(|(c, &(rows, cols, is_overlay))| {
+                    c.grid.rows == rows && c.grid.cols == cols && c.is_overlay == is_overlay
+                })
     }
 }
 
 static CACHE: Mutex<LayoutCache> = Mutex::new(LayoutCache::new());
 
 /// 排版函数：把 tiles 排入 2 行网格，返回每个 cell 的网格坐标 + 总列数。
-/// 纯逻辑，不涉及像素坐标。渲染层根据 (col, row) 自行计算像素位置。
-/// 内部带结构指纹缓存：更新缓存或者直接取缓存： tiles 的 grid 布局不变时直接返回缓存结果，零计算。
+///
+/// 两阶段算法：
+/// 1. 贪心排版所有 non-overlay tiles
+/// 2. 对每个 overlay tile 找连续 v1 矩形覆盖；找不到则降级为普通 tile
 pub fn layout(tiles: &[Tile]) -> Layout {
     let mut cache = CACHE.lock().unwrap();
 
-    // ---- 缓存命中：结构指纹匹配，直接返回 ----
+    // ---- 缓存命中 ----
     if cache.matches(tiles) {
         return cache.cached.clone().unwrap();
     }
 
-    // ---- 缓存未命中：清空 Occupancy → 重新贪心排版(允许扩容) ----
-    cache.occupancy.reset_with_capacity(tiles.len() * 3);
+    // ---- 缓存未命中：两阶段排版 ----
+    cache.occupancy.reset_with_capacity(tiles.len() * 3 + 2);
 
-    // 占位，并记录每个插件的起点坐标(x,y)
-    let placements: Vec<PlacedCell> = tiles
-        .iter()
-        .map(|cell| {
-            let cols = cell.grid.cols as usize;
-            let rows = cell.grid.rows as usize;
-            let (col, row) = cache.occupancy.occupy_rectangle(cols, rows);
-            PlacedCell { col, row }
-        })
-        .collect();
+    // 结果数组：与 tiles 同序，先全部初始化为 (0,0,false)
+    let mut placements: Vec<PlacedCell> = vec![PlacedCell { col: 0, row: 0, suppressed: false }; tiles.len()];
+
+    // 阶段 1：贪心排版 non-overlay tiles，记录网格坐标
+    for (i, tile) in tiles.iter().enumerate() {
+        if tile.is_overlay {
+            continue; // overlay 延后到阶段 2
+        }
+        let cols = tile.grid.cols as usize;
+        let rows = tile.grid.rows as usize;
+        let (col, row) = cache.occupancy.occupy_rectangle(cols, rows);
+        placements[i] = PlacedCell { col, row, suppressed: false };
+    }
+
+    // 构建网格→tile 索引映射（阶段 2 查找用）
+    // grid_map[(col, row)] = Some(tile_index) 表示该格被某个 non-overlay tile 占用
+    let used_cols = cache.occupancy.cols.len();
+    let mut grid_map: Vec<Vec<Option<usize>>> = vec![vec![None; GRID_ROWS]; used_cols];
+    for (i, tile) in tiles.iter().enumerate() {
+        if tile.is_overlay {
+            continue;
+        }
+        let p = placements[i];
+        for dc in 0..tile.grid.cols as usize {
+            for dr in 0..tile.grid.rows as usize {
+                grid_map[p.col + dc][p.row + dr] = Some(i);
+            }
+        }
+    }
+
+    // 阶段 2：为每个 overlay tile 找连续 v1 矩形覆盖
+    for (i, tile) in tiles.iter().enumerate() {
+        if !tile.is_overlay {
+            continue;
+        }
+        let cols = tile.grid.cols as usize;
+        let rows = tile.grid.rows as usize;
+
+        match find_overlay_slot(&grid_map, &placements, tiles, cols, rows) {
+            Some((col, row, suppressed_indices)) => {
+                // 标记被覆盖的 v1 cell
+                for idx in &suppressed_indices {
+                    placements[*idx].suppressed = true;
+                }
+                // overlay 占用此位置（不标记 occupancy，因为它复用 v1 的空间）
+                placements[i] = PlacedCell { col, row, suppressed: false };
+                // 更新 grid_map：被覆盖的位置现在归属 overlay tile
+                for dc in 0..cols {
+                    for dr in 0..rows {
+                        grid_map[col + dc][row + dr] = Some(i);
+                    }
+                }
+            }
+            None => {
+                // 降级：找不到合适的 v1 矩形，走贪心扫描新起一列
+                let (col, row) = cache.occupancy.occupy_rectangle(cols, rows);
+                placements[i] = PlacedCell { col, row, suppressed: false };
+            }
+        }
+    }
 
     let total_cols = cache.occupancy.used_column_count();
     let result = Layout { placements, total_cols };
 
     // ---- 更新缓存 ----
     cache.fingerprint.clear();
-    cache.fingerprint.extend(tiles.iter().map(|c| (c.grid.rows, c.grid.cols)));
+    cache
+        .fingerprint
+        .extend(tiles.iter().map(|c| (c.grid.rows, c.grid.cols, c.is_overlay)));
     cache.cached = Some(result.clone());
-    cache.version = cache.version.wrapping_add(1);
 
     result
 }
 
-/// 仅统计需要的列数（不计算网格坐标）。供窗口宽度计算用。
+/// 在已排好的网格中找一块 cols×rows 的连续矩形，要求矩形内所有 cell 都是 v1
+/// 且未被覆盖（suppressed=false）。
 ///
-/// 与 [`layout`] tiles 结构不变时零计算。
+/// 返回 (col, row, 被覆盖的 tile 索引列表)。
+///
+/// 扫描策略：列优先（与贪心排版一致），从左到右、从上到下找首个满足条件的矩形。
+fn find_overlay_slot(
+    grid_map: &[Vec<Option<usize>>],
+    placements: &[PlacedCell],
+    tiles: &[Tile],
+    cols: usize,
+    rows: usize,
+) -> Option<(usize, usize, Vec<usize>)> {
+    let col_limit = grid_map.len().saturating_sub(cols);
+    let row_limit = GRID_ROWS - rows;
+
+    for col in 0..=col_limit {
+        for row in 0..=row_limit {
+            let mut indices = Vec::with_capacity(cols * rows);
+            let mut ok = true;
+
+            for dc in 0..cols {
+                for dr in 0..rows {
+                    match grid_map.get(col + dc).and_then(|c| c.get(row + dr)).copied().flatten() {
+                        Some(tile_idx) => {
+                            // 必须是 v1 cell 且未被覆盖
+                            let is_v1 = matches!(tiles[tile_idx].content, TileContent::V1Text { .. });
+                            let not_suppressed = !placements[tile_idx].suppressed;
+                            if is_v1 && not_suppressed {
+                                indices.push(tile_idx);
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        None => {
+                            // 空格不行——overlay 必须覆盖已有的 v1，不能占空位
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+
+            if ok && indices.len() == cols * rows {
+                return Some((col, row, indices));
+            }
+        }
+    }
+    None
+}
+
+/// 仅统计需要的列数（不计算网格坐标）。供窗口宽度计算用。
 pub fn count_columns(tiles: &[Tile]) -> usize {
     layout(tiles).total_cols
-}
-
-/// 使缓存失效。下次调 layout / count_columns 时强制重新排版。
-/// 用于 metric 开关切换、插件增删等导致结构变化的场景。
-pub fn invalidate() {
-    let mut cache = CACHE.lock().unwrap();
-    cache.cached = None;
-    cache.fingerprint.clear();
-    cache.version = cache.version.wrapping_add(1);
-}
-
-/// 当前缓存版本号。可用于外部判断布局是否自上次查询后发生变化。
-pub fn version() -> u64 {
-    CACHE.lock().unwrap().version
 }

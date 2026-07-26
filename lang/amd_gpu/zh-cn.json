@@ -1,0 +1,22 @@
+{
+  "plugin": {
+    "name": "AMD GPU 监控",
+    "description": "AMD 显卡监控（基于 ADL）"
+  },
+  "metric": {
+    "usage": { "name": "GPU使用率", "description": "GPU 利用率" },
+    "temp": { "name": "GPU温度", "description": "GPU 温度 (°C)" },
+    "mem_total": { "name": "总显存", "description": "总显存 (GB)" },
+    "power": { "name": "GPU功耗", "description": "GPU 功耗 (W)" }
+  },
+  "label": {
+    "gpu": "GPU：",
+    "vram_total": "显存总："
+  },
+  "unit": {
+    "percent": "%",
+    "celsius": "℃",
+    "gb": "GB",
+    "watt": "W"
+  }
+}

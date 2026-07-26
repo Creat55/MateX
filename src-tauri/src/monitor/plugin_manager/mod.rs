@@ -74,7 +74,7 @@ impl PluginManager {
         for plugin in &self.plugins {
             let pid = plugin.id();
             let align = align_map.get(pid).copied().unwrap_or(Align::Right);
-            let ctx = RenderCtx { plugin_id: pid, grid: plugin.grid(), align, render_fn: plugin.render_fn() };
+            let ctx = RenderCtx { plugin_id: pid, grid: plugin.grid(), align, render_fn: plugin.render_fn(), is_overlay: plugin.is_overlay() };
             for metric in plugin.fetch() {
                 let cell = metric.render(&ctx);
                 keyed.push((cell.key.clone(), cell));

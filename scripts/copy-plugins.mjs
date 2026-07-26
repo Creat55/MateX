@@ -25,7 +25,7 @@ const ext = process.platform === 'win32' ? 'dll' : 'so'
 const dstDir = join(root, 'src-tauri', 'resources')
 mkdirSync(dstDir, { recursive: true })
 
-const plugins = ['nvml_plugin', 'sysinfo_plugin', 'amdgpu_plugin', 'weather_plugin', 'clipboard_plugin', 'music_player_plugin']
+const plugins = ['nvml_plugin', 'sysinfo_plugin', 'amdgpu_plugin', 'weather_plugin', 'clipboard_plugin', 'music_player_plugin', 'mic_camera_monitor', 'smzdm_plugin', 'email_monitor_plugin']
 
 for (const name of plugins) {
   const src = join(root, 'target', profile, `${name}.${ext}`)

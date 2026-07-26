@@ -172,10 +172,10 @@ pub unsafe extern "C" fn plugin_abi_version() -> u32 {
 pub unsafe extern "C" fn plugin_get_info() -> *const PluginInfo {
     static INFO: PluginInfo = PluginInfo {
         id: c"amd_gpu".as_ptr(),
-        name: c"AMD GPU Monitor".as_ptr(),
+        name: c"plugin.name".as_ptr(),
         version: c"1.0.0".as_ptr(),
         author: c"Creat.wu".as_ptr(),
-        description: c"AMD 显卡监控（基于 ADL）".as_ptr(),
+        description: c"plugin.description".as_ptr(),
         metric_count: METRIC_SETTINGS.len() as u32,
         metrics: METRIC_SETTINGS.as_ptr(),
     };
@@ -186,26 +186,26 @@ pub unsafe extern "C" fn plugin_get_info() -> *const PluginInfo {
 static METRIC_SETTINGS: [MetricInfo; 4] = [
     MetricInfo {
         id: c"usage".as_ptr(),
-        name: c"GPU使用率".as_ptr(),
-        description: c"GPU 利用率".as_ptr(),
+        name: c"metric.usage.name".as_ptr(),
+        description: c"metric.usage.description".as_ptr(),
         enabled: true,
     },
     MetricInfo {
         id: c"temp".as_ptr(),
-        name: c"GPU温度".as_ptr(),
-        description: c"GPU 温度 (°C)".as_ptr(),
+        name: c"metric.temp.name".as_ptr(),
+        description: c"metric.temp.description".as_ptr(),
         enabled: true,
     },
     MetricInfo {
         id: c"mem_total".as_ptr(),
-        name: c"总显存".as_ptr(),
-        description: c"总显存 (GB)".as_ptr(),
+        name: c"metric.mem_total.name".as_ptr(),
+        description: c"metric.mem_total.description".as_ptr(),
         enabled: false,
     },
     MetricInfo {
         id: c"power".as_ptr(),
-        name: c"GPU功耗".as_ptr(),
-        description: c"GPU 功耗 (W)".as_ptr(),
+        name: c"metric.power.name".as_ptr(),
+        description: c"metric.power.description".as_ptr(),
         enabled: true,
     },
 ];
@@ -363,10 +363,10 @@ pub unsafe extern "C" fn plugin_fetch(mask: u32, count_out: *mut u32) -> *const 
                 let usage = activity.iActivityPercent.clamp(0, 100) as f64;
                 metrics.push(MetricValue {
                     metric_id: c"usage".as_ptr(),
-                    label: c"GPU：".as_ptr(),
+                    label: c"label.gpu".as_ptr(),
                     value: usage,
                     decimals: 1,
-                    unit: c"%".as_ptr(),
+                    unit: c"unit.percent".as_ptr(),
                     level: 0,
                 });
             }
@@ -387,10 +387,10 @@ pub unsafe extern "C" fn plugin_fetch(mask: u32, count_out: *mut u32) -> *const 
                 let temperature = (temp.iTemperature as f64 / 1000.0).round();
                 metrics.push(MetricValue {
                     metric_id: c"temp".as_ptr(),
-                    label: c"GPU：".as_ptr(),
+                    label: c"label.gpu".as_ptr(),
                     value: temperature,
                     decimals: 0,
-                    unit: c"℃".as_ptr(),
+                    unit: c"unit.celsius".as_ptr(),
                     level: 0,
                 });
             }
@@ -411,10 +411,10 @@ pub unsafe extern "C" fn plugin_fetch(mask: u32, count_out: *mut u32) -> *const 
                 let mem_total = mem_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
                 metrics.push(MetricValue {
                     metric_id: c"mem_total".as_ptr(),
-                    label: c"显存总：".as_ptr(),
+                    label: c"label.vram_total".as_ptr(),
                     value: mem_total,
                     decimals: 0,
-                    unit: c"GB".as_ptr(),
+                    unit: c"unit.gb".as_ptr(),
                     level: 0,
                 });
             }
@@ -433,10 +433,10 @@ pub unsafe extern "C" fn plugin_fetch(mask: u32, count_out: *mut u32) -> *const 
                 let power_w = (power as f64 / 100.0).round();
                 metrics.push(MetricValue {
                     metric_id: c"power".as_ptr(),
-                    label: c"GPU：".as_ptr(),
+                    label: c"label.gpu".as_ptr(),
                     value: power_w,
                     decimals: 0,
-                    unit: c"W".as_ptr(),
+                    unit: c"unit.watt".as_ptr(),
                     level: 0,
                 });
             }

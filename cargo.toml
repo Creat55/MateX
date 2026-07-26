@@ -9,6 +9,8 @@ members = [
     "clipboard_plugin",
     "music_player_plugin",
     "email_monitor_plugin",
+    "mic_camera_monitor",
+    "smzdm_plugin",
 ]
 resolver = "2"
 

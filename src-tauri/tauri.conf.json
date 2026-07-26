@@ -24,17 +24,24 @@
         "url": "index.html#/pet",
         "width": 400,
         "height": 300,
+        "x": 100,
+        "y": 100,
         "decorations": false,
         "transparent": true,
         "alwaysOnTop": true,
         "skipTaskbar": true,
-        "resizable": false,
+        "resizable": true,
         "visible": true,
         "shadow": false
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self' petasset: http://petasset.localhost http://localhost:1420; img-src 'self' petasset: http://petasset.localhost data: blob:; connect-src 'self' petasset: http://petasset.localhost http://ipc.localhost ipc: http://localhost:1420; script-src 'self' 'unsafe-eval' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self' data:",
+      "dangerousDisableAssetCspModification": true,
+      "assetProtocol": {
+        "enable": true,
+        "scope": ["**"]
+      }
     }
   },
   "bundle": {
@@ -48,7 +55,9 @@
       "icons/icon.ico"
     ],
     "resources": [
-      "resources/*"
+      "resources/*",
+      "resources/lang/**/*",
+      "resources/pet/**/*"
     ],
     "windows": {
       "wix": {

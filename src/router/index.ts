@@ -5,8 +5,8 @@ const routes: RouteRecordRaw[] = [
     path: '/pet',
     name: 'pet',
     component: () => import('@/views/Pet.vue'),
-    // 桌宠窗口：不显示在侧边栏，独立透明窗口加载
-    meta: { title: '桌宠', standalone: true },
+    // 桌面伴侣窗口：不显示在侧边栏，独立透明窗口加载
+    meta: { titleKey: 'menu.pet', standalone: true },
   },
   {
     path: '/',
@@ -20,25 +20,31 @@ const routes: RouteRecordRaw[] = [
     path: '/settings/metrics',
     name: 'metrics',
     component: () => import('@/views/MetricsSettings.vue'),
-    meta: { title: '指标开关', icon: 'i-ion-toggle' },
+    meta: { titleKey: 'menu.metrics', icon: 'i-ion-toggle' },
   },
   {
     path: '/settings/plugins',
     name: 'plugins',
     component: () => import('@/views/PluginSettings.vue'),
-    meta: { title: '插件配置', icon: 'i-ion-options-outline' },
+    meta: { titleKey: 'menu.plugins', icon: 'i-ion-options-outline' },
   },
   {
     path: '/settings/display',
     name: 'display',
     component: () => import('@/views/DisplaySettings.vue'),
-    meta: { title: '窗口调整', icon: 'i-ion-color-palette-outline' },
+    meta: { titleKey: 'menu.display', icon: 'i-ion-color-palette-outline' },
+  },
+  {
+    path: '/settings/companion',
+    name: 'companion',
+    component: () => import('@/views/PetCompanion.vue'),
+    meta: { titleKey: 'menu.pet_companion', icon: 'i-ion-heart-outline' },
   },
   {
     path: '/about',
     name: 'about',
     component: () => import('@/views/About.vue'),
-    meta: { title: '关于', icon: 'i-ion-information-circle-outline' },
+    meta: { titleKey: 'menu.about', icon: 'i-ion-information-circle-outline' },
   },
 ]
 

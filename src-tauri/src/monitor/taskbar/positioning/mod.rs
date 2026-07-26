@@ -10,7 +10,10 @@
 //  首次启动时由 detect_initial_position_mode() 自动判断并写入配置，
 //  之后用户可手动修改。
 //
-//  图标区探测优先 Win10 HWND（微秒级），失败回退 Win11 UIA。
+//  图标区探测策略（HWND 优先，UIA 备选）：
+//    win11::find_icons_area 内部先试 HWND（ReBarWindow32→MSTaskSwWClass），
+//    失败才试 UIA（TaskbarFrame + StartButton）。HWND 路径微秒级且稳定，
+//    UIA 路径作为 Win11 22H2+ 原生任务栏的兜底。
 //  Icons 模式下探测失败或结果不合理（x<0）都回退到托盘区左边。
 //
 //  依赖关系：PositionMode / TaskbarParams / DPI 缓存定义在 geometry.rs，
@@ -27,7 +30,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::monitor::taskbar::geometry::{DpiScale, PositionMode, ScaledParams};
 
 // 重新导出：win11 的 START_DEFAULT_WIDTH 供 geometry 用
-pub use win11::START_DEFAULT_WIDTH;
+// invalidate_uia_cache 供 monitor 线程在任务栏位置变化时调用
+pub use win11::{invalidate_uia_cache, START_DEFAULT_WIDTH};
 
 /// 首次启动自动检测定位模式。
 ///
@@ -59,7 +63,7 @@ pub fn detect_initial_position_mode() -> PositionMode {
             return PositionMode::Icons;
         }
     } else {
-        // Win11 原生
+        // Win11 原生（win11::find_icons_area 内部 HWND 优先 → UIA 备选）
         if win11::is_centered(taskbar_hwnd, &taskbar_rect) {
             return PositionMode::Icons;
         }
@@ -78,14 +82,19 @@ pub fn detect_initial_position_mode() -> PositionMode {
 ///   - Icons → 走图标区左边（探测失败或 x<0 回退到托盘区）
 ///   - Tray  → 走托盘区左边
 ///
+/// 探测顺序：win11::find_icons_area 内部 HWND 优先（ReBarWindow32→MSTaskSwWClass），
+/// 失败才试 UIA。win10::find_icons_area 作为额外兜底（与 win11 HWND 路径相同，
+/// 但语义上明确表示 Win10 经典任务栏）。
+///
 /// 参数 sp 已含 DPI 缩放，dpi 仅用于缩放 START_DEFAULT_WIDTH 常量。
 pub fn horizontal_x(sp: &ScaledParams, dpi: DpiScale, taskbar_hwnd: HWND, taskbar_rect: &RECT, window_width: i32) -> i32 {
     let start_reserved = dpi.scale(START_DEFAULT_WIDTH);
 
     match sp.position_mode {
         PositionMode::Icons => {
-            // 优先 Win10 HWND 探测，失败回退 Win11
-            let icons_rect = win10::find_icons_area(taskbar_hwnd).or_else(|| win11::find_icons_area(taskbar_hwnd));
+            // win11::find_icons_area 内部 HWND 优先 → UIA 备选
+            let icons_rect = win11::find_icons_area(taskbar_hwnd)
+                .or_else(|| win10::find_icons_area(taskbar_hwnd));
             if let Some(icons_rect) = icons_rect {
                 let x = icons_rect.left - window_width - sp.tray_gap - start_reserved;
                 if x >= 0 {

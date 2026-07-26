@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use monitor_plugin_abi::v3::{
-    HostApiV3, HostRenderApi, HostTarget, INPUT_KEYBOARD, KeyEvent, MOD_CTRL, MOD_SHIFT,
+    DisplayMode, HostApiV3, HostRenderApi, HostTarget, INPUT_KEYBOARD, KeyEvent, MOD_CTRL, MOD_SHIFT,
     PluginInfoV3, TEXT_ALIGN_LEFT,
 };
 use monitor_plugin_abi::{
@@ -82,22 +82,6 @@ static PROVIDER_OPTIONS: ProviderOptions = ProviderOptions {
     ],
 };
 
-/// 显示内容选项
-#[repr(C)]
-struct DisplayContentOptions {
-    ptrs: [*const c_char; 4],
-}
-unsafe impl Sync for DisplayContentOptions {}
-
-static DISPLAY_CONTENT_OPTIONS: DisplayContentOptions = DisplayContentOptions {
-    ptrs: [
-        c"sender".as_ptr(),
-        c"subject".as_ptr(),
-        c"both".as_ptr(),
-        std::ptr::null(),
-    ],
-};
-
 // =====================================================================
 //  配置项定义
 // =====================================================================
@@ -105,75 +89,75 @@ static DISPLAY_CONTENT_OPTIONS: DisplayContentOptions = DisplayContentOptions {
 static CONFIG_ITEMS: [ConfigItem; 8] = [
     ConfigItem {
         key: c"provider".as_ptr(),
-        label: c"邮箱服务商".as_ptr(),
+        label: c"config.provider.label".as_ptr(),
         kind: CONFIG_KIND_SELECT,
         default_value: c"imap.qq.com:993".as_ptr(),
         options: PROVIDER_OPTIONS.ptrs.as_ptr(),
-        description: c"选择邮箱服务商（自动填充 IMAP 服务器）".as_ptr(),
+        description: c"config.provider.description".as_ptr(),
     },
     ConfigItem {
         key: c"imap_host".as_ptr(),
-        label: c"IMAP 服务器".as_ptr(),
+        label: c"config.imap_host.label".as_ptr(),
         kind: CONFIG_KIND_TEXT,
         default_value: c"imap.qq.com".as_ptr(),
         options: std::ptr::null(),
-        description: c"IMAP 服务器地址（如 imap.gmail.com）".as_ptr(),
+        description: c"config.imap_host.description".as_ptr(),
     },
     ConfigItem {
         key: c"imap_port".as_ptr(),
-        label: c"IMAP 端口".as_ptr(),
+        label: c"config.imap_port.label".as_ptr(),
         kind: CONFIG_KIND_NUMBER,
         default_value: c"993".as_ptr(),
         options: std::ptr::null(),
-        description: c"IMAP 端口（SSL 通常为 993）".as_ptr(),
+        description: c"config.imap_port.description".as_ptr(),
     },
     ConfigItem {
         key: c"username".as_ptr(),
-        label: c"账号".as_ptr(),
+        label: c"config.username.label".as_ptr(),
         kind: CONFIG_KIND_TEXT,
         default_value: c"".as_ptr(),
         options: std::ptr::null(),
-        description: c"邮箱地址（如 user@gmail.com）".as_ptr(),
+        description: c"config.username.description".as_ptr(),
     },
     ConfigItem {
         key: c"password".as_ptr(),
-        label: c"密码".as_ptr(),
+        label: c"config.password.label".as_ptr(),
         kind: CONFIG_KIND_TEXT,
         default_value: c"".as_ptr(),
         options: std::ptr::null(),
-        description: c"邮箱密码或应用专用密码（DPAPI 加密存储）".as_ptr(),
+        description: c"config.password.description".as_ptr(),
     },
     ConfigItem {
         key: c"poll_interval".as_ptr(),
-        label: c"轮询间隔(秒)".as_ptr(),
+        label: c"config.poll_interval.label".as_ptr(),
         kind: CONFIG_KIND_NUMBER,
         default_value: c"60".as_ptr(),
         options: std::ptr::null(),
-        description: c"轮询间隔（不支持 IDLE 的邮箱用，建议 60-300 秒）".as_ptr(),
+        description: c"config.poll_interval.description".as_ptr(),
     },
     ConfigItem {
         key: c"display_duration".as_ptr(),
-        label: c"显示时长(秒)".as_ptr(),
+        label: c"config.display_duration.label".as_ptr(),
         kind: CONFIG_KIND_NUMBER,
         default_value: c"10".as_ptr(),
         options: std::ptr::null(),
-        description: c"新邮件提醒显示时长".as_ptr(),
+        description: c"config.display_duration.description".as_ptr(),
     },
     ConfigItem {
         key: c"open_webmail_key".as_ptr(),
-        label: c"打开网页邮箱".as_ptr(),
+        label: c"config.open_webmail_key.label".as_ptr(),
         kind: CONFIG_KIND_HOTKEY,
         default_value: c"Ctrl+Shift+M".as_ptr(),
         options: std::ptr::null(),
-        description: c"快捷键打开对应 Web 邮箱登录页面".as_ptr(),
+        description: c"config.open_webmail_key.description".as_ptr(),
     },
 ];
 
 static PLUGIN_ID: &CStr = c"email_monitor";
-static PLUGIN_NAME: &CStr = c"邮件监控";
+static PLUGIN_NAME: &CStr = c"plugin.name";
 static PLUGIN_VERSION: &CStr = c"0.1.0";
 static PLUGIN_AUTHOR: &CStr = c"Creat.Wu";
-static PLUGIN_DESC: &CStr = c"IMAP 新邮件提醒，支持主流邮箱，快捷键打开 Web 邮箱";
+static PLUGIN_DESC: &CStr = c"plugin.description";
 
 static INFO: PluginInfoV3 = PluginInfoV3 {
     id: PLUGIN_ID.as_ptr(),
@@ -185,6 +169,7 @@ static INFO: PluginInfoV3 = PluginInfoV3 {
     configs: CONFIG_ITEMS.as_ptr(),
     grid: GridRequest { rows: 2, cols: 2 },
     input_mask: INPUT_KEYBOARD,
+    display_mode: DisplayMode::Overlay as u8,
 };
 
 // =====================================================================
@@ -218,9 +203,6 @@ static OPEN_WEBMAIL_KEY: Mutex<Option<KeyCombo>> = Mutex::new(None);
 
 /// 是否已初始化完成
 static IS_INITIALIZED: AtomicBool = AtomicBool::new(false);
-
-/// fetch 返回值：是否有新邮件需要显示
-static NEED_SHOW: AtomicBool = AtomicBool::new(false);
 
 /// 轮询间隔（秒），AtomicU64
 static POLL_INTERVAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(DEFAULT_POLL_INTERVAL);
@@ -541,12 +523,10 @@ fn try_start_poll_thread() {
     // 启动新线程
     let Some(state_arc) = MAIL_STATE.get() else { return };
     let poll_interval = POLL_INTERVAL.load(Ordering::Relaxed);
-    let display_duration = DISPLAY_DURATION.load(Ordering::Relaxed);
 
     let thread = PollThread::start(
         cfg,
         poll_interval,
-        display_duration,
         state_arc.clone(),
         || {
             // 新邮件到达回调
@@ -572,7 +552,6 @@ fn render_mail(
     dpi_scale: f32,
     mail: &imap::MailSummary,
 ) {
-    let cell_w = right - left;
     let cell_h = bottom - top;
     let row_h = cell_h / 2.0;
 

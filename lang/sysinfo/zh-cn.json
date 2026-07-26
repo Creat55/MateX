@@ -1,0 +1,52 @@
+{
+  "plugin": {
+    "name": "系统信息",
+    "description": "CPU/内存/温度/网络采集"
+  },
+  "metric": {
+    "cpu_usage": {
+      "name": "CPU使用率",
+      "description": "CPU 总使用率（%）"
+    },
+    "cpu_temp": {
+      "name": "CPU温度",
+      "description": "CPU 封装温度（°C）"
+    },
+    "mem_used": {
+      "name": "已用内存",
+      "description": "已用内存（GB）"
+    },
+    "mem_total": {
+      "name": "总内存",
+      "description": "总内存（GB）"
+    },
+    "mem_usage": {
+      "name": "内存使用率",
+      "description": "内存使用率（%）"
+    },
+    "net_download": {
+      "name": "下载速率",
+      "description": "网络下载速率（自适应）"
+    },
+    "net_upload": {
+      "name": "上传速率",
+      "description": "网络上传速率（自适应）"
+    }
+  },
+  "label": {
+    "cpu": "CPU：",
+    "memory": "内存：",
+    "total_memory": "总内存：",
+    "download": "下载↓",
+    "upload": "上传↑"
+  },
+  "unit": {
+    "percent": "%",
+    "celsius": "℃",
+    "gb": "GB",
+    "kb_s": "KB/s",
+    "mb_s": "MB/s",
+    "gb_s": "GB/s",
+    "b_s": "B/s"
+  }
+}

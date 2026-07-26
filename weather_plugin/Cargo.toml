@@ -13,8 +13,3 @@ windows = { version = "0.57", features = ["Win32_Networking_WinHttp"] }
 
 [lib]
 crate-type = ["cdylib"]
-
-[profile.release]
-lto = true
-strip = true
-panic = "abort"

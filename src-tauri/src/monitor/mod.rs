@@ -88,6 +88,12 @@ unsafe fn reposition_and_render(state: &mut AppState, hwnd: HWND, cells: &[Tile]
     if let Some((w, h)) = state.geometry.reposition(hwnd, layout.total_cols) {
         let _ = state.renderer.resize(w, h);
     }
+    // 分层窗口位置必须通过 UpdateLayeredWindow 的 pptDst 显式设置，
+    // SetWindowPos 更新的位置不会反映到 ULW（DWM 用上次 ULW 的位置渲染）。
+    // 因此 render 前把 last_position 同步给 Compositor。
+    if let Some((x, y)) = state.geometry.last_position() {
+        state.renderer.set_position(x, y);
+    }
     let _ = state.renderer.render(cells, &layout, reason);
 }
 
@@ -95,6 +101,12 @@ unsafe fn reposition_and_render(state: &mut AppState, hwnd: HWND, cells: &[Tile]
 /// Layout 由缓存提供（结构指纹匹配时零计算）。
 unsafe fn render_only(state: &mut AppState, cells: &[Tile], reason: RenderReason) {
     let layout = taskbar::engine::layout::layout(cells);
+    // 即使不 reposition，也要把上次位置同步给 Compositor：
+    // 窗口可能被其他路径（如 SetWindowPos 修复 Z 序）移动过，
+    // 而 ULW 的 pptDst 是位置的唯一权威来源。
+    if let Some((x, y)) = state.geometry.last_position() {
+        state.renderer.set_position(x, y);
+    }
     let _ = state.renderer.render(cells, &layout, reason);
 }
 
@@ -147,7 +159,7 @@ pub fn init_taskbar_monitor(app: &AppHandle, pm: Arc<plugin_manager::PluginManag
         // S_OK = 首次初始化，S_FALSE = 已初始化（忽略），RPC_E_CHANGED_MODE = 线程模式冲突（报错）。
         let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
         if hr.is_err() && hr != RPC_E_CHANGED_MODE {
-            return Err(AppError::BusinessLogic(format!("CoInitializeEx 失败: 0x{:08X}", hr.0 as u32)));
+            return Err(AppError::BusinessLogic(crate::t!("error.coinit", format!("0x{:08X}", hr.0 as u32))));
         }
 
         // ---- Win32 窗口创建 ----
@@ -166,7 +178,7 @@ pub fn init_taskbar_monitor(app: &AppHandle, pm: Arc<plugin_manager::PluginManag
             window_height_offset: display_state.window_height_offset,
             window_x_offset: display_state.window_x_offset,
             window_y_offset: display_state.window_y_offset,
-            tray_gap: 20,
+            tray_gap: 0,
             tray_fallback_offset: 200,
             cell_width: display_state.cell_width as i32,
             cell_gap_x: display_state.cell_gap_x as i32,
@@ -206,10 +218,20 @@ pub fn init_taskbar_monitor(app: &AppHandle, pm: Arc<plugin_manager::PluginManag
         let mut geometry = taskbar::GeometryManager::new(taskbar::current_params());
         let (init_x, init_y, init_w, init_h) = geometry.initial_rect(initial_column_count);
 
-        // 创建分层弹出窗口：WS_POPUP + WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT
-        // hWndParent = NULL，避免干扰系统任务栏 Z 序稳定性
+        // 创建分层弹出窗口：
+        //   WS_EX_LAYERED    : per-pixel alpha 分层窗口（UpdateLayeredWindow 上屏）
+        //   WS_EX_TOOLWINDOW : 不在任务栏/Alt+Tab 显示
+        //   WS_EX_TRANSPARENT: 鼠标穿透，不干扰任务栏交互
+        //   WS_EX_TOPMOST    : 与系统任务栏同层（任务栏本身是 TOPMOST），Z 序由 SetWindowPos 稳定控制
+        //   WS_EX_NOACTIVATE : ★ 不参与激活流程。窗口永不抢焦点，Windows 不会在 Tauri 主窗口
+        //                      隐藏/关闭时尝试激活 monitor。缺这个标志会导致：
+        //                      - Tauri 关闭后进程只剩 monitor popup，Windows 重排 activation/z-order
+        //                      - DWM 把 layered window 标记为 inactive（视觉变"淡"）
+        //                      - Win+D 显示桌面时 monitor 参与激活重排导致被隐藏
+        //                      配合 ShowWindow(SW_SHOWNOACTIVATE) + SetWindowPos(SWP_NOACTIVATE) 三重保证。
+        //   hWndParent = NULL：无 owner，避免干扰系统任务栏 Z 序稳定性。
         let hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             w!("TaskbarMonitorClass"),
             w!("TaskbarMonitor"),
             WS_POPUP,
@@ -223,7 +245,7 @@ pub fn init_taskbar_monitor(app: &AppHandle, pm: Arc<plugin_manager::PluginManag
             None,
         );
         if hwnd.0 == 0 {
-            return Err(AppError::BusinessLogic("CreateWindowExW 失败".into()));
+            return Err(AppError::BusinessLogic(crate::t!("error.create_window")));
         }
 
         // 存 HWND 到全局，供 WinEvent 钩子回调 PostMessage 用
@@ -277,14 +299,18 @@ pub fn init_taskbar_monitor(app: &AppHandle, pm: Arc<plugin_manager::PluginManag
             while running_bg.load(Ordering::Relaxed) {
                 let cells = pm_bg.fetch_tiles();
                 let fp = data_fingerprint(&cells);
-                // 只在数据指纹变化时 mark dirty + wake，避免无变化时的无意义渲染
-                let changed = {
+                // 区分布局变化（cells.len 变了）和内容变化（只是数值刷新）：
+                //   - 布局变化 → mark_layout_dirty → LayoutChanged 分支（fetch+layout+reposition+render）
+                //   - 内容变化 → mark_dirty → Dirty 分支（只 render，不 reposition）
+                //   - 无变化   → 跳过
+                let (changed, layout_changed) = {
                     let mut last = last_fp_bg.lock().unwrap();
                     if *last != fp {
+                        let prev_len = last.0;
                         *last = fp;
-                        true
+                        (true, prev_len != fp.0)
                     } else {
-                        false
+                        (false, false)
                     }
                 };
                 {
@@ -293,8 +319,11 @@ pub fn init_taskbar_monitor(app: &AppHandle, pm: Arc<plugin_manager::PluginManag
                 }
                 if changed {
                     if let Some(s) = scheduler::scheduler() {
-                        s.mark_dirty("collector");
-                        scheduler::wake_monitor();
+                        if layout_changed {
+                            s.mark_layout_dirty();
+                        } else {
+                            s.mark_dirty();
+                        }
                     }
                 }
 
@@ -375,11 +404,21 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
     }
     match msg {
         // ---- 前台窗口变化钩子发来的通知 ----
-        // 关键：这里只做快速全屏检测 + ShowWindow，不调 reposition_window。
-        // 原因：reposition_window 在 Win11 上会做 UIA 遍历（很慢），如果每次切窗口
-        // 都调，monitor 线程消息循环会被阻塞，鼠标光标变成 loading 转圈。
-        // 全屏检测本身很快（GetForegroundWindow + GetWindowRect），只有全屏状态
-        // 真的变化时才 ShowWindow，位置更新交给 500ms 的 reposition 定时器。
+        // 做两件事：
+        //   1. 快速全屏检测 + ShowWindow
+        //   2. Z 序检测 + 按需修复
+        //
+        // Z 序修复策略（解决 TranslucentTb/Win11 任务栏提升自己盖住 monitor 的问题）：
+        //   任务栏在切换窗口时会主动 SetWindowPos 提升自己到 TOPMOST 顶部，
+        //   导致 monitor 被盖住。这里用 GetWindow(GW_HWNDPREV) 检测上方是否有窗口，
+        //   仅在 Z 序被破坏时才调 SetWindowPos(HWND_TOP) 修复。
+        //
+        //   ★ 与"每次都调 SetWindowPos"的区别：
+        //   - 每次 都调 → 主动参与 Windows 激活流程，与 Explorer 竞争，DWM 标记 inactive
+        //   - 仅被破坏时调 → 不主动参与激活流程，只是被动修复，SWP_NOACTIVATE 保证不抢焦点
+        //   GetWindow 检测非常轻量（微秒级），不会阻塞消息循环。
+        //
+        // 不做 reposition_window（Win11 上 UIA 遍历很慢），位置更新交给 500ms 定时器。
         WM_FOREGROUND_CHANGED => {
             let state = get_state(hwnd);
             let now_fs = taskbar::is_fullscreen_active(hwnd);
@@ -391,6 +430,26 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                 } else {
                     // 退出全屏：恢复显示（位置由下次 reposition timer 校正）
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+
+            // Z 序修复：仅在非全屏 + Z 序被破坏时才调 SetWindowPos。
+            // 这样任务栏提升后，monitor 会在同一消息处理中立即恢复，延迟极小。
+            if !now_fs {
+                let need_z_fix = unsafe {
+                    let prev = GetWindow(hwnd, GW_HWNDPREV);
+                    prev.0 != 0
+                };
+                if need_z_fix {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOP,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                    );
                 }
             }
             LRESULT(0)
@@ -406,16 +465,18 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             // 从全局 CONFIG 同步最新参数（同时清 last_rect 缓存，强制 SetWindowPos）
             state.geometry.sync_from_global();
             let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
-            reposition_and_render(state, hwnd, &cells, RenderReason::DisplayChanged);
+            reposition_and_render(state, hwnd, &cells, RenderReason::LayoutChanged);
             LRESULT(0)
         }
         // ---- 任务栏位置/大小变化钩子发来的通知 ----
         // EVENT_OBJECT_LOCATIONCHANGE 监听到 Shell_TrayWnd 变化（隐藏/出现/移动），
         // 立即重新定位 + 修复 Z 序（0 延迟，替代 500ms 轮询）。
+        // 同时清空 UIA 图标区缓存：任务栏移动后图标区位置也变了，必须重新探测。
         WM_TASKBAR_LOCATION_CHANGED => {
+            taskbar::invalidate_uia_cache();
             let state = get_state(hwnd);
             let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
-            reposition_and_render(state, hwnd, &cells, RenderReason::Resize);
+            reposition_and_render(state, hwnd, &cells, RenderReason::LayoutChanged);
             LRESULT(0)
         }
         WM_TIMER => {
@@ -445,7 +506,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             // 分辨率变化：清缓存强制重新探测位置
             state.geometry.invalidate_cache();
             let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
-            reposition_and_render(state, hwnd, &cells, RenderReason::Resize);
+            reposition_and_render(state, hwnd, &cells, RenderReason::LayoutChanged);
             LRESULT(0)
         }
         // ---- DPI 变化（拖动到不同缩放的显示器 / 系统显示缩放调整）----
@@ -471,7 +532,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                 };
             }
             let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
-            reposition_and_render(state, hwnd, &cells, RenderReason::DpiChanged);
+            reposition_and_render(state, hwnd, &cells, RenderReason::LayoutChanged);
             LRESULT(0)
         }
         // ---- 全屏应用启动/退出时系统会广播此消息 ----
@@ -481,7 +542,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             // 设置变化可能影响任务栏可见性，立即重新定位（含显隐判断）
             let state = get_state(hwnd);
             let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
-            reposition_and_render(state, hwnd, &cells, RenderReason::Resize);
+            reposition_and_render(state, hwnd, &cells, RenderReason::LayoutChanged);
             LRESULT(0)
         }
         // ---- 窗口尺寸变化（兜底）----
@@ -495,7 +556,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             if w > 0 && h > 0 {
                 let _ = state.renderer.resize(w, h);
                 let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
-                render_only(state, &cells, RenderReason::Resize);
+                render_only(state, &cells, RenderReason::LayoutChanged);
             }
             LRESULT(0)
         }
@@ -545,7 +606,15 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                         // tile 内容变化 / 动画帧：
                         // 用缓存 cells 直接 render（采集线程已更新 monitor_data）
                         let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
-                        render_only(state, &cells, reason);
+                        // 防御性检查：如果列数变了（插件可能误调 request_redraw
+                        // 而非 request_layout_change），升级为 reposition。
+                        // layout() 带结构指纹缓存，这里调用零计算。
+                        let layout = taskbar::engine::layout::layout(&cells);
+                        if state.geometry.last_column_count() != Some(layout.total_cols) {
+                            reposition_and_render(state, hwnd, &cells, reason);
+                        } else {
+                            render_only(state, &cells, reason);
+                        }
                     }
                 }
             }

@@ -23,13 +23,14 @@
 mod clipboard_io;
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use monitor_plugin_abi::v3::{
-    ClipboardEvent, HostApiV3, HostRenderApi, HostTarget, INPUT_CLIPBOARD, INPUT_KEYBOARD,
-    KeyEvent, PluginInfoV3, TEXT_ALIGN_LEFT,
+    ClipboardEvent, DisplayMode, HostApiV3, HostRenderApi, HostTarget, INPUT_CLIPBOARD,
+    INPUT_KEYBOARD, KeyEvent, PluginInfoV3, TEXT_ALIGN_LEFT,
 };
 use monitor_plugin_abi::{ABI_VERSION_V3, ConfigItem, GridRequest};
 
@@ -42,9 +43,9 @@ const VK_V: u32 = 0x56;
 const VK_ESCAPE: u32 = 0x1B;
 
 // 渲染颜色（0xAARRGGBB）
+// 仅用两色：白色用于主要内容，灰色用于辅助信息，保持简洁统一。
 const COLOR_WHITE: u32 = 0xFFFFFFFF;
 const COLOR_DIM: u32 = 0xFF999999;
-const COLOR_HIGHLIGHT: u32 = 0xFFE8A838;
 
 // 遍历模式超时（ms）：进入 Browsing 后超过此时间无按键自动退出
 const BROWSE_TIMEOUT_MS: u64 = 5000;
@@ -57,30 +58,22 @@ const PASTE_DELAY_MS: u64 = 50;
 //  静态元数据
 // =====================================================================
 
-static CONFIG_ITEMS: [ConfigItem; 2] = [
+static CONFIG_ITEMS: [ConfigItem; 1] = [
     ConfigItem {
         key: c"stack_size".as_ptr(),
-        label: c"栈容量".as_ptr(),
+        label: c"config.stack_size.label".as_ptr(),
         kind: 1,
         default_value: c"10".as_ptr(),
         options: std::ptr::null(),
-        description: c"历史栈最大条数（5-50）".as_ptr(),
-    },
-    ConfigItem {
-        key: c"preview_lines".as_ptr(),
-        label: c"预览行数".as_ptr(),
-        kind: 1,
-        default_value: c"2".as_ptr(),
-        options: std::ptr::null(),
-        description: c"文本预览显示行数（1-4）".as_ptr(),
+        description: c"config.stack_size.description".as_ptr(),
     },
 ];
 
 static PLUGIN_ID: &CStr = c"clipboard";
-static PLUGIN_NAME: &CStr = c"加强型剪贴板";
+static PLUGIN_NAME: &CStr = c"plugin.name";
 static PLUGIN_VERSION: &CStr = c"0.1.0";
 static PLUGIN_AUTHOR: &CStr = c"Creat.Wu";
-static PLUGIN_DESC: &CStr = c"剪贴板历史栈，Ctrl+V 遍历粘贴";
+static PLUGIN_DESC: &CStr = c"plugin.description";
 
 static INFO: PluginInfoV3 = PluginInfoV3 {
     id: PLUGIN_ID.as_ptr(),
@@ -92,6 +85,7 @@ static INFO: PluginInfoV3 = PluginInfoV3 {
     configs: CONFIG_ITEMS.as_ptr(),
     grid: GridRequest { rows: 2, cols: 1 },
     input_mask: INPUT_KEYBOARD | INPUT_CLIPBOARD,
+    display_mode: DisplayMode::Overlay as u8,
 };
 
 // =====================================================================
@@ -117,8 +111,51 @@ static CREATE_BITMAP: OnceLock<
 static DESTROY_BITMAP: OnceLock<Option<extern "C" fn(bitmap: *const std::ffi::c_void)>> =
     OnceLock::new();
 
+/// translate 回调（init 时从 HostApiV3 获取，用于插件自绘文本翻译）
+static TRANSLATE_FN: OnceLock<extern "C" fn(*const c_char, *const c_char, *mut c_char, u32) -> u32> =
+    OnceLock::new();
+static PLUGIN_ID_CSTR: OnceLock<CString> = OnceLock::new();
+
+fn init_translate(host: &HostApiV3) {
+    if let Some(fn_ptr) = host.translate {
+        let _ = TRANSLATE_FN.set(fn_ptr);
+    }
+}
+
+fn tr(key: &str) -> String {
+    let Some(fn_ptr) = TRANSLATE_FN.get() else {
+        return key.to_string();
+    };
+    let Some(plugin_id) = PLUGIN_ID_CSTR.get() else {
+        return key.to_string();
+    };
+    let c_key = match CString::new(key) {
+        Ok(c) => c,
+        Err(_) => return key.to_string(),
+    };
+    let mut buf = vec![0u8; 512];
+    let written = fn_ptr(
+        plugin_id.as_ptr(),
+        c_key.as_ptr(),
+        buf.as_mut_ptr() as *mut c_char,
+        buf.len() as u32,
+    );
+    if written == 0 {
+        return key.to_string();
+    }
+    String::from_utf8_lossy(&buf[..written as usize - 1]).into_owned()
+}
+
 /// fetch 返回值：是否有数据变化需要重绘
 static NEED_REDRAW: AtomicBool = AtomicBool::new(true);
+
+/// 抑制下一次剪贴板事件标志。
+/// 遍历模式粘贴时，我们主动 write_clipboard 写回选中项，
+/// 这会触发 WM_CLIPBOARDUPDATE → plugin_clipboard_event。
+/// 若不抑制，刚粘贴的条目会被 push_entry 去重后移到栈顶，
+/// 导致历史顺序被打乱（与 Windows Win+V 行为不一致）。
+/// 粘贴前置位 true，事件回调检测到后消费并跳过。
+static SUPPRESS_NEXT: AtomicBool = AtomicBool::new(false);
 
 /// 剪贴板内容类型
 #[derive(Clone)]
@@ -154,28 +191,28 @@ enum Mode {
 }
 
 struct State {
-    stack: Vec<ClipEntry>,
+    /// 历史栈：back = 栈顶（最新），front = 栈底（最旧）。
+    /// 用 VecDeque 以 O(1) 从栈底淘汰旧条目（Vec::remove(0) 是 O(n)）。
+    stack: VecDeque<ClipEntry>,
     mode: Mode,
-    /// 遍历模式下当前指针（0 = 栈顶最新）
+    /// 遍历模式下当前指针（len-1 = 栈顶最新，0 = 栈底最旧）
     browse_index: usize,
     last_clip_time: u64,
     /// 上次按键时间（用于遍历模式超时退出）
     last_key_time: u64,
     config_stack_size: usize,
-    config_preview_lines: usize,
 }
 
 impl State {
     /// const 构造器，用于 static 上下文（State::default 非 const）
     const fn new() -> Self {
         Self {
-            stack: Vec::new(),
+            stack: VecDeque::new(),
             mode: Mode::Idle,
             browse_index: 0,
             last_clip_time: 0,
             last_key_time: 0,
             config_stack_size: 10,
-            config_preview_lines: 2,
         }
     }
 }
@@ -216,6 +253,8 @@ pub unsafe extern "C" fn plugin_init(host: *const monitor_plugin_abi::HostApi) -
     let _ = REQUEST_LAYOUT_CHANGE.set(host_v3.request_layout_change);
     let _ = CREATE_BITMAP.set(host_v3.create_bitmap);
     let _ = DESTROY_BITMAP.set(host_v3.destroy_bitmap);
+    init_translate(host_v3);
+    let _ = PLUGIN_ID_CSTR.set(CString::new(PLUGIN_ID.to_str().unwrap()).unwrap());
 
     // 首次重绘
     NEED_REDRAW.store(true, Ordering::Relaxed);
@@ -333,6 +372,10 @@ pub unsafe extern "C" fn plugin_keyboard_hook(event: *const KeyEvent) -> bool {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn plugin_clipboard_event(_event: *const ClipboardEvent) {
+    // 抑制自身写回触发的回调（遍历模式粘贴后，避免历史顺序被打乱）
+    if SUPPRESS_NEXT.swap(false, Ordering::Relaxed) {
+        return;
+    }
     // 不依赖宿主传入的单一 format，主动枚举所有格式取最佳
     if let Some(content) = clipboard_io::read_clipboard_best() {
         let now = now_ms();
@@ -361,13 +404,8 @@ pub unsafe extern "C" fn plugin_config_update(key: *const c_char, value: *const 
             if let Ok(v) = value.parse::<usize>() {
                 state.config_stack_size = v.clamp(5, 50);
                 while state.stack.len() > state.config_stack_size {
-                    state.stack.remove(0);
+                    state.stack.pop_front();
                 }
-            }
-        }
-        "preview_lines" => {
-            if let Ok(v) = value.parse::<usize>() {
-                state.config_preview_lines = v.clamp(1, 4);
             }
         }
         _ => {}
@@ -442,6 +480,9 @@ fn handle_key(state: &mut State, ev: &KeyEvent, now: u64) -> (bool, bool) {
                 if idx < state.stack.len() {
                     let entry = state.stack[idx].clone();
                     state.mode = Mode::Idle;
+                    // 置抑制标志：write_clipboard 会触发 WM_CLIPBOARDUPDATE，
+                    // 抑制该回调以保持历史栈顺序（粘贴的条目不跳到栈顶）
+                    SUPPRESS_NEXT.store(true, Ordering::Relaxed);
                     // 异步粘贴：写回剪贴板 → 延迟 → 模拟 Ctrl+V
                     std::thread::spawn(move || {
                         clipboard_io::write_clipboard(&entry);
@@ -539,17 +580,17 @@ fn push_entry(state: &mut State, content: ClipContent, now: u64) -> bool {
 
     // 防刷屏：DEDUP_WINDOW_MS 内的新内容替换栈顶（连续快速复制的场景）
     if now - state.last_clip_time < DEDUP_WINDOW_MS && !state.stack.is_empty() && !deduped {
-        let top = state.stack.last_mut().unwrap();
+        let top = state.stack.back_mut().unwrap();
         top.content = content;
         top.timestamp = now;
     } else {
-        state.stack.push(ClipEntry {
+        state.stack.push_back(ClipEntry {
             content,
             timestamp: now,
         });
         // 超容量时移除栈底（最旧的）
         while state.stack.len() > state.config_stack_size {
-            state.stack.remove(0);
+            state.stack.pop_front();
         }
     }
     state.last_clip_time = now;
@@ -608,15 +649,15 @@ fn render_idle(
     let bot_rect = [left, top + row_h, right, bottom];
 
     let title = if state.stack.is_empty() {
-        "📋 暂无记录"
+        tr("status.empty")
     } else {
-        "📋 剪贴板"
+        tr("status.clipboard")
     };
     draw_text(
         api,
         target,
         &top_rect,
-        title,
+        &title,
         font_size,
         COLOR_WHITE,
         TEXT_ALIGN_LEFT,
@@ -625,8 +666,8 @@ fn render_idle(
     let summary = if state.stack.is_empty() {
         String::new()
     } else {
-        let kind = content_kind_label(state.stack.last().unwrap());
-        format!("{} 条 · {}", state.stack.len(), kind)
+        let kind = content_kind_label(state.stack.back().unwrap());
+        format!("{} {} · {}", state.stack.len(), tr("unit.items"), kind)
     };
     draw_text(
         api,
@@ -656,11 +697,12 @@ fn render_browsing(
     let bot_rect = [left, top + row_h, right, bottom];
 
     if state.stack.is_empty() {
+        let empty = tr("status.empty_paren");
         draw_text(
             api,
             target,
             &top_rect,
-            "（空）",
+            &empty,
             font_size,
             COLOR_DIM,
             TEXT_ALIGN_LEFT,
@@ -684,14 +726,14 @@ fn render_browsing(
     } else {
         // 非图片条目：清除缓存的 bitmap（切到文字条目时释放旧图）
         clear_thumbnail_cache();
-        let preview = build_preview(entry, state.config_preview_lines);
+        let preview = build_preview(entry);
         draw_text(
             api,
             target,
             &top_rect,
             &preview,
             font_size,
-            COLOR_HIGHLIGHT,
+            COLOR_WHITE,
             TEXT_ALIGN_LEFT,
         );
     }
@@ -762,14 +804,14 @@ fn render_image_thumbnail(
     let (create_fn, destroy_fn) = match (CREATE_BITMAP.get(), DESTROY_BITMAP.get()) {
         (Some(Some(c)), Some(Some(d))) => (*c, *d),
         _ => {
-            let label = format!("🖼 {}×{}", img_w, img_h);
+            let label = format!("{}×{}", img_w, img_h);
             draw_text(
                 api,
                 target,
                 rect,
                 &label,
                 font_size,
-                COLOR_HIGHLIGHT,
+                COLOR_DIM,
                 monitor_plugin_abi::v3::TEXT_ALIGN_LEFT,
             );
             return;
@@ -811,14 +853,14 @@ fn render_image_thumbnail(
     });
 
     if bitmap.is_null() {
-        let label = format!("🖼 {}×{}", img_w, img_h);
+        let label = format!("{}×{}", img_w, img_h);
         draw_text(
             api,
             target,
             rect,
             &label,
             font_size,
-            COLOR_HIGHLIGHT,
+            COLOR_DIM,
             monitor_plugin_abi::v3::TEXT_ALIGN_LEFT,
         );
         return;
@@ -826,33 +868,33 @@ fn render_image_thumbnail(
     draw_bitmap(api, target, bitmap, &dst_rect);
 }
 
-/// 构造预览文本。
-fn build_preview(entry: &ClipEntry, max_lines: usize) -> String {
+/// 构造预览文本（纯文字，无 emoji 前缀，保持 UI 整洁）。
+fn build_preview(entry: &ClipEntry) -> String {
     match &entry.content {
-        ClipContent::Text { plain, html, .. } => {
-            let lines: Vec<&str> = plain.lines().take(max_lines).collect();
+        ClipContent::Text { plain, .. } => {
+            let lines: Vec<&str> = plain.lines().take(2).collect();
             let mut preview = lines.join(" ");
             let max_chars = 20;
             if preview.chars().count() > max_chars {
                 let truncated: String = preview.chars().take(max_chars).collect();
                 preview = format!("{}…", truncated);
             }
-            let icon = if html.is_some() { "🌐" } else { "📝" };
-            format!("{} {}", icon, preview)
+            preview
         }
         ClipContent::Files(paths) => {
             if paths.len() == 1 {
+                let unknown = tr("status.unknown_file");
                 let name = std::path::Path::new(&paths[0])
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .unwrap_or("未知文件");
-                format!("📄 {}", truncate_str(name, 16))
+                    .unwrap_or(&unknown);
+                truncate_str(name, 20)
             } else {
-                format!("📦 {} 个文件", paths.len())
+                format!("{} {}", paths.len(), tr("unit.files"))
             }
         }
         ClipContent::Image { width, height, .. } => {
-            format!("🖼 {}×{}", width, height)
+            format!("{}×{}", width, height)
         }
     }
 }
@@ -866,12 +908,12 @@ fn truncate_str(s: &str, max: usize) -> String {
     }
 }
 
-fn content_kind_label(entry: &ClipEntry) -> &'static str {
+fn content_kind_label(entry: &ClipEntry) -> String {
     match &entry.content {
-        ClipContent::Text { html: Some(_), .. } => "富文本",
-        ClipContent::Text { .. } => "文字",
-        ClipContent::Files(_) => "文件",
-        ClipContent::Image { .. } => "图片",
+        ClipContent::Text { html: Some(_), .. } => tr("kind.rich_text"),
+        ClipContent::Text { .. } => tr("kind.text"),
+        ClipContent::Files(_) => tr("kind.files"),
+        ClipContent::Image { .. } => tr("kind.image"),
     }
 }
 

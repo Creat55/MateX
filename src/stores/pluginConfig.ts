@@ -37,6 +37,13 @@ export const usePluginConfigStore = defineStore('pluginConfig', () => {
     }
   }
 
+  // 语言切换后自动重新拉取（插件 name/description/config label 等需重新翻译）
+  if (typeof window !== 'undefined') {
+    window.addEventListener('i18n-language-changed', () => {
+      load()
+    })
+  }
+
   /** 读取某配置值，未保存时返回 config_items 中的 default_value */
   function getValue(pluginId: string, key: string): string {
     const saved = configs.value[pluginId]?.[key]

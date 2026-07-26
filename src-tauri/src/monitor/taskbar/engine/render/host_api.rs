@@ -31,7 +31,7 @@ use monitor_plugin_abi::v3::{Color, HostTarget, TEXT_ALIGN_CENTER, TEXT_ALIGN_LE
 // =====================================================================
 
 /// 当前帧的 D2D 资源引用。D2dRenderer.render 进入 Custom 分支前 set。
-pub struct RenderContext {
+pub struct PluginRenderContext {
     pub target: ID2D1DCRenderTarget,
     pub dwrite: IDWriteFactory,
     /// 缓存的 brush：按 color 复用（同帧内多次用同色不重建）
@@ -41,10 +41,10 @@ pub struct RenderContext {
 }
 
 thread_local! {
-    static CURRENT: RefCell<Option<RenderContext>> = RefCell::new(None);
+    static CURRENT: RefCell<Option<PluginRenderContext>> = RefCell::new(None);
 }
 
-impl RenderContext {
+impl PluginRenderContext {
     /// 查找或创建指定颜色的 brush，返回缓存索引。
     /// 用索引而非引用返回，避免 borrow 冲突（后续还需借用 ctx.target 画图）。
     fn get_or_create_brush(&mut self, color: Color) -> Option<usize> {
@@ -86,7 +86,7 @@ impl RenderContext {
 /// D2dRenderer.render 进入 Custom 分支前调用：set 当前帧上下文。
 /// 返回一个 Guard，drop 时自动清理，确保 thread-local 不会泄漏到帧外。
 pub fn set_context(target: ID2D1DCRenderTarget, dwrite: IDWriteFactory) -> ContextGuard {
-    let ctx = RenderContext {
+    let ctx = PluginRenderContext {
         target,
         dwrite,
         brush_cache: Vec::new(),
@@ -129,7 +129,7 @@ unsafe fn read_rect(rect: *const f32) -> D2D_RECT_F {
 // =====================================================================
 //  HostRenderApi 函数实现
 //  ---------------------------------------------------------------------
-//  每个函数从 thread-local 取 RenderContext，先通过 get_or_create_* 拿到
+//  每个函数从 thread-local 取 PluginRenderContext，先通过 get_or_create_* 拿到
 //  缓存索引（&mut ctx），再用索引 split borrow 出 format/brush（&ctx.field）
 //  和 target（&ctx.target）画图。三者是不同字段的不可变借用，可共存。
 // =====================================================================
@@ -295,28 +295,18 @@ pub extern "C" fn pop_clip(target: *const HostTarget) {
 //  插件不直接 render，只标记 dirty，由 RenderScheduler 决定何时画。
 // =====================================================================
 
-pub extern "C" fn request_redraw(plugin_id: *const std::ffi::c_char) {
-    let id = if plugin_id.is_null() {
-        String::from("(null)")
-    } else {
-        unsafe { std::ffi::CStr::from_ptr(plugin_id) }.to_string_lossy().into_owned()
-    };
+pub extern "C" fn request_redraw(_plugin_id: *const std::ffi::c_char) {
     if let Some(s) = crate::monitor::taskbar::engine::scheduler::scheduler() {
         // mark_dirty 内部通过 redraw_pending CAS 决定是否 PostMessage WAKE
-        s.mark_dirty(&id);
+        s.mark_dirty();
     }
 }
 
 /// 请求布局重建（tile 可见性变化：出现/消失）。
 /// 触发完整 fetch + layout + reposition。
-pub extern "C" fn request_layout_change(plugin_id: *const std::ffi::c_char) {
-    let id = if plugin_id.is_null() {
-        String::from("(null)")
-    } else {
-        unsafe { std::ffi::CStr::from_ptr(plugin_id) }.to_string_lossy().into_owned()
-    };
+pub extern "C" fn request_layout_change(_plugin_id: *const std::ffi::c_char) {
     if let Some(s) = crate::monitor::taskbar::engine::scheduler::scheduler() {
-        s.mark_layout_dirty(&id);
+        s.mark_layout_dirty();
     }
 }
 
@@ -324,7 +314,7 @@ pub extern "C" fn request_layout_change(plugin_id: *const std::ffi::c_char) {
 //  create_bitmap / destroy_bitmap：插件用 BGRA 像素数据创建 D2D 位图
 //  ---------------------------------------------------------------------
 //  返回不透明句柄（ID2D1Bitmap 的裸指针），插件用完必须调 destroy_bitmap。
-//  必须在 plugin_render 期间调用（thread-local 有 RenderContext）。
+//  必须在 plugin_render 期间调用（thread-local 有 PluginRenderContext）。
 // =====================================================================
 
 pub extern "C" fn create_bitmap(data: *const u8, width: u32, height: u32) -> *const c_void {

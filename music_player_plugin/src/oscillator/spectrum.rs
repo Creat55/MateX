@@ -157,8 +157,8 @@ pub fn render_spectrum(
                                 max_mag = mag;
                             }
                         }
-                        // ×2 补偿 Hann 窗能量损失
-                        let magnitude = max_mag / OSCILLOSCOPE_SIZE as f32 * 2.0;
+                        // ×2 补偿 Hann 窗能量损失，÷N 归一化
+                        let magnitude = max_mag * (2.0 / OSCILLOSCOPE_SIZE as f32);
 
                         // dB 标度，动态范围 -60dB
                         let db = if magnitude > 1e-7 {

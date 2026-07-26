@@ -1,0 +1,12 @@
+{
+  "plugin": { "name": "麦克风/摄像头监控", "description": "检测麦克风/摄像头被占用时显示进程名" },
+  "config": {
+    "check_interval": { "label": "扫描间隔(秒)", "description": "检查设备使用状态的间隔（建议 1-5 秒）" },
+    "scroll_interval": { "label": "滚动间隔(秒)", "description": "多个设备被占用时每页显示时长" },
+    "enable_camera": { "label": "监控摄像头", "description": "勾选后监控摄像头使用状态" },
+    "enable_microphone": { "label": "监控麦克风", "description": "勾选后监控麦克风使用状态" }
+  },
+  "status": { "in_use": "使用中" },
+  "label": { "process": "进程：" },
+  "device": { "camera": "摄像头", "microphone": "麦克风" }
+}

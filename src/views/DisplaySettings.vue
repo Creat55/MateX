@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onMounted, computed } from 'vue'
+import { useI18n } from 'vue-i18n'
 import {
   NCard,
   NSlider,
@@ -17,6 +18,7 @@ import {
 import { useDisplayStore } from '@/stores/display'
 import { normalizeHexColor, type DisplayState } from '@/api'
 
+const { t } = useI18n()
 const store = useDisplayStore()
 const message = useMessage()
 
@@ -25,23 +27,24 @@ const p = computed(() => store.pending)
 
 onMounted(() => {
   store.load().catch((e) => {
-    message.error(`加载显示设置失败：${e}`)
+    message.error(t('toast.display_load_failed', [e]))
   })
 })
 
 // ---- 字体选项（Windows 常见可用字体）----
-const fontOptions = [
-  { label: '微软雅黑 (Microsoft YaHei)', value: 'Microsoft YaHei' },
-  { label: '微软雅黑 UI (Microsoft YaHei UI)', value: 'Microsoft YaHei UI' },
-  { label: '宋体 (SimSun)', value: 'SimSun' },
-  { label: '黑体 (SimHei)', value: 'SimHei' },
-  { label: '楷体 (KaiTi)', value: 'KaiTi' },
-  { label: '等线 (DengXian)', value: 'DengXian' },
+// 前 6 项中文字体名需随语言切换；后 4 项纯英文无需翻译
+const fontOptions = computed(() => [
+  { label: t('font.yahei'), value: 'Microsoft YaHei' },
+  { label: t('font.yahei_ui'), value: 'Microsoft YaHei UI' },
+  { label: t('font.simsun'), value: 'SimSun' },
+  { label: t('font.simhei'), value: 'SimHei' },
+  { label: t('font.kaiti'), value: 'KaiTi' },
+  { label: t('font.dengxian'), value: 'DengXian' },
   { label: 'Consolas', value: 'Consolas' },
   { label: 'Courier New', value: 'Courier New' },
   { label: 'Segoe UI', value: 'Segoe UI' },
   { label: 'Arial', value: 'Arial' },
-]
+])
 
 function setField<K extends keyof DisplayState>(field: K, value: DisplayState[K]) {
   if (store.pending) store.pending[field] = value
@@ -63,15 +66,15 @@ const cellWidth = computed(() => {
 async function handleSave() {
   try {
     await store.save()
-    message.success('已保存，任务栏已实时更新')
+    message.success(t('toast.display_saved'))
   } catch (e) {
-    message.error(`保存失败：${e}`)
+    message.error(t('toast.save_failed', [e]))
   }
 }
 
 function handleReset() {
   store.reset()
-  message.info('已撤销修改')
+  message.info(t('toast.undone'))
 }
 </script>
 
@@ -80,15 +83,15 @@ function handleReset() {
     <!-- 顶部标题 + 操作区（与指标开关页一致） -->
     <div class="flex-between mb-4">
       <div>
-        <h2 class="text-xl font-medium m-0">窗口调整</h2>
+        <h2 class="text-xl font-medium m-0">{{ t('display.title') }}</h2>
         <p class="text-sm text-[var(--n-text-color-3)] mt-1 mb-0">
-          调整任务栏窗口的位置、单元格、字体与颜色（保存后实时生效）
+          {{ t('display.subtitle') }}
         </p>
       </div>
       <NSpace>
-        <NButton :disabled="!dirty || store.saving" @click="handleReset">撤销</NButton>
+        <NButton :disabled="!dirty || store.saving" @click="handleReset">{{ t('common.undo') }}</NButton>
         <NButton type="primary" :loading="store.saving" :disabled="!dirty" @click="handleSave">
-          保存
+          {{ t('common.save') }}
         </NButton>
       </NSpace>
     </div>
@@ -98,39 +101,39 @@ function handleReset() {
       <NSpin :show="store.loading">
         <div v-if="p" class="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <!-- ==================== 定位模式 ==================== -->
-          <NCard title="定位模式" size="small" class="card-shadow">
+          <NCard :title="t('display.positioning')" size="small" class="card-shadow">
             <template #header-extra>
-              <span class="text-xs text-[var(--n-text-color-3)]">水平定位基准</span>
+              <span class="text-xs text-[var(--n-text-color-3)]">{{ t('display.h_reference') }}</span>
             </template>
 
             <div class="row">
               <div class="info">
-                <div class="label">任务栏定位</div>
-                <div class="desc">窗口在任务栏中的水平锚点</div>
+                <div class="label">{{ t('display.taskbar_pos') }}</div>
+                <div class="desc">{{ t('display.taskbar_pos_desc') }}</div>
               </div>
               <div class="ctrl justify-end">
                 <NRadioGroup :value="p.position_mode" @update:value="(v: string) => setField('position_mode', v as never)">
-                  <NRadio value="icons">图标区左侧</NRadio>
-                  <NRadio value="tray">托盘区左侧</NRadio>
+                  <NRadio value="icons">{{ t('display.icons_left') }}</NRadio>
+                  <NRadio value="tray">{{ t('display.tray_left') }}</NRadio>
                 </NRadioGroup>
               </div>
             </div>
             <div class="desc-block">
-              <span v-if="p.position_mode === 'icons'">推荐 Win11 居中方案：窗口位于应用图标区左侧、Start 按钮旁</span>
-              <span v-else>推荐老版本 Windows 7/8/10：窗口位于系统托盘区左侧</span>
+              <span v-if="p.position_mode === 'icons'">{{ t('display.win11_tip') }}</span>
+              <span v-else>{{ t('display.legacy_tip') }}</span>
             </div>
           </NCard>
 
           <!-- ==================== 位置偏移 ==================== -->
-          <NCard title="位置偏移" size="small" class="card-shadow">
+          <NCard :title="t('display.offset')" size="small" class="card-shadow">
             <template #header-extra>
-              <span class="text-xs text-[var(--n-text-color-3)]">微调窗口位置</span>
+              <span class="text-xs text-[var(--n-text-color-3)]">{{ t('display.offset_desc') }}</span>
             </template>
 
             <div class="row">
               <div class="info">
-                <div class="label">横向偏移</div>
-                <div class="desc">正值右移，负值左移</div>
+                <div class="label">{{ t('display.x_offset') }}</div>
+                <div class="desc">{{ t('display.x_offset_desc') }}</div>
               </div>
               <div class="ctrl">
                 <NSlider :value="p.window_x_offset" :min="-200" :max="200" :step="1" class="slider" @update:value="(v: number) => setField('window_x_offset', v as never)" />
@@ -141,8 +144,8 @@ function handleReset() {
 
             <div class="row">
               <div class="info">
-                <div class="label">纵向偏移</div>
-                <div class="desc">正值下移，负值上移</div>
+                <div class="label">{{ t('display.y_offset') }}</div>
+                <div class="desc">{{ t('display.y_offset_desc') }}</div>
               </div>
               <div class="ctrl">
                 <NSlider :value="p.window_y_offset" :min="-50" :max="50" :step="1" class="slider" @update:value="(v: number) => setField('window_y_offset', v as never)" />
@@ -153,15 +156,15 @@ function handleReset() {
           </NCard>
 
           <!-- ==================== 单元格布局 ==================== -->
-          <NCard title="单元格布局" size="small" class="card-shadow">
+          <NCard :title="t('display.cell_layout')" size="small" class="card-shadow">
             <template #header-extra>
-              <span class="text-xs text-[var(--n-text-color-3)]">[label][gap][value]</span>
+              <span class="text-xs text-[var(--n-text-color-3)]">{{ t('display.cell_layout_hint') }}</span>
             </template>
 
             <div class="row">
               <div class="info">
-                <div class="label">label 宽度</div>
-                <div class="desc">标签段宽度</div>
+                <div class="label">{{ t('display.label_width') }}</div>
+                <div class="desc">{{ t('display.label_width_desc') }}</div>
               </div>
               <div class="ctrl">
                 <NSlider :value="p.label_width" :min="20" :max="60" :step="1" class="slider" @update:value="(v: number) => setField('label_width', v as never)" />
@@ -172,8 +175,8 @@ function handleReset() {
 
             <div class="row">
               <div class="info">
-                <div class="label">label 间距</div>
-                <div class="desc">label 与 value 之间</div>
+                <div class="label">{{ t('display.label_gap') }}</div>
+                <div class="desc">{{ t('display.label_gap_desc') }}</div>
               </div>
               <div class="ctrl">
                 <NSlider :value="p.label_gap" :min="0" :max="20" :step="1" class="slider" @update:value="(v: number) => setField('label_gap', v as never)" />
@@ -184,8 +187,8 @@ function handleReset() {
 
             <div class="row">
               <div class="info">
-                <div class="label">value 宽度</div>
-                <div class="desc">数值+单位段</div>
+                <div class="label">{{ t('display.value_width') }}</div>
+                <div class="desc">{{ t('display.value_width_desc') }}</div>
               </div>
               <div class="ctrl">
                 <NSlider :value="p.value_width" :min="30" :max="100" :step="1" class="slider" @update:value="(v: number) => setField('value_width', v as never)" />
@@ -196,8 +199,8 @@ function handleReset() {
 
             <div class="row readonly">
               <div class="info">
-                <div class="label">单元格总宽</div>
-                <div class="desc">= label + gap + value</div>
+                <div class="label">{{ t('display.cell_total') }}</div>
+                <div class="desc">{{ t('display.cell_total_desc') }}</div>
               </div>
               <div class="ctrl">
                 <NTag size="small" :bordered="false" type="info" class="num center">{{ cellWidth }} px</NTag>
@@ -206,8 +209,8 @@ function handleReset() {
 
             <div class="row">
               <div class="info">
-                <div class="label">单元格高度</div>
-                <div class="desc">每行高度</div>
+                <div class="label">{{ t('display.cell_height') }}</div>
+                <div class="desc">{{ t('display.cell_height_desc') }}</div>
               </div>
               <div class="ctrl">
                 <NSlider :value="p.cell_height" :min="12" :max="30" :step="1" class="slider" @update:value="(v: number) => setField('cell_height', v as never)" />
@@ -218,8 +221,8 @@ function handleReset() {
 
             <div class="row">
               <div class="info">
-                <div class="label">水平间距</div>
-                <div class="desc">单元格之间水平</div>
+                <div class="label">{{ t('display.h_gap') }}</div>
+                <div class="desc">{{ t('display.h_gap_desc') }}</div>
               </div>
               <div class="ctrl">
                 <NSlider :value="p.cell_gap_x" :min="0" :max="20" :step="1" class="slider" @update:value="(v: number) => setField('cell_gap_x', v as never)" />
@@ -230,8 +233,8 @@ function handleReset() {
 
             <div class="row">
               <div class="info">
-                <div class="label">垂直间距</div>
-                <div class="desc">两行之间</div>
+                <div class="label">{{ t('display.v_gap') }}</div>
+                <div class="desc">{{ t('display.v_gap_desc') }}</div>
               </div>
               <div class="ctrl">
                 <NSlider :value="p.cell_gap_y" :min="0" :max="10" :step="1" class="slider" @update:value="(v: number) => setField('cell_gap_y', v as never)" />
@@ -242,11 +245,11 @@ function handleReset() {
           </NCard>
 
           <!-- ==================== 字体 ==================== -->
-          <NCard title="字体" size="small" class="card-shadow">
+          <NCard :title="t('display.font')" size="small" class="card-shadow">
             <div class="row">
               <div class="info">
-                <div class="label">字体族</div>
-                <div class="desc">任务栏文本字体</div>
+                <div class="label">{{ t('display.font_family') }}</div>
+                <div class="desc">{{ t('display.font_family_desc') }}</div>
               </div>
               <div class="ctrl justify-end">
                 <NSelect :value="p.font_family" :options="fontOptions" size="small" class="font-select" @update:value="(v: string) => setField('font_family', v as never)" />
@@ -255,8 +258,8 @@ function handleReset() {
 
             <div class="row">
               <div class="info">
-                <div class="label">字号</div>
-                <div class="desc">按 DPI 自动缩放</div>
+                <div class="label">{{ t('display.font_size') }}</div>
+                <div class="desc">{{ t('display.font_size_desc') }}</div>
               </div>
               <div class="ctrl">
                 <NSlider :value="p.font_size" :min="8" :max="20" :step="1" class="slider" @update:value="(v: number) => setField('font_size', v as never)" />
@@ -267,11 +270,11 @@ function handleReset() {
           </NCard>
 
           <!-- ==================== 颜色与阈值 ==================== -->
-          <NCard title="颜色与告警阈值" size="small" class="card-shadow">
+          <NCard :title="t('display.color_threshold')" size="small" class="card-shadow">
             <div class="row">
               <div class="info">
-                <div class="label">正常文本</div>
-                <div class="desc">value 默认颜色</div>
+                <div class="label">{{ t('display.normal_text') }}</div>
+                <div class="desc">{{ t('display.normal_text_desc') }}</div>
               </div>
               <div class="ctrl justify-end">
                 <NColorPicker :value="p.text_color" :modes="['hex']" :show-alpha="false" size="small" class="color" @update:value="(v: string) => setColor('text_color', v)" />
@@ -280,8 +283,8 @@ function handleReset() {
 
             <div class="row">
               <div class="info">
-                <div class="label">label 标签</div>
-                <div class="desc">标签文本颜色</div>
+                <div class="label">{{ t('display.label_color') }}</div>
+                <div class="desc">{{ t('display.label_color_desc') }}</div>
               </div>
               <div class="ctrl justify-end">
                 <NColorPicker :value="p.label_color" :modes="['hex']" :show-alpha="false" size="small" class="color" @update:value="(v: string) => setColor('label_color', v)" />
@@ -290,8 +293,8 @@ function handleReset() {
 
             <div class="row">
               <div class="info">
-                <div class="label">告警色</div>
-                <div class="desc">超过告警阈值</div>
+                <div class="label">{{ t('display.warn_color') }}</div>
+                <div class="desc">{{ t('display.warn_color_desc') }}</div>
               </div>
               <div class="ctrl justify-end">
                 <NColorPicker :value="p.warn_color" :modes="['hex']" :show-alpha="false" size="small" class="color" @update:value="(v: string) => setColor('warn_color', v)" />
@@ -300,8 +303,8 @@ function handleReset() {
 
             <div class="row">
               <div class="info">
-                <div class="label">危险色</div>
-                <div class="desc">超过危险阈值</div>
+                <div class="label">{{ t('display.danger_color') }}</div>
+                <div class="desc">{{ t('display.danger_color_desc') }}</div>
               </div>
               <div class="ctrl justify-end">
                 <NColorPicker :value="p.danger_color" :modes="['hex']" :show-alpha="false" size="small" class="color" @update:value="(v: string) => setColor('danger_color', v)" />
@@ -310,8 +313,8 @@ function handleReset() {
 
             <div class="row">
               <div class="info">
-                <div class="label">告警阈值</div>
-                <div class="desc">超过此值显示告警色</div>
+                <div class="label">{{ t('display.warn_threshold') }}</div>
+                <div class="desc">{{ t('display.warn_threshold_desc') }}</div>
               </div>
               <div class="ctrl">
                 <NSlider :value="p.warn_level" :min="0" :max="Math.max(0, p.danger_level - 1)" :step="1" class="slider" @update:value="(v: number) => setField('warn_level', v as never)" />
@@ -322,8 +325,8 @@ function handleReset() {
 
             <div class="row">
               <div class="info">
-                <div class="label">危险阈值</div>
-                <div class="desc">超过此值显示危险色</div>
+                <div class="label">{{ t('display.danger_threshold') }}</div>
+                <div class="desc">{{ t('display.danger_threshold_desc') }}</div>
               </div>
               <div class="ctrl">
                 <NSlider :value="p.danger_level" :min="Math.min(100, p.warn_level + 1)" :max="100" :step="1" class="slider" @update:value="(v: number) => setField('danger_level', v as never)" />

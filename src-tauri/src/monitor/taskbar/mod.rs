@@ -26,4 +26,4 @@ pub use geometry::{
 };
 
 // ---- （风格选择/探测）----
-pub use positioning::detect_initial_position_mode;
+pub use positioning::{detect_initial_position_mode, invalidate_uia_cache};

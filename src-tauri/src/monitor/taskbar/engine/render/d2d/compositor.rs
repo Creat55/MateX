@@ -30,13 +30,18 @@ pub struct Compositor {
     old_bmp: HGDIOBJ,
     width: i32,
     height: i32,
+    /// 窗口屏幕位置（由 GeometryManager 设置，present 传给 UpdateLayeredWindow 的 pptDst）。
+    /// 分层窗口的位置必须通过 ULW 的 pptDst 显式设置：pptDst=None 会保持上次 ULW 的位置，
+    /// 不随 SetWindowPos 更新（DWM 用上次 ULW 的位置渲染）。
+    pos_x: i32,
+    pos_y: i32,
 }
 
 impl Compositor {
     pub fn new() -> Result<Self, AppError> {
         let mem_dc = unsafe { CreateCompatibleDC(HDC::default()) };
         if mem_dc.is_invalid() {
-            return Err(AppError::BusinessLogic("CreateCompatibleDC 返回空 DC".into()));
+            return Err(AppError::BusinessLogic(crate::t!("error.create_dc")));
         }
         Ok(Self {
             mem_dc,
@@ -44,12 +49,21 @@ impl Compositor {
             old_bmp: HGDIOBJ::default(),
             width: 0,
             height: 0,
+            pos_x: 0,
+            pos_y: 0,
         })
     }
 
     /// 当前 DIB 尺寸（物理像素）。0 表示未创建。
     pub fn size(&self) -> (i32, i32) {
         (self.width, self.height)
+    }
+
+    /// 设置窗口屏幕位置（由 reposition_and_render 在 render 前调用）。
+    /// present 会把此位置传给 UpdateLayeredWindow 的 pptDst。
+    pub fn set_position(&mut self, x: i32, y: i32) {
+        self.pos_x = x;
+        self.pos_y = y;
     }
 
     /// 尺寸变化时释放旧 DIB，标记需要重建。
@@ -110,7 +124,8 @@ impl Compositor {
 
     /// UpdateLayeredWindow：把 DIB（premultiplied BGRA）推到分层窗口。
     ///
-    /// - pptDst = None：保持窗口当前位置（位置由 SetWindowPos 单独管理）。
+    /// - pptDst = 当前窗口位置：分层窗口的位置必须通过 ULW 的 pptDst 显式设置，
+    ///   pptDst=None 会保持上次 ULW 的位置，不随 SetWindowPos 更新。
     /// - psize = 当前 DIB 尺寸。
     /// - pblend = AC_SRC_OVER + AC_SRC_ALPHA（per-pixel alpha）。
     pub fn present(&self, hwnd: HWND) -> Result<(), AppError> {
@@ -123,11 +138,12 @@ impl Compositor {
             };
             let size = SIZE { cx: self.width, cy: self.height };
             let pt_src = POINT { x: 0, y: 0 };
+            let pt_dst = POINT { x: self.pos_x, y: self.pos_y };
 
             let result = UpdateLayeredWindow(
                 hwnd,
                 self.mem_dc,
-                None,
+                Some(&pt_dst),
                 Some(&size),
                 self.mem_dc,
                 Some(&pt_src),
@@ -135,7 +151,7 @@ impl Compositor {
                 Some(&blend),
                 ULW_ALPHA,
             );
-            result.map_err(|e| AppError::BusinessLogic(format!("UpdateLayeredWindow 失败: {e}")))?;
+            result.map_err(|e| AppError::BusinessLogic(crate::t!("error.update_layered", e)))?;
             Ok(())
         }
     }

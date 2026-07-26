@@ -234,7 +234,7 @@ impl Renderer for D2dRenderer {
         let formats = self
             .text_renderer
             .formats()
-            .ok_or_else(|| AppError::BusinessLogic("text_format 未就绪".into()))?;
+            .ok_or_else(|| AppError::BusinessLogic(crate::t!("error.text_format")))?;
         let ctx = RenderContext {
             target: self.target.as_ref().unwrap(),
             brush: self.brush.as_ref().unwrap(),
@@ -291,6 +291,10 @@ impl Renderer for D2dRenderer {
             // 强制重建 text_format
             self.text_renderer.invalidate();
         }
+    }
+
+    fn set_position(&mut self, x: i32, y: i32) {
+        self.compositor.set_position(x, y);
     }
 
     fn size(&self) -> (u32, u32) {

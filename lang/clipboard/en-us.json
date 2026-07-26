@@ -1,0 +1,22 @@
+{
+  "plugin": { "name": "Clipboard+", "description": "Clipboard history, Ctrl+V to cycle" },
+  "config": {
+    "stack_size": { "label": "Capacity", "description": "Max history entries (5-50)" }
+  },
+  "status": {
+    "empty": "Empty",
+    "clipboard": "Clip",
+    "empty_paren": "(empty)",
+    "unknown_file": "Unknown"
+  },
+  "kind": {
+    "rich_text": "Rich",
+    "text": "Text",
+    "files": "Files",
+    "image": "Image"
+  },
+  "unit": {
+    "items": "items",
+    "files": "files"
+  }
+}

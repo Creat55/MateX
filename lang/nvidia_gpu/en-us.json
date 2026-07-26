@@ -1,0 +1,30 @@
+{
+  "plugin": {
+    "name": "GPU Monitor",
+    "description": "NVIDIA GPUs only"
+  },
+  "metric": {
+    "usage": { "name": "GPU Usage", "description": "GPU usage" },
+    "temp": { "name": "GPU Temp", "description": "GPU temp (°C)" },
+    "mem_used": { "name": "VRAM Used", "description": "Used VRAM (GB)" },
+    "mem_total": { "name": "VRAM Total", "description": "Total VRAM (GB)" },
+    "mem_usage": { "name": "VRAM Usage", "description": "VRAM usage" },
+    "power": { "name": "GPU Power", "description": "GPU power (W)" },
+    "usage_n": { "name": "GPU{0} Usage", "description": "GPU{0} usage" },
+    "temp_n": { "name": "GPU{0} Temp", "description": "GPU{0} temp (°C)" },
+    "mem_used_n": { "name": "GPU{0} VRAM Used", "description": "GPU{0} VRAM used" },
+    "mem_total_n": { "name": "GPU{0} VRAM Total", "description": "GPU{0} VRAM total" },
+    "mem_usage_n": { "name": "GPU{0} VRAM Usage", "description": "GPU{0} VRAM usage" },
+    "power_n": { "name": "GPU{0} Power", "description": "GPU{0} power (W)" }
+  },
+  "label": {
+    "gpu": "GPU:",
+    "gpu_n": "GPU{0}:"
+  },
+  "unit": {
+    "percent": "%",
+    "celsius": "℃",
+    "gb": "GB",
+    "watt": "W"
+  }
+}

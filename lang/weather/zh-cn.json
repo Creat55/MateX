@@ -1,0 +1,12 @@
+{
+  "plugin": { "name": "天气监控", "description": "双数据源滚动天气显示（wttr.in / Open-Meteo）" },
+  "config": {
+    "source": { "label": "数据源", "description": "wttr.in 或 Open-Meteo（免费无需 Key）" },
+    "city": { "label": "城市", "description": "查询天气的城市名（支持中文，如 北京、上海）" },
+    "interval": { "label": "滚动间隔(秒)", "description": "每页信息的显示秒数" }
+  },
+  "status": { "error": "⚠ 错误", "loading": "⏳ 加载中…" },
+  "weekday": { "0": "星期一", "1": "星期二", "2": "星期三", "3": "星期四", "4": "星期五", "5": "星期六", "6": "星期日" },
+  "period": { "morning": "上午", "afternoon": "下午", "evening": "傍晚", "night": "夜间" },
+  "label": { "tomorrow": "明日" }
+}

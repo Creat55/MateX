@@ -1,0 +1,22 @@
+{
+  "plugin": { "name": "音乐播放器", "description": "简易音乐播放器，全局快捷键控制，实时示波器" },
+  "config": {
+    "music_dir": { "label": "音乐目录", "description": "扫描此目录下的音频文件（mp3/wav/flac/ogg）" },
+    "include_subdirectories": { "label": "包含子目录", "description": "勾选后递归扫描子目录下的音频文件" },
+    "shuffle_play": { "label": "随机播放", "description": "勾选后下一首随机选择，否则按列表顺序播放" },
+    "play_pause_key": { "label": "播放/暂停", "description": "点击后按下快捷键组合" },
+    "next_key": { "label": "下一首", "description": "点击后按下快捷键组合" },
+    "prev_key": { "label": "上一首", "description": "点击后按下快捷键组合" },
+    "show_oscilloscope": { "label": "示波器", "description": "选择波形或频谱显示（可关闭）" }
+  },
+  "status": {
+    "no_device": "🎵 无音频设备",
+    "loading": "🎵 加载中…",
+    "no_music": "🎵 无音乐",
+    "cannot_play": "🎵 无法播放"
+  },
+  "hint": {
+    "configure_dir": "请在设置中配置音乐目录",
+    "may_corrupted": "音频文件可能已损坏"
+  }
+}

@@ -15,6 +15,10 @@
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 
 /// DPAPI 加密密码。返回 base64 编码的加密数据，可直接存入配置。
+///
+/// 注意：当前保存流程未接入加密（密码以明文/兼容形式存储），
+/// 保留此函数待商店上架前接入保存时加密。
+#[allow(dead_code)]
 pub fn encrypt_password(plaintext: &str) -> Result<String, String> {
     let plaintext_bytes = plaintext.as_bytes();
     let encrypted = dpapi_encrypt(plaintext_bytes)?;
@@ -37,6 +41,7 @@ pub fn decrypt_password(ciphertext_b64: &str) -> Result<String, String> {
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 fn dpapi_encrypt(data: &[u8]) -> Result<Vec<u8>, String> {
     use windows::Win32::Security::Cryptography::{
         CryptProtectData, CRYPT_INTEGER_BLOB,
@@ -127,6 +132,7 @@ unsafe fn local_free(ptr: *mut u8) {
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 fn dpapi_encrypt(_data: &[u8]) -> Result<Vec<u8>, String> {
     Err("DPAPI 仅支持 Windows".into())
 }

@@ -1,0 +1,22 @@
+{
+  "plugin": {
+    "name": "AMD GPU Monitor",
+    "description": "AMD GPU monitor (ADL-based)"
+  },
+  "metric": {
+    "usage": { "name": "GPU Usage", "description": "GPU utilization" },
+    "temp": { "name": "GPU Temp", "description": "GPU temp (°C)" },
+    "mem_total": { "name": "VRAM Total", "description": "Total VRAM (GB)" },
+    "power": { "name": "GPU Power", "description": "GPU power (W)" }
+  },
+  "label": {
+    "gpu": "GPU:",
+    "vram_total": "VRAM:"
+  },
+  "unit": {
+    "percent": "%",
+    "celsius": "℃",
+    "gb": "GB",
+    "watt": "W"
+  }
+}

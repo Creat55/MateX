@@ -1,0 +1,30 @@
+{
+  "plugin": {
+    "name": "GPU 监控",
+    "description": "仅适用nvidia显卡"
+  },
+  "metric": {
+    "usage": { "name": "GPU使用率", "description": "GPU使用率" },
+    "temp": { "name": "GPU温度", "description": "GPU温度 (°C)" },
+    "mem_used": { "name": "显存使用", "description": "已用显存 (GB)" },
+    "mem_total": { "name": "总显存", "description": "总显存 (GB)" },
+    "mem_usage": { "name": "显存使用率", "description": "显存使用率" },
+    "power": { "name": "GPU功耗", "description": "GPU 功耗 (W)" },
+    "usage_n": { "name": "GPU{0} 使用率", "description": "GPU{0} 使用率" },
+    "temp_n": { "name": "GPU{0} 温度", "description": "GPU{0} 温度 (°C)" },
+    "mem_used_n": { "name": "GPU{0} 显存使用", "description": "GPU{0} 显存使用" },
+    "mem_total_n": { "name": "GPU{0} 总显存", "description": "GPU{0} 总显存" },
+    "mem_usage_n": { "name": "GPU{0} 显存使用率", "description": "GPU{0} 显存使用率" },
+    "power_n": { "name": "GPU{0} 功耗", "description": "GPU{0} 功耗 (W)" }
+  },
+  "label": {
+    "gpu": "GPU：",
+    "gpu_n": "GPU{0}："
+  },
+  "unit": {
+    "percent": "%",
+    "celsius": "℃",
+    "gb": "GB",
+    "watt": "W"
+  }
+}

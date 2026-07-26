@@ -1,0 +1,12 @@
+{
+  "plugin": { "name": "Weather", "description": "Dual-source weather (wttr.in / Open-Meteo)" },
+  "config": {
+    "source": { "label": "Source", "description": "wttr.in or Open-Meteo (free, no key)" },
+    "city": { "label": "City", "description": "City name (e.g., Beijing, Shanghai)" },
+    "interval": { "label": "Scroll (s)", "description": "Seconds per page" }
+  },
+  "status": { "error": "⚠ Err", "loading": "⏳ Loading…" },
+  "weekday": { "0": "Mon", "1": "Tue", "2": "Wed", "3": "Thu", "4": "Fri", "5": "Sat", "6": "Sun" },
+  "period": { "morning": "AM", "afternoon": "PM", "evening": "Dusk", "night": "Night" },
+  "label": { "tomorrow": "Tmrw" }
+}

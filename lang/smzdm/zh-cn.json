@@ -1,0 +1,9 @@
+{
+  "plugin": { "name": "什么值得买", "description": "什么值得买好价推送，快捷键打开购买链接" },
+  "config": {
+    "feed_url": { "label": "RSS 地址", "description": "什么值得买好价 RSS 订阅地址" },
+    "scroll_interval": { "label": "滚动间隔(秒)", "description": "每条好价的显示时长（多条好价时翻页滚动）" },
+    "open_link_key": { "label": "打开链接", "description": "快捷键打开当前好价的购买页面" }
+  },
+  "status": { "error": "错误", "loading": "加载中…" }
+}

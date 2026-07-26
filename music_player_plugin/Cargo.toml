@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 monitor_plugin_abi = { path = "../monitor_plugin_abi" }
 cpal = "0.15"
-symphonia = { version = "0.5", features = ["mp3", "wav", "pcm", "flac", "ogg", "vorbis","opt-simd"] }
+symphonia = { version = "0.5", features = ["mp3", "wav", "pcm", "flac", "ogg","aac","alac", "vorbis","opt-simd"] }
 rustfft = "6.1"
 rand = "0.8"
 
@@ -14,12 +14,8 @@ rand = "0.8"
 windows = { version = "0.57", features = [
     "Win32_Foundation",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_Power",
 ] }
 
 [lib]
 crate-type = ["cdylib"]
-
-[profile.release]
-lto = true
-strip = true
-panic = "abort"

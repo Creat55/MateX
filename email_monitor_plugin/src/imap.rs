@@ -184,14 +184,6 @@ impl ImapClient {
         Ok(has_new_mail)
     }
 
-    /// 保持连接活跃（NOOP）
-    pub fn noop(&mut self) -> Result<(), String> {
-        let tag = self.next_tag();
-        self.send_cmd(&format!("{tag} NOOP"))?;
-        self.read_response()?;
-        Ok(())
-    }
-
     fn next_tag(&mut self) -> String {
         self.tag += 1;
         format!("A{}", self.tag)

@@ -35,6 +35,8 @@ pub struct Scene {
 
 /// 由 tiles + layout + 排版参数构造 Scene。
 /// 纯函数，不依赖 D2D 资源。
+///
+/// 跳过 suppressed 的 cell（被 overlay 覆盖的 v1 metric 本帧不渲染）。
 pub fn build_scene(
     tiles: &[Tile],
     layout: &Layout,
@@ -45,9 +47,6 @@ pub fn build_scene(
     let Layout { placements, total_cols } = layout;
     let total_cols = *total_cols;
 
-    // 网格总宽 = total_cols 个 cell_w + (total_cols - 1) 个 gap_x
-    // 网格总高 = 2 个 cell_h + 1 个 gap_y（固定 2 行）
-    // 居中偏移：让网格在窗口客户区内水平 + 垂直居中
     let grid_w = if total_cols > 0 {
         total_cols as i32 * params.cell_w + (total_cols as i32 - 1) * params.gap_x
     } else {
@@ -57,22 +56,23 @@ pub fn build_scene(
     let offset_x = (width - grid_w).max(0) / 2;
     let offset_y = (height - grid_h).max(0) / 2;
 
-    let nodes = tiles
-        .iter()
-        .enumerate()
-        .zip(placements.iter())
-        .map(|((i, tile), placed)| {
-            let cols = tile.grid.cols as i32;
-            let rows = tile.grid.rows as i32;
-            let rect = PixelRect {
-                x: offset_x + placed.col as i32 * (params.cell_w + params.gap_x),
-                y: offset_y + placed.row as i32 * (params.cell_h + params.gap_y),
-                w: cols * params.cell_w + (cols - 1) * params.gap_x,
-                h: rows * params.cell_h + (rows - 1) * params.gap_y,
-            };
-            SceneNode { rect, tile_index: i }
-        })
-        .collect();
+    let mut nodes = Vec::with_capacity(tiles.len());
+    for (i, tile) in tiles.iter().enumerate() {
+        let placed = &placements[i];
+        // 跳过被 overlay 覆盖的 v1 cell（不生成 SceneNode，渲染器不会画它）
+        if placed.suppressed {
+            continue;
+        }
+        let cols = tile.grid.cols as i32;
+        let rows = tile.grid.rows as i32;
+        let rect = PixelRect {
+            x: offset_x + placed.col as i32 * (params.cell_w + params.gap_x),
+            y: offset_y + placed.row as i32 * (params.cell_h + params.gap_y),
+            w: cols * params.cell_w + (cols - 1) * params.gap_x,
+            h: rows * params.cell_h + (rows - 1) * params.gap_y,
+        };
+        nodes.push(SceneNode { rect, tile_index: i });
+    }
 
     Scene { nodes }
 }
