@@ -54,6 +54,14 @@ const FALLBACK_TASKBAR_HEIGHT: i32 = 48;
 /// 又不会在动画的每一帧重复调用。
 const Z_FIX_MIN_INTERVAL_MS: u64 = 500;
 
+/// 事件驱动即时重置顶的最小间隔（毫秒）。
+///
+/// 与上面的兜底限频分开：兜底看门狗可以慢，但「用户点了开始菜单 / Alt-Tab 后
+/// 任务栏被抬到我们上面」必须当场修，否则用户会看到一层半透明底板压住文字。
+/// 120ms 足以吸收一次事件风暴（同一轮 Explorer 动画里的连续 REORDER），
+/// 又远低于人眼能感知的「卡一下」。
+const Z_FIX_EVENT_MIN_INTERVAL_MS: u64 = 120;
+
 // ---------------------------------------------------------------------
 //  PositionMode：任务栏定位模式
 //  ---------------------------------------------------------------------
@@ -225,6 +233,8 @@ pub struct GeometryManager {
     pending_hide_reason: Option<&'static str>,
     /// 上次主动提升 Z 序的时间（用于 Z_FIX_MIN_INTERVAL_MS 限频）。
     last_z_fix: Option<Instant>,
+    /// 累计执行 Z 序重置的次数（事件即时修复 + 兜底），供日志量化「实际动了几次」。
+    z_fix_total: u64,
     params: TaskbarParams,
 }
 
@@ -238,6 +248,7 @@ impl GeometryManager {
             last_taskbar_hwnd: None,
             pending_hide_reason: None,
             last_z_fix: None,
+            z_fix_total: 0,
             params,
         }
     }
@@ -283,6 +294,57 @@ impl GeometryManager {
     /// 取出「必须隐藏」的原因（任务栏隐藏 / 自动隐藏收起）。取走后清空。
     pub fn take_hide_reason(&mut self) -> Option<&'static str> {
         self.pending_hide_reason.take()
+    }
+
+    /// 事件驱动的即时重置顶。
+    ///
+    /// 触发来源：前台窗口变化（点开始菜单 / 点任务栏按钮 / Alt-Tab）与任务栏
+    /// REORDER/SHOW/HIDE。被激活的任务栏会被系统抬到 TOPMOST 层顶部，
+    /// 光有 `WS_EX_TOPMOST`（只保证「在置顶层」）不够，band 内顺序仍会被刷新；
+    /// 兜底看门狗是 5s 周期，期间用户就会看到任务栏半透明底板压住文字。
+    ///
+    /// 这里用 `HWND_TOPMOST`（置顶层的**最上面**），而不是「插到任务栏前驱下方」：
+    /// 任务栏的 owner 链上常年挂着 ThumbnailDeviceHelperWnd / XamlExplorerHostIslandWindow
+    /// 这类「永远在 owner 之上」的辅助窗口，插在它们与任务栏之间会被系统强行挪回，
+    /// 实测 `SetWindowPos` 返回 TRUE 但 Z 序完全不变（见报告证据）。只有置顶带顶端可靠。
+    ///
+    /// 返回 true = 本次确实执行了 SetWindowPos。
+    pub unsafe fn ensure_above_taskbar(&mut self, hwnd: HWND) -> bool {
+        if self
+            .last_z_fix
+            .map_or(false, |t| t.elapsed() < Duration::from_millis(Z_FIX_EVENT_MIN_INTERVAL_MS))
+        {
+            return false;
+        }
+        let taskbar = self.last_taskbar_hwnd.filter(|t| IsWindow(*t).as_bool());
+        let before = taskbar.map(|tb| trace::z_snapshot(hwnd, tb)).unwrap_or_default();
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOSENDCHANGING,
+        );
+        self.last_z_fix = Some(Instant::now());
+        self.z_fix_total += 1;
+        let after = taskbar.map(|tb| trace::z_snapshot(hwnd, tb)).unwrap_or_default();
+        // key 里带计数：zfix 不做状态去重，每次都写一行。
+        // 调用频率已被 Z_FIX_EVENT_MIN_INTERVAL_MS 硬限到 ≤8 行/秒，
+        // 排障时需要看到「每一次事件都真的置顶了」，而不是被去重合并。
+        trace::log_change(
+            "zfix",
+            &format!("reason=event taskbar={} n={}", taskbar.map(|t| t.0).unwrap_or(0), self.z_fix_total),
+            &format!(
+                "reason=event target=HWND_TOPMOST zfix_total={} before=[{}] after=[{}] {}",
+                self.z_fix_total,
+                before,
+                after,
+                trace::self_state(hwnd)
+            ),
+        );
+        true
     }
 
     /// 返回上次 reposition 的窗口位置 (left, top)。
@@ -467,21 +529,22 @@ impl GeometryManager {
 
         if need_update {
             self.last_rect = Some(new_rect);
-            // ★ Z 序不变量：monitor 必须紧贴 Shell_TrayWnd 之上，且位于任何
-            // 其它置顶窗口（toast / IME / 第三方任务栏工具辅助窗口）之下。
-            // 做法：以「任务栏在 Z 序中的前驱」为插入点（SetWindowPos 的 hwndInsertAfter
-            // 表示放到该窗口之后，也就是紧贴它下方）：
-            //   - 前驱是本窗口 → 已满足，用 SWP_NOZORDER 只改位置，避免无谓重排；
-            //   - 前驱为空   → 任务栏已在最顶，monitor 用 HWND_TOP；
-            //   - 否则       → 插到该前驱下方 = 紧贴任务栏上方。
-            // 这样每次任务栏被 TranslucentTB / Explorer 重新置顶后，下一次 reposition
-            // 都会把 monitor 重新压回任务栏上方，而不会因为 prev 是 IME 就停在任务栏下面。
-            let (insert_after, already_above) = above_taskbar_insert(hwnd, metrics.taskbar_hwnd);
-            let flags = if already_above { SWP_NOACTIVATE | SWP_NOZORDER } else { SWP_NOACTIVATE };
-            let _ = SetWindowPos(hwnd, insert_after, x, y, window_width, h, flags);
-            if !already_above {
-                self.last_z_fix = Some(Instant::now());
-            }
+            // ★ Z 序不变量：monitor 位于 TOPMOST 层顶端，才能稳定压在 Shell_TrayWnd 之上。
+            // 不能用「任务栏前驱」作为插入点：任务栏 owner 链上的辅助窗口
+            // （ThumbnailDeviceHelperWnd / XamlExplorerHostIslandWindow 等）被系统强制
+            // 留在 owner 之上，插到它们与任务栏之间会被静默挪回（SetWindowPos 返回 TRUE
+            // 但 Z 序不变）。事件驱动的即时修复见 ensure_above_taskbar。
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                window_width,
+                h,
+                SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+            );
+            self.last_z_fix = Some(Instant::now());
+            self.z_fix_total += 1;
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             if anchor_debug_enabled() {
                 eprintln!(
@@ -500,7 +563,8 @@ impl GeometryManager {
                 "show",
                 &format!("x={} y={} w={} h={}", x, y, window_width, h),
                 &format!(
-                    "reason=reposition x={} y={} w={} h={} mode={:?} zone=[{},{}] avail={} {} {}",
+                    "reason=reposition zfix_total={} x={} y={} w={} h={} mode={:?} zone=[{},{}] avail={} {} {}",
+                    self.z_fix_total,
                     x,
                     y,
                     window_width,
@@ -515,13 +579,22 @@ impl GeometryManager {
             );
             Some((window_width as u32, h as u32))
         } else {
-            // rect 没变：只在「monitor 不在任务栏正上方」时修 Z 序（限频防抖）。
-            let (insert_after, already_above) = above_taskbar_insert(hwnd, metrics.taskbar_hwnd);
-            let need_z_fix = !already_above
-                && self.last_z_fix.map_or(true, |t| t.elapsed() >= Duration::from_millis(Z_FIX_MIN_INTERVAL_MS));
+            // rect 没变：兜底看门狗也重新确认置顶（限频防抖），确保没有「藏起来不再出来」的窗口期。
+            let need_z_fix = self
+                .last_z_fix
+                .map_or(true, |t| t.elapsed() >= Duration::from_millis(Z_FIX_MIN_INTERVAL_MS));
             if need_z_fix {
-                let _ = SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOSENDCHANGING,
+                );
                 self.last_z_fix = Some(Instant::now());
+                self.z_fix_total += 1;
             }
             // 位置没变也留一行状态（同 key 60s 心跳）：用于区分「主动隐藏」与
             // 「已 show 但被任务栏 / 第三方工具盖住」。
@@ -529,7 +602,8 @@ impl GeometryManager {
                 "state",
                 &format!("x={} w={} zfix={}", x, window_width, need_z_fix),
                 &format!(
-                    "reason=no-change x={} w={} zfix={} mode={:?} zone=[{},{}] avail={} {} {}",
+                    "reason=no-change zfix_total={} x={} w={} zfix={} mode={:?} zone=[{},{}] avail={} {} {}",
+                    self.z_fix_total,
                     x,
                     window_width,
                     need_z_fix,
@@ -704,27 +778,10 @@ fn taskbar_monitor_rect(hwnd: HWND) -> Option<RECT> {
 // ---------------------------------------------------------------------
 //  Z 序管理
 //  ---------------------------------------------------------------------
-//  见 GeometryManager::reposition 的说明。
+//  见 GeometryManager::ensure_above_taskbar 的说明：
+//  monitor 一律抬到 TOPMOST 层顶端（HWND_TOPMOST）。任务栏 owner 链上的
+//  辅助窗口会被系统强制留在 owner 之上，因此「插到任务栏前驱之下」并不可靠。
 // ---------------------------------------------------------------------
-
-/// 计算「紧贴任务栏上方」所需的 SetWindowPos 插入点。
-///
-/// 返回值 `(insert_after, already_above)`：
-///   - `(HWND(0), true)`：monitor 已经是任务栏在 Z 序中的直接前驱，无需改 Z 序；
-///   - `(HWND_TOP, false)`：任务栏已在 TOPMOST 最顶，monitor 直接置顶；
-///   - `(w, false)`：插到 w 之后（= w 的下一层，紧贴任务栏上方）。
-///
-/// 这样既不盖住任务栏之上的 toast / IME，也不会停在任务栏下面。
-unsafe fn above_taskbar_insert(hwnd: HWND, taskbar: HWND) -> (HWND, bool) {
-    let above = GetWindow(taskbar, GW_HWNDPREV);
-    if above.0 == hwnd.0 {
-        return (HWND(0), true);
-    }
-    if above.0 == 0 {
-        return (HWND_TOP, false);
-    }
-    (above, false)
-}
 
 // ---------------------------------------------------------------------
 //  全屏检测（多显示器安全）

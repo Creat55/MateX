@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetClassNameW, GetWindow, GetWindowRect, IsWindow, IsWindowVisible, GA_ROOT,
-    GW_HWNDPREV,
+    GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextW, IsWindow, IsWindowVisible, GA_ROOT, GWL_EXSTYLE, GW_HWNDPREV, WS_EX_TOPMOST,
 };
 
 /// 同一状态的心跳间隔：60s 写一行，便于确认「程序还活着、状态没变」。
@@ -180,6 +180,32 @@ pub fn rect_str(r: &RECT) -> String {
     )
 }
 
+/// 窗口扩展样式（含 TOPMOST 位），用于确认窗口是否真的在置顶层。
+pub fn ex_style(hwnd: HWND) -> (u32, bool) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        (ex, ex & WS_EX_TOPMOST.0 != 0)
+    }
+}
+
+/// 当前前台窗口：根类名 + 标题。用于定位「谁把任务栏置顶了」。
+pub fn foreground() -> String {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0 == 0 {
+            return "fg=<none>".to_string();
+        }
+        let mut buf = [0u16; 160];
+        let len = GetWindowTextW(fg, &mut buf).max(0) as usize;
+        format!(
+            "fg={}(hwnd={}) fg.title=\"{}\"",
+            class_of(GetAncestor(fg, GA_ROOT)),
+            fg.0,
+            String::from_utf16_lossy(&buf[..len.min(buf.len())])
+        )
+    }
+}
+
 /// 窗口类名（失败返回 `<none>`）。
 pub fn class_of(hwnd: HWND) -> String {
     if hwnd.0 == 0 {
@@ -208,10 +234,13 @@ pub fn self_state(hwnd: HWND) -> String {
         }
         let mut r = RECT::default();
         let _ = GetWindowRect(hwnd, &mut r);
+        let (ex, topmost) = ex_style(hwnd);
         format!(
-            "self.visible={} self.rect={} self.valid=true",
+            "self.visible={} self.rect={} self.ex=0x{:X} self.topmost={} self.valid=true",
             IsWindowVisible(hwnd).as_bool(),
-            rect_str(&r)
+            rect_str(&r),
+            ex,
+            topmost
         )
     }
 }
@@ -239,9 +268,10 @@ pub fn z_snapshot(hwnd: HWND, taskbar: HWND) -> String {
             guard += 1;
         }
         format!(
-            "z.above_taskbar={}(hwnd={}) z.self_prev=[{}]",
+            "z.above_taskbar={}(hwnd={}) {} z.self_prev=[{}]",
             class_of(above_taskbar),
             above_taskbar.0,
+            foreground(),
             chain.join(", ")
         )
     }

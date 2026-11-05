@@ -863,17 +863,20 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             LRESULT(0)
         }
         // ---- 前台窗口变化钩子发来的通知 ----
-        // 只做快速全屏检测 + ShowWindow。
+        // 做三件事：即时重置顶 → 快速全屏检测 → ShowWindow。
         //
-        // ★ 这里不再动 Z 序：前台切换时任务栏会提升自己，但任务栏自身的
-        //   EVENT_OBJECT_REORDER / LOCATIONCHANGE 会驱动 reposition 修复 Z 序；
-        //   在 foreground 回调里按 prev != 0 抬升会把 monitor 抬到通知 toast 之上。
-        //
-        // 不做 reposition_window（Win11 上 UIA 遍历很慢），位置更新交给任务栏事件
-        // 与 5s 看门狗定时器。
+        // ★ 为什么前台事件必须动 Z 序：点开始菜单 / 点任务栏按钮 / Alt-Tab 会让
+        //   Shell_TrayWnd 被激活，系统把被激活窗口抬到 TOPMOST 层顶部，我们的窗口
+        //   （虽有 WS_EX_TOPMOST，但那只保证「在置顶层」）随即被压到任务栏下面，
+        //   表现为文字隔着一层半透明底板。Start 的视觉窗是 owned 的 Xaml island，
+        //   不在任务栏子树里，任务栏钩子收不到它的事件，所以不能只靠后者。
+        //   这里只调 SetWindowPos（不带 SWP_NOSENDCHANGING 之外的副作用），
+        //   不做 reposition_window（Win11 上 UIA 遍历很慢），位置更新仍交给
+        //   任务栏事件与 5s 看门狗定时器。
         WM_FOREGROUND_CHANGED => {
             let state = get_state(hwnd);
             trace::set_trigger("winevent:foreground");
+            state.geometry.ensure_above_taskbar(hwnd);
             let now_fs = taskbar::is_fullscreen_active(hwnd);
             let prev_fs = state.last_fullscreen.swap(now_fs, Ordering::Relaxed);
             if now_fs != prev_fs {
@@ -927,6 +930,8 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                 EVENT_OBJECT_LOCATIONCHANGE => "winevent:LOCATIONCHANGE",
                 _ => "winevent:taskbar",
             });
+            // 任务栏 REORDER/SHOW 往往就是它把自己抬到我们上面的时刻，先即时修 Z 序。
+            state.geometry.ensure_above_taskbar(hwnd);
             state.geometry.invalidate_cache();
             state.last_paging = None;
             taskbar::invalidate_uia_cache();
