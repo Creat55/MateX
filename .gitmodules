@@ -4,3 +4,6 @@
 [submodule "sysinfo_plugin"]
 	path = sysinfo_plugin
 	url = https://github.com/Creat55/sysinfo_plugin.git
+[submodule "nvml_plugin"]
+	path = nvml_plugin
+	url = https://github.com/Creat55/matex-plugin-nvml.git
