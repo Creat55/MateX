@@ -22,6 +22,7 @@
 //  =====================================================================
 
 use std::sync::RwLock;
+use std::time::{Duration, Instant};
 
 use windows::core::w;
 use windows::Win32::Foundation::*;
@@ -43,6 +44,14 @@ const ABE_RIGHT: u32 = 2;
 const ABE_BOTTOM: u32 = 3;
 
 const FALLBACK_TASKBAR_HEIGHT: i32 = 48;
+
+/// Z 序修复的最小间隔（毫秒）。
+///
+/// 任务栏在切换窗口/图标 reflow 时会多次提升自身；如果不加间隔，
+/// 每收到一个事件就 SetWindowPos 会造成 DWM 重绘闪烁。
+/// 500ms 与旧版重定位定时器同量级：一次修复足以覆盖一轮任务栏动画，
+/// 又不会在动画的每一帧重复调用。
+const Z_FIX_MIN_INTERVAL_MS: u64 = 500;
 
 // ---------------------------------------------------------------------
 //  PositionMode：任务栏定位模式
@@ -204,6 +213,8 @@ pub struct GeometryManager {
     last_window_width: Option<i32>,
     /// 上次探测成功的可用区（连同当时的任务栏 rect）。探测失败时用于降级。
     last_zone: Option<(RECT, AvailableZone)>,
+    /// 上次主动提升 Z 序的时间（用于 Z_FIX_MIN_INTERVAL_MS 限频）。
+    last_z_fix: Option<Instant>,
     params: TaskbarParams,
 }
 
@@ -214,6 +225,7 @@ impl GeometryManager {
             last_rect: None,
             last_window_width: None,
             last_zone: None,
+            last_z_fix: None,
             params,
         }
     }
@@ -299,7 +311,7 @@ impl GeometryManager {
         })
     }
 
-    /// 重新定位窗口（500ms 定时器 / 系统事件触发）。
+    /// 重新定位窗口（任务栏事件 / 系统事件 / 5s 看门狗触发）。
     ///
     /// 全屏检测 → 隐藏；窗口宽度为 0 或超出可用区 → 隐藏（安全阀）。
     /// 否则把 x 夹在可用区内，与缓存比对，变化才 SetWindowPos。
@@ -308,8 +320,14 @@ impl GeometryManager {
     ///   monitor 创建时已带 WS_EX_TOPMOST（见 monitor/mod.rs 的 CreateWindowExW），
     ///   与系统任务栏同在 TOPMOST 层。但 TranslucentTb/Win11 任务栏在切换窗口时
     ///   会主动 SetWindowPos 提升自己到 TOPMOST 顶部，导致 monitor 被盖住。
-    ///   仅在 Z 序被破坏（上方有窗口）时才调 SetWindowPos(HWND_TOP) 修复，
-    ///   避免每 500ms 盲目调用触发 DWM 重绘导致闪烁。
+    ///
+    ///   ★ 只修复「被任务栏盖住」这一种情况：
+    ///     GetWindow(GW_HWNDPREV) 对所有 TOPMOST 窗口都返回非 0（通知 toast、
+    ///     IME、其它置顶 HUD 都在任务栏之上），旧逻辑见 prev != 0 就抬升，
+    ///     会把 monitor 抬到 toast 之上。现在先判断 prev 的根窗口类名是否为
+    ///     Shell_TrayWnd / Shell_SecondaryTrayWnd，只有任务栏才抬升；
+    ///     其它置顶窗口在上方时保持在其下方（SetWindowPos 用 prev 作为插入点）。
+    ///     纯提升另加 Z_FIX_MIN_INTERVAL_MS 限频，避免动画期间每帧重排闪烁。
     ///
     /// 返回值：Some((w, h)) = 窗口尺寸有变化，调用方必须调 renderer.resize 重建 DIB，
     /// 否则 present() 中 UpdateLayeredWindow(psize=旧DIB尺寸) 会把窗口尺寸改回去。
@@ -363,9 +381,15 @@ impl GeometryManager {
 
         if need_update {
             self.last_rect = Some(new_rect);
-            // HWND_TOP：同层内排到顶部。窗口已是 TOPMOST（创建时设置），
-            // 不需要 HWND_TOPMOST 强制提升，避免与 Explorer 竞争。
-            let _ = SetWindowPos(hwnd, HWND_TOP, x, y, window_width, h, SWP_NOACTIVATE);
+            // 只有任务栏（或无前驱）才把 monitor 抬到 TOPMOST 顶部；
+            // 若上方是 toast / IME 等置顶窗口，则以它为插入点，保持 monitor 在其下方，
+            // 避免任何一次位置更新把监控条盖到通知上。
+            let prev = GetWindow(hwnd, GW_HWNDPREV);
+            let insert_after = if prev.0 == 0 || is_taskbar_window(prev) { HWND_TOP } else { prev };
+            let _ = SetWindowPos(hwnd, insert_after, x, y, window_width, h, SWP_NOACTIVATE);
+            if insert_after == HWND_TOP {
+                self.last_z_fix = Some(Instant::now());
+            }
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             if anchor_debug_enabled() {
                 eprintln!(
@@ -382,16 +406,15 @@ impl GeometryManager {
             }
             Some((window_width as u32, h as u32))
         } else {
-            // rect 没变：检查 Z 序是否被破坏（上方有窗口）。
-            // monitor 带 WS_EX_TOPMOST，正常在 TOPMOST 层顶部（无前驱窗口）。
-            // TranslucentTb/Win11 任务栏切换窗口时会主动提升自己，导致 monitor 被盖住。
-            // 仅在 Z 序被破坏时才调 SetWindowPos 修复，避免盲目调用导致闪烁。
-            let need_z_fix = unsafe {
-                let prev = GetWindow(hwnd, GW_HWNDPREV);
-                prev.0 != 0
-            };
+            // rect 没变：只在「上方是任务栏」时修复 Z 序。
+            // prev 是 toast / IME / 其它置顶 HUD 时保持现状，不再把 monitor 抬到它们上面。
+            let prev = GetWindow(hwnd, GW_HWNDPREV);
+            let need_z_fix = prev.0 != 0
+                && is_taskbar_window(prev)
+                && self.last_z_fix.map_or(true, |t| t.elapsed() >= Duration::from_millis(Z_FIX_MIN_INTERVAL_MS));
             if need_z_fix {
                 let _ = SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+                self.last_z_fix = Some(Instant::now());
             }
             None
         }
@@ -510,6 +533,27 @@ fn get_taskbar_edge(taskbar_hwnd: HWND, taskbar_rect: &RECT) -> u32 {
 //  ---------------------------------------------------------------------
 //  见 GeometryManager::reposition 的说明。
 // ---------------------------------------------------------------------
+
+/// 判断 hwnd 是否属于任务栏窗口家族（Shell_TrayWnd / Shell_SecondaryTrayWnd）。
+///
+/// GetWindow(GW_HWNDPREV) 返回的可能是任务栏自身，也可能是任务栏内的内容窗口；
+/// 统一用 GA_ROOT 取顶层根，再比对类名。通知 toast、IME、其它 TOPMOST HUD
+/// 的根类名不在此列，因此不会再触发「抬到 toast 之上」的误判。
+fn is_taskbar_window(hwnd: HWND) -> bool {
+    unsafe {
+        let root = GetAncestor(hwnd, GA_ROOT);
+        if root.0 == 0 {
+            return false;
+        }
+        let mut class_name = [0u16; 64];
+        let len = GetClassNameW(root, &mut class_name);
+        if len == 0 {
+            return false;
+        }
+        let name = String::from_utf16_lossy(&class_name[..len as usize]);
+        name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd"
+    }
+}
 
 // ---------------------------------------------------------------------
 //  全屏检测（多显示器安全）

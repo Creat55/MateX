@@ -737,21 +737,14 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             LRESULT(0)
         }
         // ---- 前台窗口变化钩子发来的通知 ----
-        // 做两件事：
-        //   1. 快速全屏检测 + ShowWindow
-        //   2. Z 序检测 + 按需修复
+        // 只做快速全屏检测 + ShowWindow。
         //
-        // Z 序修复策略（解决 TranslucentTb/Win11 任务栏提升自己盖住 monitor 的问题）：
-        //   任务栏在切换窗口时会主动 SetWindowPos 提升自己到 TOPMOST 顶部，
-        //   导致 monitor 被盖住。这里用 GetWindow(GW_HWNDPREV) 检测上方是否有窗口，
-        //   仅在 Z 序被破坏时才调 SetWindowPos(HWND_TOP) 修复。
+        // ★ 这里不再动 Z 序：前台切换时任务栏会提升自己，但任务栏自身的
+        //   EVENT_OBJECT_REORDER / LOCATIONCHANGE 会驱动 reposition 修复 Z 序；
+        //   在 foreground 回调里按 prev != 0 抬升会把 monitor 抬到通知 toast 之上。
         //
-        //   ★ 与"每次都调 SetWindowPos"的区别：
-        //   - 每次 都调 → 主动参与 Windows 激活流程，与 Explorer 竞争，DWM 标记 inactive
-        //   - 仅被破坏时调 → 不主动参与激活流程，只是被动修复，SWP_NOACTIVATE 保证不抢焦点
-        //   GetWindow 检测非常轻量（微秒级），不会阻塞消息循环。
-        //
-        // 不做 reposition_window（Win11 上 UIA 遍历很慢），位置更新交给 500ms 定时器。
+        // 不做 reposition_window（Win11 上 UIA 遍历很慢），位置更新交给任务栏事件
+        // 与 5s 看门狗定时器。
         WM_FOREGROUND_CHANGED => {
             let state = get_state(hwnd);
             let now_fs = taskbar::is_fullscreen_active(hwnd);
@@ -761,28 +754,8 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                     // 进入全屏：隐藏窗口
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 } else if state.monitor_visible && state.has_content {
-                    // 退出全屏：恢复显示（位置由下次 reposition timer 校正）
+                    // 退出全屏：恢复显示（位置由下次 reposition 校正）
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                }
-            }
-
-            // Z 序修复：仅在非全屏 + Z 序被破坏时才调 SetWindowPos。
-            // 这样任务栏提升后，monitor 会在同一消息处理中立即恢复，延迟极小。
-            if !now_fs && state.monitor_visible {
-                let need_z_fix = unsafe {
-                    let prev = GetWindow(hwnd, GW_HWNDPREV);
-                    prev.0 != 0
-                };
-                if need_z_fix {
-                    let _ = SetWindowPos(
-                        hwnd,
-                        HWND_TOP,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                    );
                 }
             }
             LRESULT(0)
