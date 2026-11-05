@@ -2,15 +2,15 @@
 members = [
     "src-tauri",
     "monitor_plugin_abi",
-    "nvml_plugin",
-    "sysinfo_plugin",
-    "amdgpu_plugin",
-    "weather_plugin",
-    "clipboard_plugin",
-    "music_player_plugin",
-    "email_monitor_plugin",
-    "mic_camera_monitor",
-    "smzdm_plugin",
+    "plugins/nvml_plugin",
+    "plugins/sysinfo_plugin",
+    "plugins/amdgpu_plugin",
+    "plugins/weather_plugin",
+    "plugins/clipboard_plugin",
+    "plugins/music_player_plugin",
+    "plugins/email_monitor_plugin",
+    "plugins/mic_camera_monitor",
+    "plugins/smzdm_plugin",
 ]
 resolver = "2"
 

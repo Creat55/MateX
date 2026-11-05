@@ -2,29 +2,29 @@
 	path = monitor_plugin_abi
 	url = https://github.com/Creat55/monitor_plugin_abi.git
 [submodule "sysinfo_plugin"]
-	path = sysinfo_plugin
+	path = plugins/sysinfo_plugin
 	url = https://github.com/Creat55/sysinfo_plugin.git
 [submodule "nvml_plugin"]
-	path = nvml_plugin
+	path = plugins/nvml_plugin
 	url = https://github.com/Creat55/matex-plugin-nvml.git
 [submodule "smzdm_plugin"]
-	path = smzdm_plugin
+	path = plugins/smzdm_plugin
 	url = https://github.com/Creat55/matex-plugin-smzdm.git
 [submodule "mic_camera_monitor"]
-	path = mic_camera_monitor
+	path = plugins/mic_camera_monitor
 	url = https://github.com/Creat55/matex-plugin-mic-camera-monitor.git
 [submodule "amdgpu_plugin"]
-	path = amdgpu_plugin
+	path = plugins/amdgpu_plugin
 	url = https://github.com/Creat55/matex-plugin-amdgpu.git
 [submodule "email_monitor_plugin"]
-	path = email_monitor_plugin
+	path = plugins/email_monitor_plugin
 	url = https://github.com/Creat55/matex-plugin-email-monitor.git
 [submodule "weather_plugin"]
-	path = weather_plugin
+	path = plugins/weather_plugin
 	url = https://github.com/Creat55/matex-plugin-weather.git
 [submodule "clipboard_plugin"]
-	path = clipboard_plugin
+	path = plugins/clipboard_plugin
 	url = https://github.com/Creat55/matex-plugin-clipboard.git
 [submodule "music_player_plugin"]
-	path = music_player_plugin
+	path = plugins/music_player_plugin
 	url = https://github.com/Creat55/matex-plugin-music-player.git
