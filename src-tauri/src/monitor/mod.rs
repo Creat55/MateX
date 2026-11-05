@@ -37,8 +37,10 @@ use crate::monitor::taskbar::engine::scheduler::{self, RenderReason};
 use crate::monitor::taskbar::engine::{Align, Tile, TileContent};
 use crate::monitor::wm::*;
 
-// 重新定位间隔（毫秒）：500ms。
-const REPOSITION_INTERVAL_MS: u32 = 500;
+// 重新定位看门狗间隔（毫秒）：5000ms。
+// 任务栏及其子窗口的位置/顺序/显隐由 WinEvent 事件驱动（见 taskbar_event_callback），
+// 这里只兜底「事件钩子丢失 / Explorer 重启 / 未覆盖的变更」，不再承担同步职责。
+const REPOSITION_WATCHDOG_INTERVAL_MS: u32 = 5_000;
 // 动画更新间隔（毫秒）：500ms。
 const ANIM_INTERVAL_MS: u32 = 500;
 // 重绘间隔（毫秒）：1000ms。
@@ -47,6 +49,10 @@ const UPDATE_INTERVAL_MS: u64 = 1000;
 /// 全局存储 monitor 窗口 HWND，供 WinEvent 钩子回调（系统线程）和
 /// set_display_state 命令（Tauri 命令线程）PostMessage 用。
 pub static MONITOR_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// 任务栏事件合并标记：任务栏动画期间子窗口会连发大量 LOCATIONCHANGE，
+/// 只保留一条待处理消息，避免消息队列里堆积几十次几何探测 + UIA 遍历。
+static TASKBAR_EVENT_PENDING: AtomicBool = AtomicBool::new(false);
 
 // =====================================================================
 //  AppState
@@ -591,9 +597,9 @@ pub fn init_taskbar_monitor(app: &AppHandle, pm: Arc<plugin_manager::PluginManag
 
         // ---- 设置定时器 ----
         // 重绘由 RenderScheduler 调度（采集线程 mark dirty + 插件 invalidate）。
-        // reposition 定时器处理 Explorer 重启 / 分辨率变化等系统事件。
+        // reposition 看门狗：仅兜底钩子丢失 / Explorer 重启 / 未覆盖的系统变更。
         // 动画定时器驱动基于时间的动画（天气滚动等）。
-        SetTimer(hwnd, WM_REPOSITION_TIMER, REPOSITION_INTERVAL_MS as u32, None);
+        SetTimer(hwnd, WM_REPOSITION_TIMER, REPOSITION_WATCHDOG_INTERVAL_MS, None);
         SetTimer(hwnd, WM_ANIM_TIMER, ANIM_INTERVAL_MS as u32, None);
 
         // ---- 安装前台窗口变化钩子 ----
@@ -609,14 +615,35 @@ pub fn init_taskbar_monitor(app: &AppHandle, pm: Arc<plugin_manager::PluginManag
             WINEVENT_OUTOFCONTEXT,
         );
 
-        // ---- 安装任务栏位置变化钩子 ----
-        // 监听 EVENT_OBJECT_LOCATIONCHANGE，回调中过滤 Shell_TrayWnd，
-        // 任务栏隐藏/出现/移动时立即触发 reposition，0 延迟（替代 500ms 轮询）。
+        // ---- 安装任务栏位置/顺序/显隐变化钩子 ----
+        // 只监听 LOCATIONCHANGE 时，Win11 图标 reflow 发生在任务栏子窗口里，
+        // 顶层 Shell_TrayWnd 的 rect 不变，只能等 500ms 定时器兜底。
+        // 这里覆盖任务栏及其子窗口的 SHOW / HIDE / REORDER / LOCATIONCHANGE：
+        // 图标增减、溢出面板展开、任务栏隐藏/出现都会在毫秒级触发重新探测。
+        // 三个 hook 均过滤到 Shell_TrayWnd / Shell_SecondaryTrayWnd 子树。
         let _hook2 = SetWinEventHook(
+            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_HIDE,
+            None,
+            Some(taskbar_event_callback),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+        let _hook3 = SetWinEventHook(
+            EVENT_OBJECT_REORDER,
+            EVENT_OBJECT_REORDER,
+            None,
+            Some(taskbar_event_callback),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+        let _hook4 = SetWinEventHook(
             EVENT_OBJECT_LOCATIONCHANGE,
             EVENT_OBJECT_LOCATIONCHANGE,
             None,
-            Some(taskbar_location_changed_callback),
+            Some(taskbar_event_callback),
             0,
             0,
             WINEVENT_OUTOFCONTEXT,
@@ -774,13 +801,17 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             reposition_and_render(state, hwnd, &cells, RenderReason::LayoutChanged);
             LRESULT(0)
         }
-        // ---- 任务栏位置/大小变化钩子发来的通知 ----
-        // EVENT_OBJECT_LOCATIONCHANGE 监听到 Shell_TrayWnd 变化（隐藏/出现/移动），
-        // 立即重新定位 + 修复 Z 序（0 延迟，替代 500ms 轮询）。
-        // 同时清空 UIA 图标区缓存：任务栏移动后图标区位置也变了，必须重新探测。
+        // ---- 任务栏位置/大小/图标 reflow 钩子发来的通知 ----
+        // SHOW / HIDE / REORDER / LOCATIONCHANGE 命中任务栏子树时，
+        // 立即重新定位 + 修复 Z 序（事件驱动，毫秒级延迟）。
+        // 同时清空几何 + UIA 图标区 + 容量（last_paging）三处缓存：
+        // 任务栏移动/图标 reflow 后三者都可能失效，沿用 WM_DISPLAYCHANGE 的同一套失效组合。
         WM_TASKBAR_LOCATION_CHANGED => {
-            taskbar::invalidate_uia_cache();
+            TASKBAR_EVENT_PENDING.store(false, Ordering::Relaxed);
             let state = get_state(hwnd);
+            state.geometry.invalidate_cache();
+            state.last_paging = None;
+            taskbar::invalidate_uia_cache();
             let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
             reposition_and_render(state, hwnd, &cells, RenderReason::LayoutChanged);
             LRESULT(0)
@@ -1034,9 +1065,12 @@ unsafe extern "system" fn foreground_changed_callback(
     }
 }
 
-/// 任务栏位置/大小变化回调：EVENT_OBJECT_LOCATIONCHANGE 触发时，
-/// 过滤出 Shell_TrayWnd，立即通知窗口重新定位（0 延迟跟随任务栏隐藏/出现）。
-unsafe extern "system" fn taskbar_location_changed_callback(
+/// 任务栏（含子窗口）事件回调：SHOW / HIDE / REORDER / LOCATIONCHANGE 触发时，
+/// 过滤到 Shell_TrayWnd / Shell_SecondaryTrayWnd 子树，合并后通知窗口重新定位。
+///
+/// 过滤用 GetAncestor(GA_ROOT) + GetClassNameW，而不是每次 FindWindow：
+/// 事件量可能很大（任务栏动画每一帧），回调必须足够轻。
+unsafe extern "system" fn taskbar_event_callback(
     _h_win_event_hook: HWINEVENTHOOK,
     _event: u32,
     hwnd: HWND,
@@ -1045,12 +1079,31 @@ unsafe extern "system" fn taskbar_location_changed_callback(
     _dw_event_thread: u32,
     _dwms_event_time: u32,
 ) {
-    // 只关心 Shell_TrayWnd（系统任务栏）的位置变化
-    let taskbar_hwnd = FindWindowW(w!("Shell_TrayWnd"), None);
-    if hwnd.0 != 0 && hwnd == taskbar_hwnd {
-        let monitor_hwnd = HWND(MONITOR_HWND.load(Ordering::Relaxed));
-        if monitor_hwnd.0 != 0 {
-            let _ = PostMessageW(monitor_hwnd, WM_TASKBAR_LOCATION_CHANGED, WPARAM(0), LPARAM(0));
-        }
+    if hwnd.0 == 0 || !is_taskbar_subtree(hwnd) {
+        return;
     }
+    // 已有待处理事件时直接返回：处理函数会重新探测最新状态，
+    // 动画期间没必要为每一帧排队一次 UIA/几何遍历。
+    if TASKBAR_EVENT_PENDING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let monitor_hwnd = HWND(MONITOR_HWND.load(Ordering::Relaxed));
+    if monitor_hwnd.0 != 0 {
+        let _ = PostMessageW(monitor_hwnd, WM_TASKBAR_LOCATION_CHANGED, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// hwnd 是否属于任务栏子树（任务栏本身或它的任意内容窗口）。
+unsafe fn is_taskbar_subtree(hwnd: HWND) -> bool {
+    let root = GetAncestor(hwnd, GA_ROOT);
+    if root.0 == 0 {
+        return false;
+    }
+    let mut class_name = [0u16; 64];
+    let len = GetClassNameW(root, &mut class_name);
+    if len == 0 {
+        return false;
+    }
+    let name = String::from_utf16_lossy(&class_name[..len as usize]);
+    name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd"
 }
