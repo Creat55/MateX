@@ -561,16 +561,16 @@ fn is_taskbar_window(hwnd: HWND) -> bool {
 
 /// 检测前台窗口是否全屏盖满它所在显示器（而非仅主屏）。
 ///
-/// 多显示器场景：副屏全屏游戏不应导致主屏的 monitor 窗口被隐藏。
-/// 用 MonitorFromWindow 分别取前台窗口和 monitor 窗口所在显示器，
-/// 仅当两者在同一显示器且前台盖满该屏幕时才判定为全屏。
+/// 判定顺序（系统语义优先，几何只做二次校验）：
+///   1. 排除桌面/任务栏类名与 explorer.exe 进程（Win+D 过渡窗口）。
+///   2. 主判据 SHQueryUserNotificationState：QUNS_BUSY / QUNS_RUNNING_D3D_FULL_SCREEN /
+///      QUNS_PRESENTATION_MODE 才算系统认为的「全屏/演示」状态。
+///   3. IsZoomed 排除普通最大化窗口：
+///      Win10/11 最大化窗口的 GetWindowRect 含 8px 不可见边框，在无任务栏的副屏
+///      或自动隐藏任务栏（rcWork == rcMonitor）时，旧几何判定会把它误判为全屏。
+///   4. 几何二次校验：前台与 monitor 在同一显示器，且前台 rect 盖满该屏 rcMonitor。
 ///
-/// 排除项（不视为全屏应用）：
-///   1. class name 为 Progman / WorkerW / Shell_TrayWnd（桌面 / 任务栏）
-///   2. 前台窗口所属进程为 explorer.exe（显示桌面 / 文件资源管理器等）
-///      ★ 关键：Win+D / Ctrl+D 显示桌面时，系统会发多次 EVENT_SYSTEM_FOREGROUND，
-///      第一次的过渡窗口可能不是 Progman/WorkerW，但它的 rect 盖满屏幕会导致误判。
-///      通过进程名检查彻底排除 explorer 的所有窗口。
+/// 多显示器场景：副屏全屏游戏不应导致主屏的 monitor 窗口被隐藏。
 pub fn is_fullscreen_active(monitor_hwnd: HWND) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
@@ -593,6 +593,24 @@ pub fn is_fullscreen_active(monitor_hwnd: HWND) -> bool {
             return false;
         }
 
+        // 3. 主判据：系统通知状态。只有这三种状态代表全屏/演示语义；
+        //    QUNS_ACCEPTS_NOTIFICATIONS（普通窗口/最大化窗口）一律不隐藏。
+        let shell_state = SHQueryUserNotificationState().unwrap_or(QUNS_ACCEPTS_NOTIFICATIONS);
+        let shell_says_fullscreen = matches!(
+            shell_state,
+            QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE
+        );
+        if !shell_says_fullscreen {
+            return false;
+        }
+
+        // 4. 普通最大化窗口不是全屏：IsZoomed 为真直接排除。
+        //    这一步专门修正「无任务栏副屏/自动隐藏任务栏时，不可见边框让
+        //    GetWindowRect 覆盖 rcMonitor」的旧几何误判。
+        if IsZoomed(fg).as_bool() {
+            return false;
+        }
+
         let mut fg_rect = RECT::default();
         if GetWindowRect(fg, &mut fg_rect).is_err() {
             return false;
@@ -612,12 +630,30 @@ pub fn is_fullscreen_active(monitor_hwnd: HWND) -> bool {
 
         let mut info = MONITORINFO::default();
         info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(fg_display, &mut info).as_bool() {
+        let geometric_fullscreen = if GetMonitorInfoW(fg_display, &mut info).as_bool() {
             let display = info.rcMonitor;
-            fg_rect.left <= display.left && fg_rect.top <= display.top && fg_rect.right >= display.right && fg_rect.bottom >= display.bottom
+            fg_rect.left <= display.left
+                && fg_rect.top <= display.top
+                && fg_rect.right >= display.right
+                && fg_rect.bottom >= display.bottom
         } else {
             false
+        };
+
+        if anchor_debug_enabled() {
+            eprintln!(
+                "[fullscreen] shell={:?} zoomed={} geo={} fg=({},{})-({},{})",
+                shell_state,
+                IsZoomed(fg).as_bool(),
+                geometric_fullscreen,
+                fg_rect.left,
+                fg_rect.top,
+                fg_rect.right,
+                fg_rect.bottom
+            );
         }
+
+        geometric_fullscreen
     }
 }
 
