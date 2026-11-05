@@ -526,6 +526,16 @@ impl dyn PluginHandle {
                 Some(n) => n,
                 None => continue,
             };
+            let stem = match path.file_stem().and_then(|s| s.to_str()) {
+                Some(s) => s.to_ascii_lowercase(),
+                None => continue,
+            };
+            // 只处理符合插件命名约定的文件，避免把同目录的系统运行库/残留 DLL
+            // 当成插件反复尝试加载（见 matches_plugin_naming 的依据说明）。
+            if !matches_plugin_naming(&stem) {
+                eprintln!("[plugin-manager][debug] 跳过非插件命名文件: {file_name}");
+                continue;
+            }
             match load_plugin(&scan_dir, file_name) {
                 Ok(Some(p)) => plugins.push(p),
                 Ok(None) => continue,
@@ -536,18 +546,39 @@ impl dyn PluginHandle {
     }
 }
 
+/// 插件 DLL 命名约定：文件 stem 以 `_plugin` 或 `_monitor` 结尾（不区分大小写）。
+///
+/// 依据：仓库内全部插件包的 lib 名/构建产物——
+///   nvml_plugin、sysinfo_plugin、amdgpu_plugin、weather_plugin、clipboard_plugin、
+///   music_player_plugin、smzdm_plugin、email_monitor_plugin（以 `_plugin` 结尾），
+///   mic_camera_monitor（旧命名，以 `_monitor` 结尾）。
+/// 同目录的其它 DLL（如 mate8_lib.dll、系统运行库、残留文件）不按插件加载。
+fn matches_plugin_naming(stem: &str) -> bool {
+    stem.ends_with("_plugin") || stem.ends_with("_monitor")
+}
+
 /// 加载单个 DLL：先查 abi_version，再按版本走不同分支。
 /// 返回 Box<dyn PluginHandle>，调用方无需关心具体版本。
 fn load_plugin(resource_dir: &std::path::Path, plugin_name: &str) -> Result<Option<Box<dyn PluginHandle>>, AppError> {
     let path = resource_dir.join(plugin_name);
-    let library =
-        unsafe { Library::new(&path) }.map_err(|e| AppError::PluginError(crate::t!("error.load_dll", plugin_name, e, path.display())))?;
+    let library = match unsafe { Library::new(&path) } {
+        Ok(lib) => lib,
+        Err(e) => {
+            // 加载失败就必然拿不到 plugin_abi_version：多半是同目录的系统运行库、
+            // 依赖缺失或架构不符的残留 DLL。按 debug 级日志跳过，不污染用户错误弹窗。
+            eprintln!("[plugin-manager][debug] 跳过 {plugin_name}：DLL 加载失败（{e}）");
+            return Ok(None);
+        }
+    };
 
-    // 1. 查 abi_version（必须存在）。无此符号说明不是本 ABI 插件，跳过
+    // 1. 查 abi_version（必须存在）。无此符号说明不是本 ABI 插件，debug 级跳过
     let abi_version: u32 = {
         let abi_fn: Symbol<PluginAbiVersionFn> = match unsafe { library.get::<PluginAbiVersionFn>(b"plugin_abi_version") } {
             Ok(f) => f,
-            Err(_) => return Ok(None),
+            Err(_) => {
+                eprintln!("[plugin-manager][debug] 跳过 {plugin_name}：未导出 plugin_abi_version");
+                return Ok(None);
+            }
         };
         unsafe { abi_fn() }
     };
