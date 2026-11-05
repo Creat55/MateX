@@ -22,3 +22,6 @@
 [submodule "weather_plugin"]
 	path = weather_plugin
 	url = https://github.com/Creat55/matex-plugin-weather.git
+[submodule "clipboard_plugin"]
+	path = clipboard_plugin
+	url = https://github.com/Creat55/matex-plugin-clipboard.git
