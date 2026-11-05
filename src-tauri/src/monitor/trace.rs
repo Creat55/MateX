@@ -221,6 +221,29 @@ pub fn class_of(hwnd: HWND) -> String {
     }
 }
 
+/// 自身是否被压在任务栏之下：沿自身 `GW_HWNDPREV` 链向上找，命中任务栏 HWND 即为真。
+///
+/// 判据比 `z_snapshot` 的字符串更直接，供事件后的复检线程使用（只做指针比较，
+/// 不分配字符串，跟踪关闭时也无任何格式化开销）。
+pub fn below_taskbar(hwnd: HWND, taskbar: HWND) -> bool {
+    if hwnd.0 == 0 || taskbar.0 == 0 {
+        return false;
+    }
+    unsafe {
+        let mut cur = GetWindow(hwnd, GW_HWNDPREV);
+        let mut guard = 0;
+        // 6 层足够：正常情况下任务栏要么紧贴我们之下，要么根本不在链上。
+        while cur.0 != 0 && guard < 64 {
+            if cur == taskbar {
+                return true;
+            }
+            cur = GetWindow(cur, GW_HWNDPREV);
+            guard += 1;
+        }
+    }
+    false
+}
+
 /// 自身窗口状态：IsWindowVisible + 当前 rect + 根类名。
 ///
 /// 用于区分三种「看不见」：

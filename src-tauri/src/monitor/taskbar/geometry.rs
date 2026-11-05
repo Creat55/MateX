@@ -60,7 +60,18 @@ const Z_FIX_MIN_INTERVAL_MS: u64 = 500;
 /// 任务栏被抬到我们上面」必须当场修，否则用户会看到一层半透明底板压住文字。
 /// 120ms 足以吸收一次事件风暴（同一轮 Explorer 动画里的连续 REORDER），
 /// 又远低于人眼能感知的「卡一下」。
+///
+/// ★ 被限频丢弃的事件不会丢逻辑：`ensure_above_taskbar` 每次都会先排一组
+///   短突发复检（见 `Z_VERIFY_DELAYS_MS`），由它以「只在被压下去时才补」的方式执行。
 const Z_FIX_EVENT_MIN_INTERVAL_MS: u64 = 120;
+
+/// 事件后的短期复检延迟（毫秒）。
+///
+/// 点任务栏按钮时 Explorer 先激活 Shell_TrayWnd、再激活目标窗口，两次前台事件
+/// 间隔常 <120ms；第二次会被上面的限频丢弃。而任务栏往往在我们第一次置顶
+/// **之后**才把自己抬到 TOPMOST 层顶端，那时已无事件到达。按 30/100/250ms
+/// 确认三次，把「故障窗口期」从「下一次事件」压到 ≤250ms 内收敛。
+const Z_VERIFY_DELAYS_MS: [u64; 3] = [30, 100, 250];
 
 // ---------------------------------------------------------------------
 //  PositionMode：任务栏定位模式
@@ -235,6 +246,8 @@ pub struct GeometryManager {
     last_z_fix: Option<Instant>,
     /// 累计执行 Z 序重置的次数（事件即时修复 + 兜底），供日志量化「实际动了几次」。
     z_fix_total: u64,
+    /// 已排定的复检窗口结束时间：窗口内不再重复排新线程（一次事件风暴一组复检）。
+    z_verify_until: Option<Instant>,
     params: TaskbarParams,
 }
 
@@ -249,6 +262,7 @@ impl GeometryManager {
             pending_hide_reason: None,
             last_z_fix: None,
             z_fix_total: 0,
+            z_verify_until: None,
             params,
         }
     }
@@ -296,6 +310,68 @@ impl GeometryManager {
         self.pending_hide_reason.take()
     }
 
+    /// 排一组「事件后短期复检」。
+    ///
+    /// 为什么需要它：点任务栏按钮/开始菜单时，Explorer 的激活与动画流程比前台事件
+    /// 晚几十到几百毫秒；我们的置顶可能落在它抬升**之前**（`Z_FIX_EVENT_MIN_INTERVAL_MS`
+    /// 又会丢弃紧邻的第二次前台事件），之后不再有任何事件到达，用户就会看到任务栏
+    /// 半透明底板压在文字上直到下一次事件/看门狗。
+    ///
+    /// 复检只在 `below_taskbar` 为真（确实被压到任务栏下面）时才补 `SetWindowPos`，
+    /// 因此不会在 IME/通知 toast 之上反复抢层。一次事件风暴只排一组（250ms 去重窗口）。
+    ///
+    /// 用独立短线程而不是 `SetTimer`：复检不读写 GeometryManager 状态，
+    /// 也不需要再给 monitor 线程加定时器消息（500ms 空转重绘刚被移除）。
+    fn schedule_z_verify(&mut self, hwnd: HWND) {
+        let now = Instant::now();
+        if self.z_verify_until.map_or(false, |t| now < t) {
+            return;
+        }
+        let Some(taskbar) = self.last_taskbar_hwnd.filter(|t| unsafe { IsWindow(*t).as_bool() }) else {
+            return;
+        };
+        let span = *Z_VERIFY_DELAYS_MS.last().unwrap_or(&0);
+        self.z_verify_until = Some(now + Duration::from_millis(span));
+        std::thread::spawn(move || {
+            let mut prev = 0u64;
+            for delay in Z_VERIFY_DELAYS_MS {
+                std::thread::sleep(Duration::from_millis(delay - prev));
+                prev = delay;
+                unsafe {
+                    // 窗口/任务栏可能已被销毁（退出、Explorer 重启、显示器切换）。
+                    if !IsWindow(hwnd).as_bool() || !IsWindow(taskbar).as_bool() {
+                        return;
+                    }
+                    if !trace::below_taskbar(hwnd, taskbar) {
+                        continue;
+                    }
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOSENDCHANGING,
+                    );
+                    if trace::enabled() {
+                        trace::log_change(
+                            "zverify",
+                            &format!("delay={} tb={}", delay, taskbar.0),
+                            &format!(
+                                "reason=verify delay={} tb={} {} {}",
+                                delay,
+                                taskbar.0,
+                                trace::self_state(hwnd),
+                                trace::z_snapshot(hwnd, taskbar)
+                            ),
+                        );
+                    }
+                }
+            }
+        });
+    }
+
     /// 事件驱动的即时重置顶。
     ///
     /// 触发来源：前台窗口变化（点开始菜单 / 点任务栏按钮 / Alt-Tab）与任务栏
@@ -310,6 +386,9 @@ impl GeometryManager {
     ///
     /// 返回 true = 本次确实执行了 SetWindowPos。
     pub unsafe fn ensure_above_taskbar(&mut self, hwnd: HWND) -> bool {
+        // ★ 先排复检：即使本次被下面的 120ms 限频丢弃，trailing 也会在 30/100/250ms
+        //   各确认一次并补置顶，不会出现「抢早 → 被压下 → 无事件可救」的窗口期。
+        self.schedule_z_verify(hwnd);
         if self
             .last_z_fix
             .map_or(false, |t| t.elapsed() < Duration::from_millis(Z_FIX_EVENT_MIN_INTERVAL_MS))
@@ -557,6 +636,9 @@ impl GeometryManager {
             self.last_z_fix = Some(Instant::now());
             self.z_fix_total += 1;
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            // 任务栏事件（图标 reflow / Start 动画）同样可能在我们定位之后才抬升，
+            // 排一组复检收敛，避免只剩 5s 看门狗兜底。
+            self.schedule_z_verify(hwnd);
             if anchor_debug_enabled() {
                 eprintln!(
                     "[anchor] final x={} y={} w={} h={} mode={:?} zone=[{},{}] avail={}",
