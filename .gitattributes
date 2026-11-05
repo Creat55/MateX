@@ -1,0 +1,14 @@
+# 默认按文本处理并自动识别换行
+* text=auto
+
+# Visual Studio 工程文件固定 CRLF，避免 LF→CRLF 警告
+*.sln text eol=crlf
+*.csproj text eol=crlf
+
+# 二进制资源不做换行转换与文本 diff
+*.png binary
+*.jpg binary
+*.ico binary
+*.dll binary
+*.exe binary
+*.vrm binary

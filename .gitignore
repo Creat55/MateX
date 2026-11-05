@@ -1,47 +1,59 @@
-# Logs
-logs
+# 日志与临时文件
 *.log
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-pnpm-debug.log*
-lerna-debug.log*
-
-node_modules
-dist
-dist-ssr
-*.local
-
-# Editor directories and files
-.vscode/*
-!.vscode/extensions.json
-.idea
-.DS_Store
-*.suo
-*.ntvs*
-*.njsproj
-*.sln
+*.tmp
+*.swp
 *.sw?
+*.stacktrace
+logs/
+Thumbs.db
+desktop.ini
+.DS_Store
 
+# 前端构建产物
+node_modules/
+dist/
+dist-ssr/
+*.local
+.screenshots/
 
-# Rust build artifacts
+# Rust 构建产物
 /target/
 **/*.rs.bk
 *.pdb
 *.dSYM
 *.rlib
 *.rmeta
+/src-tauri/Cargo.lock
 
+# Tauri 特定产物
+/src-tauri/target/
+/src-tauri/gen/schemas
+/src-tauri/.cargo-ok
+/src-tauri/.config/
+/src-tauri/resources/*.dll
+/src-tauri/resources/*.so
+/src-tauri/resources/*.dylib
+/src-tauri/resources/lang/
 
-# Tauri specific
-src-tauri/target/
-src-tauri/.cargo-ok
-src-tauri/.config/
+# 可执行文件与动态库
+*.exe
+*.msi
+*.dmg
 *.deb
 *.app
-*.exe
-*.dmg
-*.msi
+*.apk
+*.dll
+*.so
+*.dylib
+
+# 编辑器目录与文件
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
 
 # 用户下载的 LibreHardwareMonitorLib 源码（未入库）
 /LibreHardwareMonitorLib/
