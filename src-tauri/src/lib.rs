@@ -73,7 +73,7 @@ fn get_plugins(
 /// 用主动 invoke 查询，避免依赖事件监听时序（setup 阶段 emit 时前端可能还没注册 listener）
 #[tauri::command]
 fn get_plugin_load_errors(plugin_manager: State<'_, Arc<PluginManager>>) -> Vec<String> {
-    plugin_manager.load_errors().clone()
+    plugin_manager.load_errors()
 }
 
 /// 整体读 metric 开关（含渲染顺序——key 的顺序即渲染顺序）

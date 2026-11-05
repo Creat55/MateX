@@ -21,7 +21,7 @@
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Mutex;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EnumClipboardFormats, OpenClipboard, RemoveClipboardFormatListener,
 };
@@ -33,6 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use monitor_plugin_abi::v3::{
     ClipboardEvent, KeyEvent, PluginClipboardEventFn, PluginKeyboardHookFn, MOD_ALT, MOD_CTRL, MOD_SHIFT, MOD_WIN,
 };
+
+use crate::error::AppError;
 
 // 剪贴板格式常量（windows crate 分散在多个模块，这里用已知值更清晰）
 const CF_TEXT: u32 = 1;
@@ -74,10 +76,16 @@ static LAST_DOWN: AtomicBool = AtomicBool::new(false);
 /// （与当前是否启用无关）——有则安装物理钩子，保证之后被启用时能立即生效。
 /// 分发表由 install 之后的 `refresh_keyboard` / `refresh_clipboard` 填充。
 ///
+/// 返回 `(键盘钩子是否可用, 剪贴板监听是否可用, 安装错误)`。第三个元素由调用方
+/// 转交 PluginManager，走既有的「插件加载错误」上报路径，让前端能提示用户
+/// 「快捷键不可用」——不新增 IPC 通道。
+///
 /// # Safety
 /// 调用方需保证：hwnd 有效；调用线程拥有消息循环（monitor 线程）；
 /// 传入的信号与插件加载状态在 uninstall 调用前保持有效（DLL 不卸载）。
-pub unsafe fn install(hwnd: HWND, declare_keyboard: bool, declare_clipboard: bool) -> (bool, bool) {
+pub unsafe fn install(hwnd: HWND, declare_keyboard: bool, declare_clipboard: bool) -> (bool, bool, Vec<AppError>) {
+    let mut errors = Vec::new();
+
     let kb_ok = if !declare_keyboard {
         false
     } else if KEYBOARD_HHOOK.load(Ordering::Relaxed) != 0 {
@@ -88,7 +96,15 @@ pub unsafe fn install(hwnd: HWND, declare_keyboard: bool, declare_clipboard: boo
                 KEYBOARD_HHOOK.store(hhook.0 as isize, Ordering::Relaxed);
                 true
             }
-            Err(_) => false,
+            Err(e) => {
+                // 失败常见原因：进程权限/完整性级别不足（UIPI 限制全局钩子）、会话隔离。
+                // 明确记录 GetLastError，并把错误交给上层进入插件加载错误队列，
+                // 否则用户只会看到"快捷键无反应"却没有任何解释。
+                let code = unsafe { GetLastError() };
+                eprintln!("[v3] 全局键盘钩子安装失败：GetLastError={}，{e}", code.0);
+                errors.push(AppError::PluginError(crate::t!("error.keyboard_hook_install", code.0, format!("{e}"))));
+                false
+            }
         }
     };
 
@@ -98,7 +114,7 @@ pub unsafe fn install(hwnd: HWND, declare_keyboard: bool, declare_clipboard: boo
         unsafe { AddClipboardFormatListener(hwnd) }.is_ok()
     };
 
-    (kb_ok, cb_ok)
+    (kb_ok, cb_ok, errors)
 }
 
 /// 刷新键盘分发表（前端开关变化后调用）。mask!=0 的插件由调用方经 collect 过滤。

@@ -32,8 +32,10 @@ use crate::monitor::taskbar::engine::{Align, RenderCtx, Renderable, Tile};
 // =====================================================================
 pub struct PluginManager {
     plugins: Vec<Box<dyn PluginHandle>>,
-    /// 加载阶段收集到的错误（DLL 找到了但加载失败，如依赖缺失/ABI 不匹配）
-    load_errors: Vec<String>,
+    /// 加载阶段 + 运行阶段收集到的错误（DLL 加载失败、全局钩子安装失败等）。
+    /// 用 Mutex 是为了让运行期错误（如输入钩子安装失败）也能追加进同一队列，
+    /// 复用既有的 get_plugin_load_errors / plugin-load-error 上报路径。
+    load_errors: Mutex<Vec<String>>,
     /// 渲染顺序索引：key = `pluginId$metricId` → 在 metrics IndexMap 中的位置。
     /// 由 update_order fetch 时短锁读取，避免每秒重建索引。
     order_index: Mutex<IndexMap<String, usize>>,
@@ -55,16 +57,25 @@ impl PluginManager {
         let _ = app_handle.emit("plugin-load-error", &error_strings);
         Ok(Self {
             plugins,
-            load_errors: error_strings,
+            load_errors: Mutex::new(error_strings),
             order_index: Mutex::new(IndexMap::new()),
             alignments: Mutex::new(IndexMap::new()),
             fetch_mutex: Mutex::new(()),
         })
     }
 
-    /// 返回加载阶段收集到的错误信息（供前端弹窗展示）
-    pub fn load_errors(&self) -> &Vec<String> {
-        &self.load_errors
+    /// 返回收集到的错误信息（供前端弹窗展示）
+    pub fn load_errors(&self) -> Vec<String> {
+        self.load_errors.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// 记录运行期错误（例如全局键盘钩子安装失败），走与加载阶段相同的上报路径：
+    /// 写入错误队列（前端主动查询可取到）+ emit plugin-load-error 事件（已打开界面可即时提示）。
+    pub fn report_error(&self, app: &AppHandle, error: AppError) {
+        let msg = error.to_string();
+        eprintln!("[plugin-manager] {}", msg);
+        self.load_errors.lock().unwrap_or_else(|e| e.into_inner()).push(msg.clone());
+        let _ = app.emit("plugin-load-error", vec![msg]);
     }
 
     /// 返回所有插件列表

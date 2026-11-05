@@ -168,6 +168,7 @@
     "init_failed": "初始化插件失败：{0}（code={1}）",
     "format_mismatch": "插件格式不匹配：{0}",
     "missing_render": "插件缺少渲染接口：{0}",
+    "keyboard_hook_install": "快捷键不可用：全局键盘钩子安装失败（GetLastError={0}），{1}",
     "load_char": "加载人物 \"{0}\" 失败",
     "load_default_char": "加载默认人物失败",
     "create_dc": "绘图上下文创建失败",

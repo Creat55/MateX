@@ -373,12 +373,16 @@ pub fn init_taskbar_monitor(app: &AppHandle, pm: Arc<plugin_manager::PluginManag
         // ---- 安装 v3 输入事件管道（按需：有 v3 插件声明 INPUT_KEYBOARD / INPUT_CLIPBOARD 时）----
         // 物理钩子安装与否取决于"是否存在声明该输入的插件"，与开关无关——
         // 插头一旦装上，之后启用/关闭只影响分发表（refresh），无需反复装/卸钩子。
-        let (kb_ok, cb_ok) = input::install(hwnd, pm.declares_keyboard(), pm.declares_clipboard());
+        let (kb_ok, cb_ok, input_errors) = input::install(hwnd, pm.declares_keyboard(), pm.declares_clipboard());
         if kb_ok {
             eprintln!("[v3] 全局键盘钩子已安装");
         }
         if cb_ok {
             eprintln!("[v3] 剪贴板格式监听器已注册");
+        }
+        // 安装失败（如权限不足）纳入插件加载错误队列，前端弹窗提示「快捷键不可用」。
+        for error in input_errors {
+            pm.report_error(app, error);
         }
         // 用当前启用的插件填充分发表（被关闭的插件已被 collect 过滤掉）。
         // 之后每次开关变化由 set_metric_enabled 刷新（见 lib.rs）。

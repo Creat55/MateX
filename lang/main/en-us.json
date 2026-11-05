@@ -168,6 +168,7 @@
     "init_failed": "Plugin init failed: {0} (code={1})",
     "format_mismatch": "Plugin format mismatch: {0}",
     "missing_render": "Plugin missing render interface: {0}",
+    "keyboard_hook_install": "Shortcuts unavailable: global keyboard hook install failed (GetLastError={0}), {1}",
     "load_char": "Failed to load character \"{0}\"",
     "load_default_char": "Failed to load default character",
     "create_dc": "Drawing context creation failed",
