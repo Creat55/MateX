@@ -12,8 +12,8 @@
   },
   "status": {
     "not_configured": "Not set", "syncing": "Syncing…",
-    "auth_failed": "Auth failed", "auth_failed_hint": "Check account & password",
-    "network_error": "Network error", "network_error_hint": "Will retry automatically",
-    "protocol_error": "Bad response", "protocol_error_hint": "Retry or check server"
+    "auth_failed": "Auth failed", "auth_failed_hint": "Check account & pass",
+    "network_error": "Network error", "network_error_hint": "Auto retry",
+    "protocol_error": "Bad response", "protocol_error_hint": "Retry later"
   }
 }
