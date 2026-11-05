@@ -7,3 +7,6 @@
 [submodule "nvml_plugin"]
 	path = nvml_plugin
 	url = https://github.com/Creat55/matex-plugin-nvml.git
+[submodule "smzdm_plugin"]
+	path = smzdm_plugin
+	url = https://github.com/Creat55/matex-plugin-smzdm.git
