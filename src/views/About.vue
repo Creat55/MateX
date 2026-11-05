@@ -24,6 +24,8 @@ import {
   type LocaleOptions,
 } from '@/api'
 import { localeNativeName, changeLanguage } from '@/i18n'
+// 应用图标直接复用打包图标源文件，避免在 public/ 里维护一份不同步的副本
+import appIcon from '../../src-tauri/icons/icon.png'
 
 const { t } = useI18n()
 const message = useMessage()
@@ -150,7 +152,7 @@ const permissiveComponents = [
           <!-- ==================== 应用信息 ==================== -->
           <NCard size="small" class="card-shadow" :content-style="{ padding: '24px' }">
             <div class="hero">
-              <img src="/icon.png" alt="Mate∞" class="hero-logo" />
+              <img :src="appIcon" alt="Mate∞" class="hero-logo" />
               <div class="hero-text">
                 <div class="hero-title">
                   <span class="hero-name">{{ info?.name ?? 'Mate∞' }}</span>
