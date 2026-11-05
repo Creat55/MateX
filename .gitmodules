@@ -13,3 +13,6 @@
 [submodule "mic_camera_monitor"]
 	path = mic_camera_monitor
 	url = https://github.com/Creat55/matex-plugin-mic-camera-monitor.git
+[submodule "amdgpu_plugin"]
+	path = amdgpu_plugin
+	url = https://github.com/Creat55/matex-plugin-amdgpu.git
