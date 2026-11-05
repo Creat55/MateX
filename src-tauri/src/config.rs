@@ -140,101 +140,6 @@ pub struct PluginConfigs {
     pub plugins: IndexMap<String, IndexMap<String, String>>,
 }
 
-// =====================================================================
-//  桌面伴侣配置（PetConfig）
-//  ---------------------------------------------------------------------
-//  基于 Three.js + @pixiv/three-vrm 加载 VRM 3D 模型（替代 Live2D）。
-//  - AI Provider：OpenAI 兼容（DeepSeek / OpenAI / 其他），api_key 为空时走 demo 模式
-//  - Persona：桌面伴侣人设（名字、问候语、system prompt）
-//  - model_name：当前使用的 VRM 模型名（对应 resources/pet/models/<model_name>.vrm）
-//  - scale：渲染缩放（直接乘到 vrm.scene.scale，1.0 = 原始尺寸，0.5 = 50%）
-// =====================================================================
-
-/// AI 服务提供商配置（OpenAI 兼容：DeepSeek / OpenAI / 其他）
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(default)]
-pub struct PetAiProvider {
-    /// API Base URL（不含 /chat/completions 后缀）
-    /// DeepSeek: "https://api.deepseek.com/v1"
-    /// OpenAI:   "https://api.openai.com/v1"
-    pub api_base: String,
-    /// API Key（Bearer token），空字符串表示未配置，走 demo 模式
-    pub api_key: String,
-    /// 模型名（如 "deepseek-chat" / "gpt-4o-mini"）
-    pub model: String,
-}
-
-impl Default for PetAiProvider {
-    fn default() -> Self {
-        // 默认 DeepSeek 配置（用户只需填 api_key 即可使用）
-        Self {
-            api_base: "https://api.deepseek.com/v1".to_string(),
-            api_key: String::new(),
-            model: "deepseek-chat".to_string(),
-        }
-    }
-}
-
-/// 桌面伴侣人设配置
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(default)]
-pub struct PetPersona {
-    /// 桌面伴侣显示名（在聊天回复中自称）
-    pub name: String,
-    /// 问候语（demo 模式下用作"你好"的回复）
-    pub greeting: String,
-    /// AI 聊天的 system prompt（定义人设、语气、回复风格）
-    pub system_prompt: String,
-}
-
-impl Default for PetPersona {
-    fn default() -> Self {
-        Self {
-            name: "小∞".to_string(),
-            greeting: "你好呀！今天想聊点什么？".to_string(),
-            system_prompt: "你是一个温柔、好奇、有点害羞的桌面伙伴，用简短的中文回复用户。\
-                            每次回复都附带一个 emotion 字段表示当前情绪，\
-                            可选值：neutral / happy / wink / nod / thinking / surprised / shy / shakehead / \
-                            angry / sleepy / cheer / idea / clap / yawn / wipe_sweat / run / shelter / \
-                            shiver / stretch / jump / peek / dance / sit / bow。"
-                .to_string(),
-        }
-    }
-}
-
-/// 桌面伴侣完整配置（持久化在 settings.json 的 "pet" 字段下）
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(default)]
-pub struct PetConfig {
-    /// AI 服务提供商配置（api_key 为空时走 demo 模式）
-    pub ai: PetAiProvider,
-    /// 桌面伴侣人设
-    pub persona: PetPersona,
-    /// 当前使用的 VRM 模型名（对应 resources/pet/models/<model_name>.vrm）
-    pub model_name: String,
-    /// 渲染缩放（直接乘到 vrm.scene.scale，0.5 = 基准尺寸，1.0 = 两倍）
-    pub scale: f32,
-    /// 窗口位置（物理像素，屏幕坐标）。(0, 0) 表示未初始化，首次启动会自动定位到左下角。
-    pub position_x: i32,
-    pub position_y: i32,
-}
-
-impl Default for PetConfig {
-    fn default() -> Self {
-        Self {
-            ai: PetAiProvider::default(),
-            persona: PetPersona::default(),
-            // 默认模型：xiaoyu（VRoid Hub 免费模型，可商用）
-            model_name: "xiaoyu".to_string(),
-            // VRM 模型原始尺寸约 1.5m，0.5 = 基准（约 400px），用户可调大调小
-            scale: 0.5,
-            // (0, 0) = 未初始化，setup 阶段会自动定位到左下角（站立在任务栏上）
-            position_x: 0,
-            position_y: 0,
-        }
-    }
-}
-
 impl PluginConfigs {
     /// 文字对齐在 config 中占用的特殊 key（不推送给插件，仅宿主使用）。
     pub const ALIGNMENT_KEY: &'static str = "plugin_alignments";
@@ -280,14 +185,9 @@ pub struct PersistenceState {
     pub display: DisplayState,
     pub metric: MetricEnabledState,
     pub plugin_configs: PluginConfigs,
-    /// 桌面伴侣窗口用户期望可见性（托盘开/关 + 关于页开关共用）。
-    /// 实际可见 = pet_visible && !fullscreen（全屏隐藏由 patrol 线程叠加）。
-    pub pet_visible: bool,
     /// 当前界面语言（小写 locale，如 "zh-cn"）。
     /// 空字符串表示首次启动，setup 时会用系统语言填充并落盘。
     pub language: String,
-    /// 桌面伴侣配置（VRM 模型 + AI provider + 人设）
-    pub pet: PetConfig,
 }
 
 impl Default for PersistenceState {
@@ -296,11 +196,8 @@ impl Default for PersistenceState {
             display: DisplayState::default(),
             metric: MetricEnabledState::default(),
             plugin_configs: PluginConfigs::default(),
-            // 默认显示桌面伴侣（首次启动用户能看到）
-            pet_visible: true,
             // 空 → setup 阶段检测系统语言并写入
             language: String::new(),
-            pet: PetConfig::default(),
         }
     }
 }
@@ -332,27 +229,15 @@ pub fn save_settings_to_disk(app: &AppHandle) -> Result<()> {
     let display_state = app.state::<Mutex<DisplayState>>().lock().unwrap().clone();
     let metric_state = app.state::<Mutex<MetricEnabledState>>().lock().unwrap().clone();
     let plugin_configs = app.state::<Mutex<PluginConfigs>>().lock().map(|g| g.clone()).unwrap_or_default();
-    // pet_visible 从 PetUserVisible AtomicBool 读取（tray / 关于页 / patrol 共用此 state）
-    let pet_visible = app
-        .try_state::<crate::PetUserVisible>()
-        .map(|v| v.0.load(std::sync::atomic::Ordering::Relaxed))
-        .unwrap_or(true);
-    // language 从 I18nManager 读取（单源真相，tray / 前端切换 / 启动加载共用）
+    // language 从 I18nManager 读取（单源真相，前端切换 / 启动加载共用）
     let language = crate::i18n::I18nManager::current_locale();
-    // pet 配置从 PetState 读取（PetCompanion 设置页 / 启动加载共用）
-    let pet = app
-        .try_state::<crate::pet::PetState>()
-        .and_then(|s| s.config.lock().ok().map(|g| g.clone()))
-        .unwrap_or_default();
 
     // 2. 组装成 PersistenceState
     let settings = PersistenceState {
         display: display_state,
         metric: metric_state,
         plugin_configs,
-        pet_visible,
         language,
-        pet,
     };
 
     // 3. 序列化并写入文件 (这里用了 pretty，让 JSON 格式化带缩进，便于排查问题)

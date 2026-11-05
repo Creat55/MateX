@@ -42,6 +42,5 @@ export default defineConfig({
     'i-ion-options-outline',
     'i-ion-checkmark-outline',
     'i-ion-folder-open-outline',
-    'i-ion-heart-outline',
   ],
 })

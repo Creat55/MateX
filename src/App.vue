@@ -28,11 +28,11 @@ const router = useRouter()
 // naive-ui 主题：跟随 themeStore.mode
 const theme = computed(() => (themeStore.mode === 'dark' ? darkTheme : null))
 
-// 侧边栏菜单（从 router 配置的 meta 生成，排除 standalone 路由如桌面伴侣）
+// 侧边栏菜单（从 router 配置的 meta 生成）
 const menuOptions = computed<MenuOption[]>(() => {
   const items: MenuOption[] = []
   for (const r of router.getRoutes()) {
-    if (r.meta?.titleKey && !r.meta?.standalone) {
+    if (r.meta?.titleKey) {
       items.push({
         label: t(r.meta.titleKey as string),
         key: r.path,
@@ -51,7 +51,7 @@ function handleMenuSelect(key: string) {
 
 // ============================================================
 //  全局右键屏蔽：Tauri 窗口不应弹出浏览器式右键菜单
-//  （包括保存图像、检查元素等）。对所有路由（含 standalone 桌面伴侣）生效。
+//  （包括保存图像、检查元素等）。
 // ============================================================
 const preventContextMenu = (e: MouseEvent) => e.preventDefault()
 onMounted(() => window.addEventListener('contextmenu', preventContextMenu))
@@ -112,15 +112,7 @@ const GlobalEventListener = defineComponent({
 
 <template>
   <NConfigProvider :theme="theme">
-    <!-- standalone 路由（如桌面伴侣窗口）：全屏渲染，不带侧边栏布局 -->
-    <NMessageProvider v-if="route.meta?.standalone">
-      <NDialogProvider>
-        <GlobalEventListener />
-        <RouterView />
-      </NDialogProvider>
-    </NMessageProvider>
-    <!-- 普通路由：侧边栏 + 内容区布局 -->
-    <NMessageProvider v-else>
+    <NMessageProvider>
       <NDialogProvider>
         <GlobalEventListener />
         <NLayout has-sider class="h-screen">

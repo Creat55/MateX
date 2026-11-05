@@ -605,7 +605,7 @@ fn load_v1(library: Library, plugin_name: &str) -> Result<Option<PluginHandleV1>
             get_config: None,
             get_timestamp: None,
             translate: Some(translate_callback),
-            request_pet_motion: Some(crate::pet::host::request_pet_motion),
+            request_pet_motion: None,
         };
         let rc = unsafe { init_fn(&host) };
         match rc {
@@ -642,7 +642,7 @@ fn load_v2(library: Library, plugin_name: &str) -> Result<Option<PluginHandleV2>
             get_config: None,
             get_timestamp: None,
             translate: Some(translate_callback),
-            request_pet_motion: Some(crate::pet::host::request_pet_motion),
+            request_pet_motion: None,
         };
         let rc = unsafe { init_fn(&host) };
         match rc {
@@ -729,7 +729,7 @@ fn load_v3(library: Library, plugin_name: &str) -> Result<Option<PluginHandleV3>
         destroy_bitmap: Some(crate::monitor::taskbar::engine::render::host_api::destroy_bitmap),
         request_redraw: Some(crate::monitor::taskbar::engine::render::host_api::request_redraw),
         request_layout_change: Some(crate::monitor::taskbar::engine::render::host_api::request_layout_change),
-        request_pet_motion: Some(crate::pet::host::request_pet_motion),
+        request_pet_motion: None,
     };
 
     // 2. init：传 HostApiV3 指针（与 v1/v2 的 HostApi 布局前缀一致，但 v3 插件按 HostApiV3 读取）

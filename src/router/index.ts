@@ -2,13 +2,6 @@ import { createRouter, createWebHashHistory, type RouteRecordRaw } from 'vue-rou
 
 const routes: RouteRecordRaw[] = [
   {
-    path: '/pet',
-    name: 'pet',
-    component: () => import('@/views/Pet.vue'),
-    // 桌面伴侣窗口：不显示在侧边栏，独立透明窗口加载
-    meta: { titleKey: 'menu.pet', standalone: true },
-  },
-  {
     path: '/',
     redirect: '/settings/metrics',
   },
@@ -33,12 +26,6 @@ const routes: RouteRecordRaw[] = [
     name: 'display',
     component: () => import('@/views/DisplaySettings.vue'),
     meta: { titleKey: 'menu.display', icon: 'i-ion-color-palette-outline' },
-  },
-  {
-    path: '/settings/companion',
-    name: 'companion',
-    component: () => import('@/views/PetCompanion.vue'),
-    meta: { titleKey: 'menu.pet_companion', icon: 'i-ion-heart-outline' },
   },
   {
     path: '/about',

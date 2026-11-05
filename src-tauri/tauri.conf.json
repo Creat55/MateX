@@ -17,31 +17,10 @@
         "height": 600,
         "label": "main",
         "center": true
-      },
-      {
-        "label": "pet",
-        "title": "Pet",
-        "url": "index.html#/pet",
-        "width": 400,
-        "height": 300,
-        "x": 100,
-        "y": 100,
-        "decorations": false,
-        "transparent": true,
-        "alwaysOnTop": true,
-        "skipTaskbar": true,
-        "resizable": true,
-        "visible": true,
-        "shadow": false
       }
     ],
     "security": {
-      "csp": "default-src 'self' petasset: http://petasset.localhost http://localhost:1420; img-src 'self' petasset: http://petasset.localhost data: blob:; connect-src 'self' petasset: http://petasset.localhost http://ipc.localhost ipc: http://localhost:1420; script-src 'self' 'unsafe-eval' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self' data:",
-      "dangerousDisableAssetCspModification": true,
-      "assetProtocol": {
-        "enable": true,
-        "scope": ["**"]
-      }
+      "csp": "default-src 'self' http://localhost:1420; img-src 'self' data: blob:; connect-src 'self' http://ipc.localhost ipc: http://localhost:1420; script-src 'self' 'unsafe-eval' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self' data:"
     }
   },
   "bundle": {
@@ -56,8 +35,7 @@
     ],
     "resources": [
       "resources/*",
-      "resources/lang/**/*",
-      "resources/pet/**/*"
+      "resources/lang/**/*"
     ],
     "windows": {
       "wix": {

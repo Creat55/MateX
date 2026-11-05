@@ -2,16 +2,14 @@ pub mod config;
 pub mod error;
 pub mod i18n;
 pub mod monitor;
-pub mod pet;
 
-mod patrol;
 mod tray;
 
 use indexmap::IndexMap;
 use monitor_plugin_abi::ABI_VERSION_V2;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use tauri::{Emitter, Manager, State, WindowEvent};
+use tauri::{Manager, State, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_dialog::DialogExt;
 use tray::create_tray;
@@ -19,72 +17,20 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-use crate::config::{load_settings, save_settings_to_disk, DisplayState, MetricEnabledState, PetConfig, PluginConfigs};
+use crate::config::{load_settings, save_settings_to_disk, DisplayState, MetricEnabledState, PluginConfigs};
 use crate::error::AppError;
 use crate::monitor::init_taskbar_monitor;
 use crate::monitor::plugin_manager::plugin_handle::SafePluginInfo;
 use crate::monitor::plugin_manager::PluginManager;
 use crate::monitor::taskbar::engine::Align;
-use crate::pet::capabilities;
-use crate::pet::chat::{self, HistoryMessage};
-use crate::pet::vrm_resources::{self, MotionCapabilities};
 
 // =====================================================================
 //  Tauri Commands
 //  ---------------------------------------------------------------------
 //  本文件只放 Tauri command 入口 + 仅在本文件内使用的局部结构体。
 //  业务结构体集中放在 config.rs / plugin_manager/plugin.rs，避免散落。
-//  按功能分组：桌面伴侣穿透 → 插件 → metric 开关 → v2 配置 → 对齐 → DisplayState → 自启 → 关于
+//  按功能分组：插件 → metric 开关 → v2 配置 → 对齐 → DisplayState → 自启 → 关于
 // =====================================================================
-
-// ===== 桌面伴侣鼠标穿透：前端 raycast 精确命中 + Rust 后台巡逻犬 =====
-//
-// 原理：前端 setIgnoreCursorEvents(true) 后会收不到事件，无法检测鼠标移回。
-// 旧方案是 Rust 轮询全局鼠标坐标与前端上报的 AABB 矩形做碰撞，但矩形内空白
-// 区域（手臂两侧、头与肩之间）也被判为"在模型上"→ 空白处不穿透。
-//
-// 新方案：前端用 Tauri cursorPosition() 拿全局鼠标坐标，换算 NDC 后对模型做
-// raycast 逐三角形精确命中，只上报 hover 布尔值：
-//   hover=true（鼠标在模型上） → patrol setIgnoreCursorEvents(false) 接收点击
-//   hover=false（鼠标在空白处）→ patrol setIgnoreCursorEvents(true) 穿透到桌面
-
-/// 前端上报的悬停状态（raycast 精确命中模型）+ 拖拽标志 + 模型矩形。
-/// hover/dragging 用于穿透控制和拖拽兜底；model_rect 用于巡逻线程 AABB 粗判
-/// （检测光标是否进入模型区域，触发 enter/leave 事件）。
-pub struct PetHover(pub Mutex<PetHoverState>);
-
-pub struct PetHoverState {
-    pub hover: bool,
-    pub dragging: bool,
-    /// 模型在窗口客户区的矩形（逻辑像素），用于巡逻线程 AABB 粗判。
-    /// None 表示模型未加载。
-    pub model_rect: Option<(f64, f64, f64, f64)>, // x, y, width, height
-}
-
-/// 桌面伴侣用户期望可见性（托盘开/关）。
-/// 全屏检测会在此基础上临时隐藏：实际可见 = user_visible && !fullscreen。
-/// 用 AtomicBool 让 tray（切换）和 patrol（读）无锁共享。
-pub struct PetUserVisible(pub std::sync::atomic::AtomicBool);
-
-#[tauri::command]
-fn update_pet_hover(
-    hover: bool,
-    dragging: bool,
-    model_rect: Option<(f64, f64, f64, f64)>,
-    state: State<PetHover>,
-) {
-    let mut b = state.0.lock().unwrap();
-    // model_rect 为 None 时保留原值：hover/dragging 是高频状态变更（每次鼠标进出/拖拽都调），
-    // model_rect 只在模型加载/窗口尺寸变化时更新，两者生命周期不同。
-    // 若整体覆盖，前端 mouseup 时调用 updatePetHover(false, false) 不传矩形 → model_rect 被清空
-    // → 巡逻线程跳过 AABB 检测 → 永远不再 emit pet-cursor-enter → 只能拖动一次的 bug。
-    let preserved_rect = model_rect.or(b.model_rect);
-    *b = PetHoverState {
-        hover,
-        dragging,
-        model_rect: preserved_rect,
-    };
-}
 
 // ===== 插件元信息 + metric 开关 =====
 
@@ -327,232 +273,6 @@ fn set_autostart_enabled(app: tauri::AppHandle, enabled: bool) -> Result<(), App
 }
 
 // =====================================================================
-//  桌面伴侣可见性相关命令（前端"关于"页 + 托盘菜单共用）
-// =====================================================================
-//
-// 状态机：
-//   - PetUserVisible（AtomicBool）：用户期望可见性，单源真相
-//   - 实际可见 = user_visible && !fullscreen（全屏隐藏由 patrol 线程叠加）
-//   - 写入点：本命令（关于页）、托盘菜单 toggle_pet、启动加载
-//   - 读取点：patrol 线程（决定 show/hide）、save_settings_to_disk（落盘）
-
-/// 查询桌面伴侣用户期望可见性
-#[tauri::command]
-fn get_pet_visible(app: tauri::AppHandle) -> Result<bool, AppError> {
-    let v = app
-        .state::<PetUserVisible>()
-        .0
-        .load(std::sync::atomic::Ordering::Relaxed);
-    Ok(v)
-}
-
-/// 设置桌面伴侣用户期望可见性，并落地到 settings.json
-#[tauri::command]
-fn set_pet_visible(app: tauri::AppHandle, visible: bool) -> Result<(), AppError> {
-    // 1. 更新单源真相
-    app.state::<PetUserVisible>()
-        .0
-        .store(visible, std::sync::atomic::Ordering::Relaxed);
-
-    // 2. 同步托盘菜单勾选状态（关于页切换时，托盘菜单也要同步）
-    if let Some(item) = app.try_state::<tray::PetTrayCheckItem>() {
-        let _ = item.0.set_checked(visible);
-    }
-
-    // 3. 立即应用可见性（全屏时 patrol 会在下一帧覆盖回隐藏）
-    if let Some(win) = app.get_webview_window("pet") {
-        if visible {
-            let _ = win.show();
-        } else {
-            let _ = win.hide();
-        }
-    }
-
-    // 4. 落地到 settings.json
-    crate::config::save_settings_to_disk(&app)?;
-    Ok(())
-}
-
-// =====================================================================
-//  桌面伴侣相关命令（前端"桌面伴侣"页 + Pet.vue 渲染窗口共用）
-//  ---------------------------------------------------------------------
-//
-//  命令分组：
-//    - 配置读写：get_pet_config / set_pet_config / get_pet_models
-//    - 动作能力：get_pet_capabilities（builtin 程序化动作 + .fbx/.vrma 文件扫描）
-//    - 聊天：pet_chat
-//    - 内部动作触发：pet_play_motion（前端按钮测试用，等价于插件调用 host_api）
-//
-//  所有命令读写 PetState.config（managed state），与 settings.json 同源。
-// =====================================================================
-
-/// 读取桌面伴侣配置（含 AI provider / 人设 / 模型名 / 渲染参数）
-#[tauri::command]
-fn get_pet_config(state: State<'_, crate::pet::PetState>) -> Result<PetConfig, AppError> {
-    Ok(state.config.lock().unwrap().clone())
-}
-
-/// 写入完整桌面伴侣配置：更新 managed state → 落盘 → 通知前端模型/配置变化
-#[tauri::command]
-fn set_pet_config(
-    app: tauri::AppHandle,
-    state: State<'_, crate::pet::PetState>,
-    new_config: PetConfig,
-) -> Result<(), AppError> {
-    let model_changed = {
-        let mut cfg = state.config.lock().unwrap();
-        let changed = cfg.model_name != new_config.model_name;
-        *cfg = new_config.clone();
-        changed
-    };
-
-    // 落盘
-    save_settings_to_disk(&app)?;
-
-    // 模型切换：通知前端 Pet.vue 重新加载 VRM 模型
-    if model_changed {
-        crate::pet::host::emit_model_changed(&app, &new_config.model_name);
-    }
-    // 配置变化（scale / offset / persona）通知前端重新应用
-    let _ = app.emit("pet-config-changed", new_config);
-    Ok(())
-}
-
-/// 列出所有可用的 VRM 模型（来自 resources/pet/models/）
-#[tauri::command]
-fn get_pet_models(app: tauri::AppHandle) -> Vec<String> {
-    vrm_resources::list_available_models(&app)
-}
-
-/// 获取指定动画文件的绝对路径（供前端用 convertFileSrc 加载）。
-///
-/// 在 resources/pet/animations/ 下查找 <name>.fbx 或 <name>.vrma。
-/// 返回绝对路径字符串，前端用 convertFileSrc 转成 webview 可访问的 URL。
-#[tauri::command]
-fn get_animation_path(
-    app: tauri::AppHandle,
-    name: String,
-) -> Result<String, AppError> {
-    let path = vrm_resources::find_animation_path(&app, &name)
-        .map_err(|e| AppError::BusinessLogic(e.to_string()))?;
-    Ok(path.to_string_lossy().to_string())
-}
-
-/// 列出所有可用的动画名（resources/pet/animations/ 下的 .fbx/.vrma 文件名，不含扩展名）
-#[tauri::command]
-fn list_available_animations(app: tauri::AppHandle) -> Vec<String> {
-    vrm_resources::list_available_animations(&app)
-}
-
-/// 读取当前模型的动作能力（builtin 程序化动作 + .fbx/.vrma 文件扫描 + mode）
-#[tauri::command]
-fn get_pet_capabilities(
-    app: tauri::AppHandle,
-    state: State<'_, crate::pet::PetState>,
-) -> Result<MotionCapabilities, AppError> {
-    let config = state.config.lock().unwrap().clone();
-    let caps = capabilities::list_capabilities(&app, &config, &config.model_name)
-        .map_err(|e| AppError::BusinessLogic(e.to_string()))?;
-    Ok(caps)
-}
-
-/// 聊天：发送消息 → 返回回复 + emotion + 模式
-///
-/// 前端 Pet.vue 收到 emotion 后调用 pet_play_motion 播放对应动作。
-#[tauri::command]
-async fn pet_chat(
-    state: State<'_, crate::pet::PetState>,
-    message: String,
-    history: Vec<HistoryMessage>,
-) -> Result<serde_json::Value, AppError> {
-    let config = state.config.lock().unwrap().clone();
-    let result = chat::chat(&config, &message, &history)
-        .await
-        .map_err(|e| AppError::BusinessLogic(e.to_string()))?;
-    Ok(serde_json::to_value(result).unwrap_or_default())
-}
-
-/// 前端主动播放动作（测试按钮 / 聊天 emotion 触发）
-///
-/// 等价于插件调用 host_api::request_pet_motion，但绕过 ABI 直接走 Rust 内部。
-#[tauri::command]
-fn pet_play_motion(
-    app: tauri::AppHandle,
-    motion_name: String,
-    duration: f32,
-    restore_policy: u8,
-) -> Result<i32, AppError> {
-    // 复用 host::request_pet_motion 的核心逻辑（窗口可见性 + 动作校验 + emit 事件）
-    // 但绕过 C ABI 字符串转换，直接构造 payload
-    let user_visible = app
-        .try_state::<PetUserVisible>()
-        .map(|v| v.0.load(std::sync::atomic::Ordering::Relaxed))
-        .unwrap_or(false);
-    if !user_visible {
-        return Ok(1);
-    }
-    let pet_window = app.get_webview_window("pet");
-    if pet_window.map(|w| w.is_visible().unwrap_or(false)).unwrap_or(false) == false {
-        return Ok(1);
-    }
-    let payload = crate::pet::PetMotionRequest {
-        motion_name,
-        duration,
-        restore_policy,
-    };
-    let _ = app.emit("pet-motion-request", payload);
-    Ok(0)
-}
-
-/// 保存桌面伴侣窗口位置（拖拽结束后调用）
-#[tauri::command]
-fn pet_save_position(
-    app: tauri::AppHandle,
-    state: State<'_, crate::pet::PetState>,
-    x: i32,
-    y: i32,
-) -> Result<(), AppError> {
-    {
-        let mut config = state.config.lock().unwrap();
-        config.position_x = x;
-        config.position_y = y;
-    }
-    crate::config::save_settings_to_disk(&app)?;
-    Ok(())
-}
-
-/// 获取桌面伴侣 .vrm 模型文件路径（前端用 convertFileSrc 加载 VRM 模型）
-///
-/// 返回 resources/pet/models/<model_name>.vrm 的绝对路径。
-/// VRM 是单文件格式（基于 glTF 2.0），无需 Live2D 的 model3.json 合并 / moc3 同步。
-///
-/// 错误处理：直接返回原始错误信息（不经过 i18n），方便前端诊断具体失败原因。
-/// 常见失败：resources 目录找不到模型（dev 模式 resource_dir 路径问题）。
-#[tauri::command]
-fn get_pet_model_url(
-    app: tauri::AppHandle,
-    state: State<'_, crate::pet::PetState>,
-) -> Result<String, AppError> {
-    let config = state.config.lock().unwrap().clone();
-    let model_name = config.model_name.clone();
-
-    // VRM 3D 模式：直接返回 resources/pet/models/<model_name>.vrm 路径
-    // VRM 是单文件（基于 glTF），无需 Live2D 的 model3.json 合并/moc3 同步/builtin 动作写入
-    let models_root = vrm_resources::find_models_root(&app)
-        .map_err(|e| AppError::BusinessLogic(format!("find_models_root failed: {}", e)))?;
-    let vrm_path = models_root.join(format!("{}.vrm", model_name));
-    if !vrm_path.exists() {
-        return Err(AppError::BusinessLogic(format!(
-            "VRM 模型文件不存在: {}（model_name='{}'，models_root='{}'）",
-            vrm_path.display(),
-            model_name,
-            models_root.display()
-        )));
-    }
-    Ok(vrm_path.to_string_lossy().to_string())
-}
-
-// =====================================================================
 //  应用信息相关命令（前端"关于"页用）
 // =====================================================================
 
@@ -660,24 +380,6 @@ pub fn run() {
             let app_handle = app.handle();
             let mut persistence_settings = load_settings(app_handle);
 
-            // ===== VRM 迁移：旧 Live2D 配置自动迁移到 VRM 默认值 =====
-            // model_name 对应的 .vrm 不存在（如旧 Live2D 模型名 hiyori_pro_t11）→ 回退到 Zome
-            // scale < 0.1 是 Live2D 旧值范围（0.03~0.1），VRM 应为 0.2~2.0 → 重置为 1.0
-            let mut needs_save_migration = false;
-            {
-                let vrm_exists = vrm_resources::find_models_root(app_handle)
-                    .map(|root| root.join(format!("{}.vrm", persistence_settings.pet.model_name)).exists())
-                    .unwrap_or(false);
-                if !vrm_exists {
-                    persistence_settings.pet.model_name = "Zome".to_string();
-                    needs_save_migration = true;
-                }
-                if persistence_settings.pet.scale < 0.1 {
-                    persistence_settings.pet.scale = 1.0;
-                    needs_save_migration = true;
-                }
-            }
-
             // ===== i18n 初始化（必须在所有可能显示文本的组件之前）=====
             // 加载 lang/ 目录下所有插件的语言文件
             if let Some(lang_dir) = i18n::find_lang_dir(app_handle) {
@@ -709,44 +411,13 @@ pub fn run() {
             app.manage(Mutex::new(persistence_settings.metric));
             app.manage(Mutex::new(persistence_settings.plugin_configs));
 
-            // 桌面伴侣伴侣配置：从 settings.json 加载到 PetState（managed state）
-            // PetState 持有 Mutex<PetConfig>，所有 pet_* 命令读写此 state
-            app.manage(crate::pet::PetState {
-                config: Mutex::new(persistence_settings.pet.clone()),
-            });
-
-            // 首次检测后立即落盘（position_mode / language 首次写入 / VRM 迁移）
-            if needs_save || needs_save_language || needs_save_migration {
+            // 首次检测后立即落盘（position_mode / language 首次写入）
+            if needs_save || needs_save_language {
                 let _ = save_settings_to_disk(app_handle);
             }
 
-            // 桌面伴侣穿透：注册 PetHover state（hover, dragging, model_rect），初始空
-            app.manage(PetHover(Mutex::new(PetHoverState {
-                hover: false,
-                dragging: false,
-                model_rect: None,
-            })));
-
-            // 注入 AppHandle 到 pet::host 全局，供插件 request_pet_motion 回调使用。
-            // 必须在 PluginManager::new 之前调用，否则插件 init 时拿到的 request_pet_motion
-            // 已是 Some，但 APP_HANDLE 还为空，回调会返回 1（未就绪）。
-            crate::pet::host::set_app_handle(app_handle.clone());
-
-            // 桌面伴侣用户可见性：从 settings.json 加载初始值（托盘开/关 + 关于页开关 + 全屏隐藏共用）
-            // 必须在 create_tray 之前注册，托盘菜单勾选项需要读此值同步初始状态。
-            app.manage(PetUserVisible(std::sync::atomic::AtomicBool::new(persistence_settings.pet_visible)));
-
-            // 创建托盘（含"桌面伴侣"勾选项，勾选状态从 PetUserVisible 同步）
+            // 创建托盘
             create_tray(app)?;
-
-            // 🐶 启动 Rust 后台巡逻犬：每 30ms 读取前端上报的 hover 状态，翻转穿透状态
-            // 用独立线程 + std::thread::sleep，避免依赖 tokio runtime 的 sleep API
-            // hover 由前端 raycast 精确计算（光标是否在模型 mesh 上）
-            // 拖拽中：前端上报 dragging=true，巡逻犬强制不穿透，保证 startDragging 持续接收事件
-            let patrol_handle = app_handle.clone();
-            std::thread::spawn(move || {
-                patrol::spawn_pet_patrol(patrol_handle);
-            });
 
             // 初始化 plugin_manager 并作为 managed state 暴露给 commands
             let plugin_manager = match PluginManager::new(app_handle) {
@@ -833,21 +504,8 @@ pub fn run() {
             set_display_state,
             get_autostart_enabled,
             set_autostart_enabled,
-            get_pet_visible,
-            set_pet_visible,
-            get_pet_config,
-            set_pet_config,
-            get_pet_models,
-            get_animation_path,
-            list_available_animations,
-            get_pet_capabilities,
-            pet_chat,
-            pet_play_motion,
-            pet_save_position,
-            get_pet_model_url,
             get_app_info,
             open_config_dir,
-            update_pet_hover,
             get_language,
             set_language,
             get_i18n_translations,

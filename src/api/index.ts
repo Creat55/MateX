@@ -160,15 +160,6 @@ export function setAutostartEnabled(enabled: boolean): Promise<void> {
   return invoke<void>('set_autostart_enabled', { enabled })
 }
 
-// ---- 桌面伴侣可见性（托盘开/关 + 关于页开关共用，落地到 settings.json）----
-export function getPetVisible(): Promise<boolean> {
-  return invoke<boolean>('get_pet_visible')
-}
-
-export function setPetVisible(visible: boolean): Promise<void> {
-  return invoke<void>('set_pet_visible', { visible })
-}
-
 // ---- 应用信息 ----
 export function getAppInfo(): Promise<AppInfo> {
   return invoke<AppInfo>('get_app_info')
@@ -177,21 +168,6 @@ export function getAppInfo(): Promise<AppInfo> {
 // ---- 打开用户配置目录 ----
 export function openConfigDir(): Promise<void> {
   return invoke<void>('open_config_dir')
-}
-
-// ---- 桌面伴侣：鼠标穿透控制（前端 raycast 精确命中 + Rust 后台巡逻犬）----
-// 前端 raycast 检测鼠标是否悬停在模型 mesh 上，上报 hover + dragging + 模型矩形。
-// Rust 巡逻犬用模型矩形做 AABB 粗判，检测光标进入/离开时 emit 事件驱动前端。
-export function updatePetHover(
-  hover: boolean,
-  dragging: boolean,
-  modelRect?: { x: number; y: number; width: number; height: number },
-): Promise<void> {
-  return invoke<void>('update_pet_hover', {
-    hover,
-    dragging,
-    modelRect: modelRect ? [modelRect.x, modelRect.y, modelRect.width, modelRect.height] : null,
-  })
 }
 
 // ---- 多语言（前后端共用 lang/ 目录下的 JSON 翻译文件）----
@@ -226,127 +202,3 @@ export function getLocaleOptions(): Promise<LocaleOptions> {
   return invoke<LocaleOptions>('get_locale_options')
 }
 
-// ====== 桌面伴侣（VRM 3D + AI）类型与 API ======
-// 与后端 config.rs PetConfig / pet/vrm_resources.rs MotionCapabilities 等结构对齐。
-// api_key 为空字符串表示走 demo 模式（仅本地动作，不调用 AI）。
-
-/** AI 服务提供商配置（OpenAI 兼容：DeepSeek / OpenAI / 其他） */
-export interface PetAiProvider {
-  /** API Base URL（不含 /chat/completions 后缀） */
-  api_base: string
-  /** API Key（Bearer token），空字符串表示未配置，走 demo 模式 */
-  api_key: string
-  /** 模型名（如 "deepseek-chat" / "gpt-4o-mini"） */
-  model: string
-}
-
-/** 桌面伴侣人设配置 */
-export interface PetPersona {
-  /** 桌面伴侣显示名（在聊天回复中自称） */
-  name: string
-  /** 问候语（demo 模式下用作"你好"的回复） */
-  greeting: string
-  /** AI 聊天的 system prompt */
-  system_prompt: string
-}
-
-/** 桌面伴侣完整配置（持久化在 settings.json 的 "pet" 字段下） */
-export interface PetConfig {
-  ai: PetAiProvider
-  persona: PetPersona
-  /** 当前使用的 VRM 模型名（对应 resources/pet/models/<model_name>.vrm） */
-  model_name: string
-  /** 渲染缩放（直接乘到 vrm.scene.scale，1.0 = 原始尺寸，0.5 = 50%） */
-  scale: number
-  /** 窗口位置（物理像素，屏幕坐标）。(0, 0) = 未初始化，首次启动自动定位到左下角 */
-  position_x: number
-  position_y: number
-}
-
-/** 已生成的动作元信息（前端展示用） */
-export interface AuthoredMotionInfo {
-  motion_id: string
-  name: string
-  file: string
-  duration: number
-  fade_in: number
-  fade_out: number
-}
-
-/** 模型动作能力（前端 capabilities 接口返回） */
-export interface MotionCapabilities {
-  available: boolean
-  /** "demo" | "provider" */
-  mode: string
-  group: string
-  max_prompt_length: number
-  builtin_motions: AuthoredMotionInfo[]
-  authored_motions: AuthoredMotionInfo[]
-}
-
-/** 聊天历史消息 */
-export interface HistoryMessage {
-  /** "user" | "assistant" */
-  role: string
-  content: string
-}
-
-/** 聊天结果 */
-export interface ChatResult {
-  reply: string
-  emotion: string
-  /** "demo" | "provider" */
-  mode: string
-}
-
-/** 桌面伴侣动作请求事件载荷（pet-motion-request 事件） */
-export interface PetMotionRequest {
-  motion_name: string
-  duration: number
-  /** 0=恢复先前动作，1=清空回 idle */
-  restore_policy: number
-}
-
-// ---- 桌面伴侣配置 ----
-export function getPetConfig(): Promise<PetConfig> {
-  return invoke<PetConfig>('get_pet_config')
-}
-
-export function setPetConfig(newConfig: PetConfig): Promise<void> {
-  return invoke<void>('set_pet_config', { newConfig })
-}
-
-/** 列出所有可用的 VRM 模型（来自 resources/pet/models/） */
-export function getPetModels(): Promise<string[]> {
-  return invoke<string[]>('get_pet_models')
-}
-
-/** 获取当前模型的动作能力 */
-export function getPetCapabilities(): Promise<MotionCapabilities> {
-  return invoke<MotionCapabilities>('get_pet_capabilities')
-}
-
-/**
- * 获取桌面伴侣 .vrm 模型文件路径。
- * 返回 resources/pet/models/<model_name>.vrm 的绝对路径，
- * 前端需用 convertFileSrc 转为 webview 可加载的 URL。
- */
-export function getPetModelUrl(): Promise<string> {
-  return invoke<string>('get_pet_model_url')
-}
-
-// ---- 聊天 ----
-export function petChat(message: string, history: HistoryMessage[]): Promise<ChatResult> {
-  return invoke<ChatResult>('pet_chat', { message, history })
-}
-
-// ---- 内部动作触发（前端按钮测试 / 聊天 emotion 触发）----
-// restore_policy: 0=恢复先前动作，1=清空回 idle
-export function petPlayMotion(motionName: string, duration: number, restorePolicy: number): Promise<number> {
-  return invoke<number>('pet_play_motion', { motionName, duration, restorePolicy })
-}
-
-/** 保存桌面伴侣窗口位置（拖拽结束后调用） */
-export function savePetPosition(x: number, y: number): Promise<void> {
-  return invoke<void>('pet_save_position', { x, y })
-}

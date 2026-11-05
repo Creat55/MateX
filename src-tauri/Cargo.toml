@@ -18,7 +18,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2.0.0", features = [ "tray-icon", "protocol-asset" ] }
+tauri = { version = "2.0.0", features = [ "tray-icon" ] }
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-autostart = "2"
@@ -52,5 +52,3 @@ windows = { version = "0.57", features = [
 ] }
 libloading = "0.8"
 sys-locale = "0.3"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
-sha2 = "0.10"
