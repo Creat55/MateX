@@ -24,3 +24,12 @@ Rust 侧负责 Win32 任务栏窗口、D2D 渲染、插件宿主与配置持久�
 ## 提交规则
 
 - 每一轮修改完成后（编译/验证通过），必须提交并 push 到 GitHub 远端，不要攒批。
+
+## 子模块约定
+
+- 克隆主仓必须带 `--recurse-submodules`，否则插件目录为空。
+- `git pull` 后执行 `git submodule update --init --recursive`，保持插件指针与主仓一致。
+- 业务插件（`*_plugin`、`mic_camera_monitor`）是独立私有仓的子模块：改动先在插件仓提交并推送，
+  再回主仓提交新的子模块指针，避免主仓指针指向不存在的 commit。
+- 禁止在主仓根目录使用 `git add -A` / `git add .`：子模块内的构建产物（如 `target/`、`lang/`）
+  和工作区临时文件会被误加入索引，只按需 `git add` 具体路径。
