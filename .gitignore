@@ -58,5 +58,8 @@ dist-ssr/
 *.njsproj
 *.sln
 
-# 用户下载的 LibreHardwareMonitorLib 源码（未入库）
+# 参考工程与外部源码：已移出主仓，本地保留在 H:\work\matex-ref\
 /LibreHardwareMonitorLib/
+/Mate-Engine-main/
+/librehw_plugin/
+/promptsoul-main/
