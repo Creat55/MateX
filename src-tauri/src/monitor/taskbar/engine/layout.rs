@@ -36,7 +36,10 @@
 //  列距 pitch = cell_w + gap（物理像素，由调用方按 DPI 缩放后传入）。
 //  无溢出容量：C_noarrow = floor((avail + gap) / pitch)
 //  需要翻页时箭头槽 gutter 占两侧：C_arrow = floor((avail - 2*gutter + gap) / pitch)
-//    C_arrow < 1 → 不排任何页（调用方隐藏窗口），绝不挤进任务栏按钮区。
+//    C_arrow >= 1 → 用带箭头布局分页；
+//    C_arrow == 0 但 C_noarrow >= 1 → 退化为无箭头布局（仍可分页，滚轮翻页可用），
+//      绝不因为「箭头槽放不下」把整条监控条隐藏；
+//    两者都为 0 → 无任何列可放，返回空布局（调用方隐藏窗口）。
 //  分页按 tile 顺序贪心装箱：每加一个 tile 就重算该页列数，超过容量才另起一页。
 //  因此跨列 tile 永远不会被页边界切断（页内排版永远整体分配）。
 //
@@ -305,12 +308,18 @@ pub fn layout(tiles: &[Tile], params: &PagingParams) -> Layout {
         .collect();
     let full_cols = if non_overlay_indices.is_empty() { 0 } else { columns_of(tiles, &non_overlay_indices) };
     let overflow = full_cols > no_arrow_capacity;
+    // 需要翻页时两侧要留箭头槽，重新算能放几列。
+    let arrow_capacity = ((params.avail - 2 * params.gutter + params.gap).max(0) / pitch) as usize;
+    // ★ 「能放 1 列就必须显示」：箭头槽放不下（arrow_capacity == 0）但去掉箭头槽
+    // 仍能放至少 1 列时，退化为无箭头布局继续分页（滚轮翻页仍可用），
+    // 而不是把整条监控条隐藏。
+    let arrow_slot = overflow && arrow_capacity >= 1;
     let capacity = if overflow {
-        // 需要翻页：两侧留箭头槽，重新算能放几列。
-        ((params.avail - 2 * params.gutter + params.gap).max(0) / pitch) as usize
+        if arrow_capacity == 0 { no_arrow_capacity } else { arrow_capacity }
     } else {
         no_arrow_capacity
     };
+    let eff_gutter = if arrow_slot { params.gutter } else { 0 };
 
     if overflow && capacity == 0 {
         eprintln!(
@@ -336,8 +345,8 @@ pub fn layout(tiles: &[Tile], params: &PagingParams) -> Layout {
     } else {
         0
     };
-    let window_width = if overflow && max_page_cols > 0 {
-        grid_w + 2 * params.gutter
+    let window_width = if arrow_slot && max_page_cols > 0 {
+        grid_w + 2 * eff_gutter
     } else {
         grid_w
     };
@@ -425,7 +434,7 @@ pub fn layout(tiles: &[Tile], params: &PagingParams) -> Layout {
         hidden_tiles,
         visible_tile_indices,
         window_width,
-        gutter: if overflow { params.gutter } else { 0 },
+        gutter: eff_gutter,
     };
 
     // ---- 更新缓存 ----
@@ -567,6 +576,21 @@ mod tests {
         assert_eq!(l.page_count, 3); // 每页 2 行 = 2 个 1×1 tile
         assert_eq!(l.visible_tile_indices, vec![0, 1]);
         assert_eq!(l.window_width, 96 + 2 * 20);
+    }
+
+    /// 箭头槽放不下但「无箭头仍能放 1 列」时：退化为无箭头布局继续分页，
+    /// 不允许把整条监控条隐藏（回归：图标簇紧邻 Start 时被误判为 0 列）。
+    #[test]
+    fn capacity_one_without_arrow_slot_still_paginates() {
+        let tiles = v1s(6);
+        // avail=120：无箭头容量 = (120+4)/100 = 1；带箭头容量 = (120-40+4)/100 = 0。
+        let l = layout(&tiles, &params(120, 20, 0));
+        assert!(l.overflow);
+        assert_eq!(l.page_cols, 1);
+        assert_eq!(l.page_count, 3);
+        assert_eq!(l.visible_tile_indices, vec![0, 1]);
+        assert_eq!(l.window_width, 96); // 无箭头槽
+        assert_eq!(l.gutter, 0);
     }
 
     /// 容量 < 1 时无页可排，窗口宽度为 0（调用方隐藏窗口）。

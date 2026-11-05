@@ -43,7 +43,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, TreeScope_Children, TreeScope_Descendants,
+    CUIAutomation, IUIAutomation, TreeScope_Descendants,
     UIA_AutomationIdPropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -122,7 +122,7 @@ pub fn is_centered(taskbar_hwnd: HWND, taskbar_rect: &RECT) -> bool {
 //  ---------------------------------------------------------------------
 //  探测顺序（HWND 优先，UIA 备选）：
 //    1. HWND 路径：FindWindowExW ReBarWindow32 → MSTaskSwWClass（微秒级）
-//    2. UIA 路径：TaskbarFrame + StartButton，用 StartButton.right 作为图标区左边界
+//    2. UIA 路径：TaskbarFrame + StartButton，用「Start/Search 左沿」作为图标区左边界
 //  =====================================================================
 
 /// UIA 图标区缓存 TTL（毫秒）。500ms 定时器 + 1s 缓存 = 每 2 次定时器才调 1 次 UIA。
@@ -164,10 +164,10 @@ pub fn invalidate_uia_cache() {
 ///
 /// 正确做法：
 ///   1. 找 TaskbarFrame（整个图标条）
-///   2. 在其子元素中找 StartButton / SearchButton（TreeScope_Children）
+///   2. 在 TaskbarFrame 下找 StartButton / SearchButton（TreeScope_Descendants）
 ///   3. rect.left = min(Start.left, Search.left)，即「按钮带左沿」
 ///      —— 图标区左侧锚点的右沿必须让开这些按钮，而不是 StartButton.right。
-///   4. 若都找不到，回退 TaskbarFrame.left
+///   4. 若都找不到 → 返回 None（探测失败，绝不伪造 TaskbarFrame.left）
 fn find_icons_area_uia(taskbar_hwnd: HWND) -> Option<RECT> {
     let uia = get_uia()?;
     unsafe {
@@ -184,15 +184,20 @@ fn find_icons_area_uia(taskbar_hwnd: HWND) -> Option<RECT> {
         for automation_id in ["StartButton", "SearchButton"] {
             let var = VARIANT::from(BSTR::from(automation_id));
             let cond = uia.CreatePropertyCondition(UIA_AutomationIdPropertyId, &var).ok()?;
-            if let Ok(button) = taskbar_frame.FindFirst(TreeScope_Children, &cond) {
+            if let Ok(button) = root.FindFirst(TreeScope_Descendants, &cond) {
                 if let Ok(rect) = button.CurrentBoundingRectangle() {
                     buttons_left = Some(buttons_left.map_or(rect.left, |l: i32| l.min(rect.left)));
                 }
             }
         }
 
+        // 找不到 Start/Search 时不能伪造 rect：TaskbarFrame.left ≈ 屏幕左边，
+        // 据此算出的可用区是 0 宽，会把「居中组左侧」误判成「没有空间」而隐藏。
+        // 返回 None 交给上层按「探测失败」处理（有历史几何则保持现状）。
+        let left = buttons_left?;
+
         Some(RECT {
-            left: buttons_left.unwrap_or(tf_rect.left),
+            left,
             top: tf_rect.top,
             right: tf_rect.right,
             bottom: tf_rect.bottom,

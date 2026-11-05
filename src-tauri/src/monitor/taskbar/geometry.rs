@@ -33,7 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::monitor;
 use crate::monitor::taskbar::engine::layout::ARROW_GUTTER_LOGICAL;
-use crate::monitor::taskbar::positioning::{anchor_debug_enabled, available_zone, AvailableZone};
+use crate::monitor::taskbar::positioning::{anchor_debug_enabled, available_zone, invalidate_uia_cache, AvailableZone};
+use crate::monitor::trace;
 
 // ---------------------------------------------------------------------
 //  常量
@@ -169,6 +170,8 @@ impl TaskbarParams {
 /// 可用区 + 单元格尺寸 + 箭头槽宽。monitor 线程用同一份数据构造 PagingParams，
 /// 保证「窗口宽度」与「渲染内容」同源。
 pub struct PagingMetrics {
+    /// 任务栏窗口（Z 序定位需要知道「谁在任务栏之上」）。
+    pub taskbar_hwnd: HWND,
     pub taskbar_rect: RECT,
     pub edge: u32,
     pub zone: AvailableZone,
@@ -213,6 +216,13 @@ pub struct GeometryManager {
     last_window_width: Option<i32>,
     /// 上次探测成功的可用区（连同当时的任务栏 rect）。探测失败时用于降级。
     last_zone: Option<(RECT, AvailableZone)>,
+    /// 上次探测到的任务栏 HWND。
+    /// TranslucentTB / Explorer 重启可能让 Shell_TrayWnd 被替换成新 HWND；
+    /// 一旦变化就必须让 UIA 缓存与可用区缓存失效，否则会一直用旧窗口的几何。
+    last_taskbar_hwnd: Option<HWND>,
+    /// `paging_metrics` 因任务栏不可用（隐藏/自动隐藏收起）返回 None 时记录原因，
+    /// 上层据此区分「必须隐藏」与「瞬时探测失败（保持现状）」。
+    pending_hide_reason: Option<&'static str>,
     /// 上次主动提升 Z 序的时间（用于 Z_FIX_MIN_INTERVAL_MS 限频）。
     last_z_fix: Option<Instant>,
     params: TaskbarParams,
@@ -225,6 +235,8 @@ impl GeometryManager {
             last_rect: None,
             last_window_width: None,
             last_zone: None,
+            last_taskbar_hwnd: None,
+            pending_hide_reason: None,
             last_z_fix: None,
             params,
         }
@@ -249,16 +261,28 @@ impl GeometryManager {
         &self.params
     }
 
-    /// 清空所有探测/定位缓存，强制下次重新探测与 SetWindowPos。
+    /// 清空定位缓存，强制下次重新探测与 SetWindowPos。
+    ///
+    /// ★ 只清 `last_rect`（「下一次必须 SetWindowPos」），保留：
+    ///   - `last_zone`：探测失败时的同 rect 兜底值。任务栏事件
+    ///     （含 TranslucentTB / Explorer 重启引起的高频事件）会频繁调用本函数，
+    ///     若把兜底值一起清掉，探测恰好在图标 reflow 瞬间失败就会无可用区可退，
+    ///     触发隐藏；事件持续到来时表现为「藏起来再也出不来」。
+    ///   - `last_window_width`：它是「窗口当前真实宽度」，清掉它不会改变屏幕上的
+    ///     窗口，却会让上层误判为「从未成功定位过」，从而在探测瞬时失败时隐藏窗口。
+    /// 陈旧区间的风险由 `paging_metrics` 里的 taskbar rect / HWND 比对拦住。
     pub fn invalidate_cache(&mut self) {
         self.last_rect = None;
-        self.last_window_width = None;
-        self.last_zone = None;
     }
 
     /// 返回上次 reposition 的窗口宽度。
     pub fn last_window_width(&self) -> Option<i32> {
         self.last_window_width
+    }
+
+    /// 取出「必须隐藏」的原因（任务栏隐藏 / 自动隐藏收起）。取走后清空。
+    pub fn take_hide_reason(&mut self) -> Option<&'static str> {
+        self.pending_hide_reason.take()
     }
 
     /// 返回上次 reposition 的窗口位置 (left, top)。
@@ -274,7 +298,46 @@ impl GeometryManager {
     ///   2) 否则返回 None（上层隐藏窗口，绝不盲目压任务栏按钮）。
     pub fn paging_metrics(&mut self, hwnd: Option<HWND>) -> Option<PagingMetrics> {
         self.update_dpi(hwnd);
+        self.pending_hide_reason = None;
         let (taskbar_hwnd, taskbar_rect) = find_taskbar_and_rect()?;
+
+        // ★ 任务栏窗口被替换（Explorer 重启 / TranslucentTB 重新挂钩）时，
+        // 旧 HWND 上的缓存几何/UIA 元素全部失效。这里按 HWND 变化主动清缓存，
+        // 而不是只比 rect：矩形相同但窗口已换的情况（TranslucentTB 重启最常见）
+        // 只看 rect 永远发现不了。
+        if self.last_taskbar_hwnd != Some(taskbar_hwnd) {
+            if self.last_taskbar_hwnd.is_some() {
+                eprintln!(
+                    "[geometry] 任务栏窗口变化 {:?} -> {:?}，清空几何/UIA 缓存",
+                    self.last_taskbar_hwnd.map(|h| h.0),
+                    taskbar_hwnd.0
+                );
+            }
+            self.last_zone = None;
+            invalidate_uia_cache();
+            self.last_taskbar_hwnd = Some(taskbar_hwnd);
+        }
+
+        // 任务栏不可用（隐藏 / 自动隐藏已收起）→ 隐藏监控条，并记录原因。
+        // 这是「物理不可能」的一类：任务栏本身不在屏幕上，监控条没有贴靠对象。
+        if let Some(reason) = taskbar_unavailable_reason(taskbar_hwnd, &taskbar_rect) {
+            self.pending_hide_reason = Some(reason);
+            trace::log_change(
+                "hide",
+                &format!("reason={}", reason),
+                &format!(
+                    "reason={} taskbar_hwnd={} taskbar={} monitor={}",
+                    reason,
+                    taskbar_hwnd.0,
+                    trace::rect_str(&taskbar_rect),
+                    taskbar_monitor_rect(taskbar_hwnd)
+                        .map(|r| trace::rect_str(&r))
+                        .unwrap_or_else(|| "<none>".to_string())
+                ),
+            );
+            return None;
+        }
+
         let sp = self.params.scaled(self.dpi);
         let edge = get_taskbar_edge(taskbar_hwnd, &taskbar_rect);
 
@@ -302,6 +365,7 @@ impl GeometryManager {
         };
 
         Some(PagingMetrics {
+            taskbar_hwnd,
             taskbar_rect,
             edge,
             zone,
@@ -321,13 +385,13 @@ impl GeometryManager {
     ///   与系统任务栏同在 TOPMOST 层。但 TranslucentTb/Win11 任务栏在切换窗口时
     ///   会主动 SetWindowPos 提升自己到 TOPMOST 顶部，导致 monitor 被盖住。
     ///
-    ///   ★ 只修复「被任务栏盖住」这一种情况：
-    ///     GetWindow(GW_HWNDPREV) 对所有 TOPMOST 窗口都返回非 0（通知 toast、
-    ///     IME、其它置顶 HUD 都在任务栏之上），旧逻辑见 prev != 0 就抬升，
-    ///     会把 monitor 抬到 toast 之上。现在先判断 prev 的根窗口类名是否为
-    ///     Shell_TrayWnd / Shell_SecondaryTrayWnd，只有任务栏才抬升；
-    ///     其它置顶窗口在上方时保持在其下方（SetWindowPos 用 prev 作为插入点）。
-    ///     纯提升另加 Z_FIX_MIN_INTERVAL_MS 限频，避免动画期间每帧重排闪烁。
+    ///   ★ Z 序不变量：monitor 紧贴 Shell_TrayWnd 之上，且在任何其它置顶窗口
+    ///     （通知 toast、IME、TranslucentTB 等第三方工具）之下。
+    ///     旧逻辑「prev != 0 就抬到 TOPMOST 顶部」会把 monitor 盖到 toast 上；
+    ///     而「只在 prev 是任务栏时才抬」在任务栏被第三方工具反复置顶、且
+    ///     prev 恰好是 IME 时，会让 monitor 永久停在任务栏下面（=看不见）。
+    ///     现在统一以「任务栏的前驱」为插入点，既不会盖住 toast，也保证每次
+    ///     reposition 都把 monitor 压回任务栏上方；纯 Z 序修复限频防抖。
     ///
     /// 返回值：Some((w, h)) = 窗口尺寸有变化，调用方必须调 renderer.resize 重建 DIB，
     /// 否则 present() 中 UpdateLayeredWindow(psize=旧DIB尺寸) 会把窗口尺寸改回去。
@@ -337,11 +401,19 @@ impl GeometryManager {
             let _ = ShowWindow(hwnd, SW_HIDE);
             self.last_rect = None;
             self.last_window_width = None;
+            trace::log_change(
+                "hide",
+                "reason=fullscreen",
+                &format!("reason=fullscreen {} {}", trace::self_state(hwnd), trace::z_snapshot(hwnd, metrics.taskbar_hwnd)),
+            );
             return None;
         }
 
-        // 安全阀：无可显示内容 / 窗口比可用区还宽 → 隐藏，绝不挤进任务栏按钮。
+        // 安全阀：无内容 / 窗口比可用区还宽 → 隐藏。
+        // 排版层保证「容量 ≥ 1 列」时 width ≤ avail，因此 width-gt-avail 只可能是
+        // 探测值与排版值不同源；记录原因便于事后定位，不做静默 max(0) 贴屏幕最左。
         if window_width <= 0 || window_width > metrics.avail() {
+            let reason = if window_width <= 0 { "width-zero" } else { "width-gt-avail" };
             if window_width > metrics.avail() {
                 eprintln!(
                     "[geometry] 窗口宽度 {} 超出可用区 {}，隐藏监控窗口",
@@ -352,6 +424,20 @@ impl GeometryManager {
             let _ = ShowWindow(hwnd, SW_HIDE);
             self.last_rect = None;
             self.last_window_width = Some(window_width);
+            trace::log_change(
+                "hide",
+                &format!("reason={} width={} avail={}", reason, window_width, metrics.avail()),
+                &format!(
+                    "reason={} width={} avail={} zone=[{},{}] {} {}",
+                    reason,
+                    window_width,
+                    metrics.avail(),
+                    metrics.zone.left,
+                    metrics.zone.right,
+                    trace::self_state(hwnd),
+                    trace::z_snapshot(hwnd, metrics.taskbar_hwnd)
+                ),
+            );
             return None;
         }
 
@@ -381,13 +467,19 @@ impl GeometryManager {
 
         if need_update {
             self.last_rect = Some(new_rect);
-            // 只有任务栏（或无前驱）才把 monitor 抬到 TOPMOST 顶部；
-            // 若上方是 toast / IME 等置顶窗口，则以它为插入点，保持 monitor 在其下方，
-            // 避免任何一次位置更新把监控条盖到通知上。
-            let prev = GetWindow(hwnd, GW_HWNDPREV);
-            let insert_after = if prev.0 == 0 || is_taskbar_window(prev) { HWND_TOP } else { prev };
-            let _ = SetWindowPos(hwnd, insert_after, x, y, window_width, h, SWP_NOACTIVATE);
-            if insert_after == HWND_TOP {
+            // ★ Z 序不变量：monitor 必须紧贴 Shell_TrayWnd 之上，且位于任何
+            // 其它置顶窗口（toast / IME / 第三方任务栏工具辅助窗口）之下。
+            // 做法：以「任务栏在 Z 序中的前驱」为插入点（SetWindowPos 的 hwndInsertAfter
+            // 表示放到该窗口之后，也就是紧贴它下方）：
+            //   - 前驱是本窗口 → 已满足，用 SWP_NOZORDER 只改位置，避免无谓重排；
+            //   - 前驱为空   → 任务栏已在最顶，monitor 用 HWND_TOP；
+            //   - 否则       → 插到该前驱下方 = 紧贴任务栏上方。
+            // 这样每次任务栏被 TranslucentTB / Explorer 重新置顶后，下一次 reposition
+            // 都会把 monitor 重新压回任务栏上方，而不会因为 prev 是 IME 就停在任务栏下面。
+            let (insert_after, already_above) = above_taskbar_insert(hwnd, metrics.taskbar_hwnd);
+            let flags = if already_above { SWP_NOACTIVATE | SWP_NOZORDER } else { SWP_NOACTIVATE };
+            let _ = SetWindowPos(hwnd, insert_after, x, y, window_width, h, flags);
+            if !already_above {
                 self.last_z_fix = Some(Instant::now());
             }
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -404,18 +496,51 @@ impl GeometryManager {
                     metrics.avail()
                 );
             }
+            trace::log_change(
+                "show",
+                &format!("x={} y={} w={} h={}", x, y, window_width, h),
+                &format!(
+                    "reason=reposition x={} y={} w={} h={} mode={:?} zone=[{},{}] avail={} {} {}",
+                    x,
+                    y,
+                    window_width,
+                    h,
+                    self.params.position_mode,
+                    metrics.zone.left,
+                    metrics.zone.right,
+                    metrics.avail(),
+                    trace::self_state(hwnd),
+                    trace::z_snapshot(hwnd, metrics.taskbar_hwnd)
+                ),
+            );
             Some((window_width as u32, h as u32))
         } else {
-            // rect 没变：只在「上方是任务栏」时修复 Z 序。
-            // prev 是 toast / IME / 其它置顶 HUD 时保持现状，不再把 monitor 抬到它们上面。
-            let prev = GetWindow(hwnd, GW_HWNDPREV);
-            let need_z_fix = prev.0 != 0
-                && is_taskbar_window(prev)
+            // rect 没变：只在「monitor 不在任务栏正上方」时修 Z 序（限频防抖）。
+            let (insert_after, already_above) = above_taskbar_insert(hwnd, metrics.taskbar_hwnd);
+            let need_z_fix = !already_above
                 && self.last_z_fix.map_or(true, |t| t.elapsed() >= Duration::from_millis(Z_FIX_MIN_INTERVAL_MS));
             if need_z_fix {
-                let _ = SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+                let _ = SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
                 self.last_z_fix = Some(Instant::now());
             }
+            // 位置没变也留一行状态（同 key 60s 心跳）：用于区分「主动隐藏」与
+            // 「已 show 但被任务栏 / 第三方工具盖住」。
+            trace::log_change(
+                "state",
+                &format!("x={} w={} zfix={}", x, window_width, need_z_fix),
+                &format!(
+                    "reason=no-change x={} w={} zfix={} mode={:?} zone=[{},{}] avail={} {} {}",
+                    x,
+                    window_width,
+                    need_z_fix,
+                    self.params.position_mode,
+                    metrics.zone.left,
+                    metrics.zone.right,
+                    metrics.avail(),
+                    trace::self_state(hwnd),
+                    trace::z_snapshot(hwnd, metrics.taskbar_hwnd)
+                ),
+            );
             None
         }
     }
@@ -529,30 +654,76 @@ fn get_taskbar_edge(taskbar_hwnd: HWND, taskbar_rect: &RECT) -> u32 {
 }
 
 // ---------------------------------------------------------------------
+//  任务栏不可用判定（隐藏的唯一合法原因之一）
+// ---------------------------------------------------------------------
+
+/// 任务栏自身不可见 / 自动隐藏已收起时返回 hide 原因。
+///
+/// 这是「物理不可能」的一类：任务栏不在屏幕上，监控条没有可贴靠的对象。
+/// 自动隐藏开启但任务栏当前处于展开状态时仍照常显示——只有收起时才隐藏，
+/// 避免用户悬浮任务栏时监控条仍悬在空白处。
+fn taskbar_unavailable_reason(taskbar: HWND, taskbar_rect: &RECT) -> Option<&'static str> {
+    unsafe {
+        if !IsWindowVisible(taskbar).as_bool() {
+            return Some("taskbar-hidden");
+        }
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: taskbar,
+            ..Default::default()
+        };
+        // ABM_GETSTATE 返回 ABS_AUTOHIDE(0x1) / ABS_ALWAYSONTOP(0x2)
+        let state = SHAppBarMessage(ABM_GETSTATE, &mut abd) as u32;
+        if state & ABS_AUTOHIDE == 0 {
+            return None;
+        }
+        // 自动隐藏开启：只有任务栏确实已收起（与显示器可见交集不足自身高度一半）才隐藏。
+        let monitor = taskbar_monitor_rect(taskbar)?;
+        let dh = (taskbar_rect.bottom - taskbar_rect.top).max(1);
+        let visible_h = (taskbar_rect.bottom.min(monitor.bottom) - taskbar_rect.top.max(monitor.top)).max(0);
+        if visible_h * 2 < dh {
+            return Some("taskbar-autohide");
+        }
+        None
+    }
+}
+
+/// 窗口所在显示器的 rcMonitor（失败返回 None）。
+fn taskbar_monitor_rect(hwnd: HWND) -> Option<RECT> {
+    unsafe {
+        let mut info = MONITORINFO::default();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info).as_bool() {
+            Some(info.rcMonitor)
+        } else {
+            None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
 //  Z 序管理
 //  ---------------------------------------------------------------------
 //  见 GeometryManager::reposition 的说明。
 // ---------------------------------------------------------------------
 
-/// 判断 hwnd 是否属于任务栏窗口家族（Shell_TrayWnd / Shell_SecondaryTrayWnd）。
+/// 计算「紧贴任务栏上方」所需的 SetWindowPos 插入点。
 ///
-/// GetWindow(GW_HWNDPREV) 返回的可能是任务栏自身，也可能是任务栏内的内容窗口；
-/// 统一用 GA_ROOT 取顶层根，再比对类名。通知 toast、IME、其它 TOPMOST HUD
-/// 的根类名不在此列，因此不会再触发「抬到 toast 之上」的误判。
-fn is_taskbar_window(hwnd: HWND) -> bool {
-    unsafe {
-        let root = GetAncestor(hwnd, GA_ROOT);
-        if root.0 == 0 {
-            return false;
-        }
-        let mut class_name = [0u16; 64];
-        let len = GetClassNameW(root, &mut class_name);
-        if len == 0 {
-            return false;
-        }
-        let name = String::from_utf16_lossy(&class_name[..len as usize]);
-        name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd"
+/// 返回值 `(insert_after, already_above)`：
+///   - `(HWND(0), true)`：monitor 已经是任务栏在 Z 序中的直接前驱，无需改 Z 序；
+///   - `(HWND_TOP, false)`：任务栏已在 TOPMOST 最顶，monitor 直接置顶；
+///   - `(w, false)`：插到 w 之后（= w 的下一层，紧贴任务栏上方）。
+///
+/// 这样既不盖住任务栏之上的 toast / IME，也不会停在任务栏下面。
+unsafe fn above_taskbar_insert(hwnd: HWND, taskbar: HWND) -> (HWND, bool) {
+    let above = GetWindow(taskbar, GW_HWNDPREV);
+    if above.0 == hwnd.0 {
+        return (HWND(0), true);
     }
+    if above.0 == 0 {
+        return (HWND_TOP, false);
+    }
+    (above, false)
 }
 
 // ---------------------------------------------------------------------

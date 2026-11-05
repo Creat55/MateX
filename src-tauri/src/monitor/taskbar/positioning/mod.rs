@@ -37,6 +37,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::monitor::taskbar::geometry::PositionMode;
+use crate::monitor::trace;
 
 // invalidate_uia_cache 供 monitor 线程在任务栏位置/系统设置变化时调用
 pub use win11::invalidate_uia_cache;
@@ -159,23 +160,51 @@ fn icons_anchor_zone(taskbar_hwnd: HWND, taskbar_rect: &RECT, gap: i32) -> Optio
     let left = taskbar_rect.left;
     let right = right.max(left); // 无空间时退化为 0 宽区间（上层隐藏），绝不贴屏幕最左
 
-    if anchor_debug_enabled() {
+    let debug = anchor_debug_enabled();
+    let tracing = trace::enabled();
+    if debug || tracing {
         let tray_zone = tray_side_zone(taskbar_hwnd, gap);
         let tray_left = find_tray().map(|r| r.left).unwrap_or(0);
         let monitor_rect = monitor_rect_of(taskbar_hwnd);
-        eprintln!(
-            "[anchor] mode=Icons source={} taskbar=({},{})-({},{}) monitor=({},{})-({},{}) icons=[{},{}] {} tray.left={} icons_zone=[{},{}] w={} tray_zone={:?} w={}",
-            source,
-            taskbar_rect.left, taskbar_rect.top, taskbar_rect.right, taskbar_rect.bottom,
-            monitor_rect.left, monitor_rect.top, monitor_rect.right, monitor_rect.bottom,
-            icons_rect.left, icons_rect.right, guarded, tray_left,
-            left, right, (right - left).max(0),
-            tray_zone, tray_zone.map(|z| z.width()).unwrap_or(0),
-        );
-        if right <= left {
+        if debug {
             eprintln!(
-                "[anchor] no space: icons_left={} start_search={} tray={} (mode=Icons 不切换侧)",
-                icons_rect.left, guarded, tray_left
+                "[anchor] mode=Icons source={} taskbar=({},{})-({},{}) monitor=({},{})-({},{}) icons=[{},{}] {} tray.left={} icons_zone=[{},{}] w={} tray_zone={:?} w={}",
+                source,
+                taskbar_rect.left, taskbar_rect.top, taskbar_rect.right, taskbar_rect.bottom,
+                monitor_rect.left, monitor_rect.top, monitor_rect.right, monitor_rect.bottom,
+                icons_rect.left, icons_rect.right, guarded, tray_left,
+                left, right, (right - left).max(0),
+                tray_zone, tray_zone.map(|z| z.width()).unwrap_or(0),
+            );
+            if right <= left {
+                eprintln!(
+                    "[anchor] no space: icons_left={} start_search={} tray={} (mode=Icons 不切换侧)",
+                    icons_rect.left, guarded, tray_left
+                );
+            }
+        }
+        if tracing {
+            // 跟踪日志：记录探测来源 + 任务栏/显示器/控件 rect + 两个候选区间与各自宽度。
+            // key 含关键 rect，仅在几何真正变化时写入（限流）。
+            trace::log_change(
+                "probe",
+                &format!("icons_zone=[{},{}] tray_zone={:?}", left, right, tray_zone),
+                &format!(
+                    "mode=Icons source={} taskbar={} monitor={} icons={} guards=[{}] tray.left={} icons_zone=[{},{}] icons_avail={} tray_zone={} tray_avail={}",
+                    source,
+                    trace::rect_str(taskbar_rect),
+                    trace::rect_str(&monitor_rect),
+                    trace::rect_str(&icons_rect),
+                    guarded,
+                    tray_left,
+                    left,
+                    right,
+                    (right - left).max(0),
+                    tray_zone
+                        .map(|z| format!("[{},{}]", z.left, z.right))
+                        .unwrap_or_else(|| "<none>".to_string()),
+                    tray_zone.map(|z| z.width()).unwrap_or(0)
+                ),
             );
         }
     }

@@ -14,6 +14,7 @@
 pub mod input;
 pub mod plugin_manager;
 pub mod taskbar;
+pub mod trace;
 pub mod wm;
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -53,6 +54,9 @@ pub static MONITOR_HWND: AtomicIsize = AtomicIsize::new(0);
 /// 任务栏事件合并标记：任务栏动画期间子窗口会连发大量 LOCATIONCHANGE，
 /// 只保留一条待处理消息，避免消息队列里堆积几十次几何探测 + UIA 遍历。
 static TASKBAR_EVENT_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// 最近一次任务栏 WinEvent 的事件码（0x8002..0x800B），供跟踪日志记录触发来源。
+static TASKBAR_EVENT_CODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 // =====================================================================
 //  AppState
@@ -257,6 +261,7 @@ unsafe fn plan_and_render(
     // 用户隐藏监控条：后续定时器/内容刷新都不得把它重新显示出来。
     if !state.monitor_visible {
         let _ = ShowWindow(hwnd, SW_HIDE);
+        trace::log_change("hide", "reason=user-hidden", "reason=user-hidden (托盘菜单关闭)");
         return;
     }
 
@@ -281,6 +286,33 @@ unsafe fn plan_and_render(
     state.page_index = layout.page_index;
     state.last_page_count = layout.page_count;
     state.has_content = layout.page_cols > 0 && layout.window_width > 0;
+    {
+        // 排版证据：记录「可用宽度 → 容量 → 列数/页数 → 窗口宽度」整条链。
+        let (zone, taskbar) = match &metrics {
+            Some(m) => (format!("[{},{}]", m.zone.left, m.zone.right), format!("taskbar={} hwnd={}", trace::rect_str(&m.taskbar_rect), m.taskbar_hwnd.0)),
+            None => ("<沿用上次参数>".to_string(), "taskbar=<未探测>".to_string()),
+        };
+        trace::log_change(
+            "layout",
+            &format!("avail={} cols={} pages={} w={}", params.avail, layout.page_cols, layout.page_count, layout.window_width),
+            &format!(
+                "mode={:?} avail={} cell_w={} gap={} gutter={} zone={} page_cols={} max_page_cols={} pages={} overflow={} window_width={} has_content={} {}",
+                state.geometry.params().position_mode,
+                params.avail,
+                params.cell_w,
+                params.gap,
+                params.gutter,
+                zone,
+                layout.page_cols,
+                layout.max_page_cols,
+                layout.page_count,
+                layout.overflow,
+                layout.window_width,
+                state.has_content,
+                taskbar
+            ),
+        );
+    }
     if taskbar::positioning::anchor_debug_enabled() {
         eprintln!(
             "[anchor] layout mode={:?} avail={} page_cols={} max_page_cols={} pages={} window_width={}",
@@ -309,11 +341,49 @@ unsafe fn plan_and_render(
                 }
             }
             None => {
-                // 无法确定安全可用区 → 隐藏并清缓存，下一轮重新探测。
-                // 同时清 has_content，避免前台全屏退出时把隐形窗口显示出来。
-                state.has_content = false;
-                let _ = ShowWindow(hwnd, SW_HIDE);
-                state.geometry.invalidate_cache();
+                // 任务栏不可用（隐藏 / 自动隐藏收起）是明确的「必须隐藏」，
+                // 不能被下面的「保持现状」兜底覆盖。
+                if let Some(reason) = state.geometry.take_hide_reason() {
+                    state.has_content = false;
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    trace::log_change(
+                        "hide",
+                        &format!("reason={}", reason),
+                        &format!("reason={} window_width={} {}", reason, layout.window_width, trace::self_state(hwnd)),
+                    );
+                    state.geometry.invalidate_cache();
+                    return;
+                }
+                // ★ 探测失败 ≠ 必须隐藏：若已有成功的历史几何（窗口当前就在屏上），
+                // 保持现状继续渲染，等下一次探测成功再校正。
+                // 任务栏事件会先 invalidate 缓存，紧接着的 UIA/控件探测在高频事件
+                // （TranslucentTB 动态切换、任务栏动画）下可能瞬时失败；此时隐藏
+                // 会造成「藏起来再也不出来」，比位置偏一帧严重得多。
+                if state.geometry.last_window_width().is_some() && state.last_paging.is_some() {
+                    trace::log_change(
+                        "state",
+                        "reason=probe-failed-keep",
+                        &format!(
+                            "reason=probe-failed-keep 沿用上次几何 window_width={} {}",
+                            layout.window_width,
+                            trace::self_state(hwnd)
+                        ),
+                    );
+                } else {
+                    // 首次探测就失败：没有任何可信几何，只能隐藏。
+                    state.has_content = false;
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    trace::log_change(
+                        "hide",
+                        "reason=probe-failed",
+                        &format!(
+                            "reason=probe-failed(无历史几何) zone=<none> window_width={} {}",
+                            layout.window_width,
+                            trace::self_state(hwnd)
+                        ),
+                    );
+                    state.geometry.invalidate_cache();
+                }
             }
         }
     }
@@ -334,6 +404,30 @@ unsafe fn plan_and_render(
     // 没有可用区信息（也从未成功过）时同样不渲染。
     let paging_known = metrics.is_some() || state.last_paging.is_some();
     if layout.window_width <= 0 || !paging_known {
+        // 区分三种「不显示」：没有可用区 / 没有任何启用的指标 / 可用区放不下 1 列。
+        let reason = if layout.window_width > 0 {
+            "no-zone"
+        } else if cells.is_empty() {
+            "no-content"
+        } else {
+            "capacity-zero"
+        };
+        trace::log_change(
+            "hide",
+            &format!("reason={}", reason),
+            &format!(
+                "reason={} window_width={} page_cols={} pages={} avail={} cell_w={} gap={} paging_known={} {}",
+                reason,
+                layout.window_width,
+                layout.page_cols,
+                layout.page_count,
+                params.avail,
+                params.cell_w,
+                params.gap,
+                paging_known,
+                trace::self_state(hwnd)
+            ),
+        );
         return;
     }
 
@@ -350,6 +444,10 @@ unsafe fn plan_and_render(
 //  暴露给 Tauri 调用的初始化函数
 // =====================================================================
 pub fn init_taskbar_monitor(app: &AppHandle, pm: Arc<plugin_manager::PluginManager>) -> Result<(), AppError> {
+    // 受控跟踪日志：仅 MATE8_TRACE=1 时创建文件，默认零开销。
+    trace::init();
+    trace::set_trigger("init");
+
     let mut modified = false;
     // 1. 同步 config：把插件声明的 metric 合并进 metric_state
     {
@@ -758,6 +856,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         // ---- 托盘「显示监控条」----
         WM_SHOW_MONITOR => {
             let state = get_state(hwnd);
+            trace::set_trigger("msg:show-monitor");
             state.monitor_visible = true;
             let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
             reposition_and_render(state, hwnd, &cells, RenderReason::LayoutChanged);
@@ -774,15 +873,26 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         // 与 5s 看门狗定时器。
         WM_FOREGROUND_CHANGED => {
             let state = get_state(hwnd);
+            trace::set_trigger("winevent:foreground");
             let now_fs = taskbar::is_fullscreen_active(hwnd);
             let prev_fs = state.last_fullscreen.swap(now_fs, Ordering::Relaxed);
             if now_fs != prev_fs {
                 if now_fs {
                     // 进入全屏：隐藏窗口
                     let _ = ShowWindow(hwnd, SW_HIDE);
+                    trace::log_change(
+                        "hide",
+                        "reason=fullscreen",
+                        &format!("reason=fullscreen(前台) {}", trace::self_state(hwnd)),
+                    );
                 } else if state.monitor_visible && state.has_content {
                     // 退出全屏：恢复显示（位置由下次 reposition 校正）
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    trace::log_change(
+                        "show",
+                        "reason=fullscreen-exit",
+                        &format!("reason=fullscreen-exit {}", trace::self_state(hwnd)),
+                    );
                 }
             }
             LRESULT(0)
@@ -792,6 +902,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         // monitor 线程这里：拉最新 DisplayState → 更新 renderer → 重新定位 → 强制重绘。
         WM_DISPLAY_CHANGED => {
             let state = get_state(hwnd);
+            trace::set_trigger("cmd:display-changed");
             let new_display = state.app.state::<Mutex<DisplayState>>().lock().map(|g| g.clone()).unwrap_or_default();
             // 更新渲染器持有的 DisplayState（影响字体/颜色/单元格尺寸）
             state.renderer.set_display(new_display);
@@ -809,6 +920,13 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         WM_TASKBAR_LOCATION_CHANGED => {
             TASKBAR_EVENT_PENDING.store(false, Ordering::Relaxed);
             let state = get_state(hwnd);
+            trace::set_trigger(match TASKBAR_EVENT_CODE.load(Ordering::Relaxed) {
+                EVENT_OBJECT_SHOW => "winevent:SHOW",
+                EVENT_OBJECT_HIDE => "winevent:HIDE",
+                EVENT_OBJECT_REORDER => "winevent:REORDER",
+                EVENT_OBJECT_LOCATIONCHANGE => "winevent:LOCATIONCHANGE",
+                _ => "winevent:taskbar",
+            });
             state.geometry.invalidate_cache();
             state.last_paging = None;
             taskbar::invalidate_uia_cache();
@@ -820,11 +938,13 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             if wparam.0 == WM_ANIM_TIMER {
                 // 动画定时器：强制重绘（不检查指纹），让天气滚动等基于时间的动画流畅
                 let state = get_state(hwnd);
+                trace::set_trigger("timer:anim");
                 let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
                 render_only(state, hwnd, &cells, RenderReason::Timer);
             } else if wparam.0 == WM_REPOSITION_TIMER {
                 // 从 monitor_data 算当前 metric 数量，让宽度随启用的 metric 动态变化
                 let state = get_state(hwnd);
+                trace::set_trigger("timer:watchdog");
                 let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
                 reposition_and_render(state, hwnd, &cells, RenderReason::Timer);
             }
@@ -840,6 +960,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         // ---- 系统显示参数变化（分辨率/多显示器）----
         WM_DISPLAYCHANGE => {
             let state = get_state(hwnd);
+            trace::set_trigger("msg:display-change");
             // 分辨率变化：清几何 + UIA/容量缓存，强制重新探测
             state.geometry.invalidate_cache();
             state.last_paging = None;
@@ -854,6 +975,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         // renderer 的 text_format 会因 font_size_physical 变化自动失效重建。
         WM_DPICHANGED => {
             let state = get_state(hwnd);
+            trace::set_trigger("msg:dpi-changed");
             state.geometry.invalidate_cache();
             state.last_paging = None;
             taskbar::invalidate_uia_cache();
@@ -884,6 +1006,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             // 其中 ImmersiveColorSet（系统明暗主题切换）还会改变任务栏底色，
             // 这里同时刷新调色板（深色主题下颜色不变，浅色主题换用深色文字）。
             let state = get_state(hwnd);
+            trace::set_trigger("msg:settings-change");
             state.renderer.refresh_theme();
             state.geometry.invalidate_cache();
             state.last_paging = None;
@@ -938,6 +1061,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         //     None 直接跳过，不会重复 render → 实现帧合并
         WM_HOST_COMMAND_WAKE => {
             let state = get_state(hwnd);
+            trace::set_trigger("scheduler:wake");
             if let Some(reason) = scheduler::scheduler().and_then(|s| s.consume()) {
                 match reason {
                     RenderReason::LayoutChanged => {
@@ -1072,7 +1196,7 @@ unsafe extern "system" fn foreground_changed_callback(
 /// 事件量可能很大（任务栏动画每一帧），回调必须足够轻。
 unsafe extern "system" fn taskbar_event_callback(
     _h_win_event_hook: HWINEVENTHOOK,
-    _event: u32,
+    event: u32,
     hwnd: HWND,
     _id_object: i32,
     _id_child: i32,
@@ -1082,6 +1206,8 @@ unsafe extern "system" fn taskbar_event_callback(
     if hwnd.0 == 0 || !is_taskbar_subtree(hwnd) {
         return;
     }
+    // 记录事件码：跟踪日志据此写出「哪条 WinEvent 触发了这次重定位」。
+    TASKBAR_EVENT_CODE.store(event, Ordering::Relaxed);
     // 已有待处理事件时直接返回：处理函数会重新探测最新状态，
     // 动画期间没必要为每一帧排队一次 UIA/几何遍历。
     if TASKBAR_EVENT_PENDING.swap(true, Ordering::Relaxed) {
