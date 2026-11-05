@@ -19,10 +19,11 @@
 //  ----------------------
 //  窗口允许占据的水平区间，由任务栏实际控件边界推导，绝不压住图标/托盘/开始/搜索：
 //    - 托盘侧空段 [icons_rect.right + gap, TrayNotifyWnd.left - gap]
-//    - 图标左侧空段 [max(Start.right, Search.right) + gap, icons_rect.left - gap]
-//  任一段探测失败或宽度不足 → 返回 None，由 geometry 走「上次成功值」降级。
-//  ★ UIA 路径的 icons_rect.left 实际是 StartButton.right（语义错位），
-//    因此判断宽度必须用 icons_rect.right，不能用 left。
+//    - 图标左侧锚点：右沿 = 图标簇（含 Start/Search）左沿 - gap，窗口向左延伸到任务栏左沿
+//  用户显式选择的锚点绝不静默切换到另一侧；选定侧真的没有空间时返回 0 宽区间，
+//  由 geometry 隐藏窗口（不切侧、不贴屏幕最左），并输出 [anchor] 日志。
+//  ★ UIA 路径拿到的 icons_rect.left 是「Start/Search 按钮带」的左沿，
+//    因此本模块统一取 min(图标簇左沿, Start/Search 左沿) 作为右界。
 //
 //  依赖关系：PositionMode / TaskbarParams / DPI 缓存定义在 geometry.rs，
 //  本模块只负责"探测 + 分发"逻辑。
@@ -98,11 +99,17 @@ impl AvailableZone {
 /// 按定位模式返回可用区。gap 已按 DPI 缩放（窗口与邻接控件的间距）。
 ///
 /// - Tray：托盘侧空段，右界是 TrayNotifyWnd.left，不是任务栏右沿。
-/// - Icons：图标左侧空段；该段不存在时（例如 Win11 居中，Start 紧贴图标）
-///   回退到托盘侧空段。
-pub fn available_zone(mode: PositionMode, taskbar_hwnd: HWND, gap: i32) -> Option<AvailableZone> {
+/// - Icons：图标簇左侧锚点，右沿固定在图标簇（含 Start/Search）左沿 - gap。
+///   返回 `None` 仅表示「探测失败」；探测成功但无空间时返回 0 宽区间，
+///   保证不会静默切到托盘侧，也不会在任务栏 rect 不变时复用旧的错误区间。
+pub fn available_zone(
+    mode: PositionMode,
+    taskbar_hwnd: HWND,
+    taskbar_rect: &RECT,
+    gap: i32,
+) -> Option<AvailableZone> {
     match mode {
-        PositionMode::Icons => icons_left_zone(taskbar_hwnd, gap).or_else(|| tray_side_zone(taskbar_hwnd, gap)),
+        PositionMode::Icons => icons_anchor_zone(taskbar_hwnd, taskbar_rect, gap),
         PositionMode::Tray => tray_side_zone(taskbar_hwnd, gap),
     }
 }
@@ -120,39 +127,83 @@ fn tray_side_zone(taskbar_hwnd: HWND, gap: i32) -> Option<AvailableZone> {
     }
 }
 
-/// 图标左侧空段：[max(Start.right, Search.right) + gap, 图标区左沿 - gap]。
+/// 图标簇左侧锚点：右沿 = 图标簇（含 Start/Search）左沿 - gap，向左延伸到任务栏左沿。
 ///
-/// Win11 UIA 路径的 icons_rect.left 实际是 StartButton.right，
-/// 该路径下本段天然为空 → 返回 None，由调用方回退托盘侧。
-fn icons_left_zone(taskbar_hwnd: HWND, gap: i32) -> Option<AvailableZone> {
-    let icons_rect = win11::find_icons_area(taskbar_hwnd).or_else(|| win10::find_icons_area(taskbar_hwnd))?;
-    let buttons_right = find_taskbar_buttons_right(taskbar_hwnd)?;
-    let left = buttons_right + gap;
-    let right = icons_rect.left - gap;
-    if right > left {
-        Some(AvailableZone { left, right })
-    } else {
-        None
-    }
-}
+/// 语义（用户显式选择 Icons 时）：
+///   窗口右沿固定贴着图标簇左侧，向左扩展；塞不下时由排版层减少列数/分页，
+///   不允许换成「托盘侧」。
+///   Start/Search 即使紧贴图标簇，也要把右沿收窄到它们的左沿，保证不压按钮。
+fn icons_anchor_zone(taskbar_hwnd: HWND, taskbar_rect: &RECT, gap: i32) -> Option<AvailableZone> {
+    let (icons_rect, source) = win11::find_icons_area_with_source(taskbar_hwnd)
+        .or_else(|| win10::find_icons_area(taskbar_hwnd).map(|r| (r, "HWND:win10")))?;
 
-/// 探测任务栏上「开始 / 搜索」按钮的最右边界（屏幕坐标）。
-///
-/// Win10 / 第三方任务栏是独立 HWND：class = "Start" / "Search"。
-/// 找不到任何一个返回 None（调用方视为该空段不存在，避免盲目压按钮）。
-fn find_taskbar_buttons_right(taskbar_hwnd: HWND) -> Option<i32> {
-    let mut right = None;
+    // 右沿先贴图标簇左沿，再被 Start/Search 的按钮带左沿收窄。
+    let mut right = icons_rect.left - gap;
+    let mut guarded = String::new();
     for class_name in ["Start", "Search"] {
         if let Some(hwnd) = find_child_recursive(taskbar_hwnd, class_name) {
             let mut rect = RECT::default();
             unsafe {
-                if GetWindowRect(hwnd, &mut rect).is_ok() {
-                    right = Some(right.map_or(rect.right, |r: i32| r.max(rect.right)));
+                if GetWindowRect(hwnd, &mut rect).is_ok() && rect.left < icons_rect.left {
+                    right = right.min(rect.left - gap);
+                    if !guarded.is_empty() {
+                        guarded.push(' ');
+                    }
+                    guarded.push_str(&format!("{}=[{},{}]", class_name, rect.left, rect.right));
                 }
             }
         }
     }
-    right
+
+    // 左沿取任务栏左沿：向左延伸但不越出任务栏。
+    let left = taskbar_rect.left;
+    let right = right.max(left); // 无空间时退化为 0 宽区间（上层隐藏），绝不贴屏幕最左
+
+    if anchor_debug_enabled() {
+        let tray_zone = tray_side_zone(taskbar_hwnd, gap);
+        let tray_left = find_tray().map(|r| r.left).unwrap_or(0);
+        let monitor_rect = monitor_rect_of(taskbar_hwnd);
+        eprintln!(
+            "[anchor] mode=Icons source={} taskbar=({},{})-({},{}) monitor=({},{})-({},{}) icons=[{},{}] {} tray.left={} icons_zone=[{},{}] w={} tray_zone={:?} w={}",
+            source,
+            taskbar_rect.left, taskbar_rect.top, taskbar_rect.right, taskbar_rect.bottom,
+            monitor_rect.left, monitor_rect.top, monitor_rect.right, monitor_rect.bottom,
+            icons_rect.left, icons_rect.right, guarded, tray_left,
+            left, right, (right - left).max(0),
+            tray_zone, tray_zone.map(|z| z.width()).unwrap_or(0),
+        );
+        if right <= left {
+            eprintln!(
+                "[anchor] no space: icons_left={} start_search={} tray={} (mode=Icons 不切换侧)",
+                icons_rect.left, guarded, tray_left
+            );
+        }
+    }
+
+    Some(AvailableZone { left, right })
+}
+
+/// [anchor] 受控调试日志开关：debug 构建默认开启；release 需显式设置
+/// `MATEX_ANCHOR_DEBUG=1`，默认不输出，避免污染正式运行日志。
+pub fn anchor_debug_enabled() -> bool {
+    cfg!(debug_assertions) || std::env::var_os("MATEX_ANCHOR_DEBUG").is_some()
+}
+
+/// 任务栏所在显示器的 rcMonitor（仅调试日志用）。
+fn monitor_rect_of(hwnd: HWND) -> RECT {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+
+    unsafe {
+        let mut info = MONITORINFO::default();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info).as_bool() {
+            info.rcMonitor
+        } else {
+            RECT::default()
+        }
+    }
 }
 
 /// 找到系统托盘（TrayNotifyWnd）的屏幕坐标。

@@ -275,6 +275,17 @@ unsafe fn plan_and_render(
     state.page_index = layout.page_index;
     state.last_page_count = layout.page_count;
     state.has_content = layout.page_cols > 0 && layout.window_width > 0;
+    if taskbar::positioning::anchor_debug_enabled() {
+        eprintln!(
+            "[anchor] layout mode={:?} avail={} page_cols={} max_page_cols={} pages={} window_width={}",
+            state.geometry.params().position_mode,
+            params.avail,
+            layout.page_cols,
+            layout.max_page_cols,
+            layout.page_count,
+            layout.window_width
+        );
+    }
 
     // 宽度变化但本次未要求重定位 → 升级为 reposition。
     // 翻页不改变 window_width（所有页最大列宽 + 槽宽），因此翻页只走 render_only。

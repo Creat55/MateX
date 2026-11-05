@@ -156,19 +156,18 @@ pub fn invalidate_uia_cache() {
     *UIA_ICONS_CACHE.lock().unwrap() = None;
 }
 
-/// 用 UIA 找 TaskbarFrame 元素及其 StartButton 子元素，计算图标区 rect。
+/// 用 UIA 找 TaskbarFrame 元素及其 Start/Search 按钮，计算图标区 rect。
 ///
 /// ★ 关键修正：不能直接用 TaskbarFrame 的 BoundingRectangle！
 ///   TaskbarFrame 包含 Start 按钮 + Search + 应用图标区，其 left ≈ 屏幕左边。
-///   直接用会导致 x = left - window_width - gap < 0，误回退到托盘区。
+///   直接用会导致 x = left - window_width - gap < 0，越界到任务栏最左。
 ///
 /// 正确做法：
 ///   1. 找 TaskbarFrame（整个图标条）
-///   2. 在其子元素中找 StartButton（AutomationId="StartButton"）
-///   3. 图标区左边界 = StartButton.rect.right（Start 按钮右边 = 图标区起点）
-///   4. 若找不到 StartButton，回退用 TaskbarFrame.left + 估算的 Start 宽度
-///
-/// 这样拿到的 icons_rect.left 是真正的图标区左边界（Start 按钮右边）。
+///   2. 在其子元素中找 StartButton / SearchButton（TreeScope_Children）
+///   3. rect.left = min(Start.left, Search.left)，即「按钮带左沿」
+///      —— 图标区左侧锚点的右沿必须让开这些按钮，而不是 StartButton.right。
+///   4. 若都找不到，回退 TaskbarFrame.left
 fn find_icons_area_uia(taskbar_hwnd: HWND) -> Option<RECT> {
     let uia = get_uia()?;
     unsafe {
@@ -180,25 +179,20 @@ fn find_icons_area_uia(taskbar_hwnd: HWND) -> Option<RECT> {
         let taskbar_frame = root.FindFirst(TreeScope_Descendants, &cond_tf).ok()?;
         let tf_rect = taskbar_frame.CurrentBoundingRectangle().ok()?;
 
-        // 2. 找 StartButton（TaskbarFrame 的子元素）
-        //    用 TreeScope_Children 限制搜索深度，避免遍历整棵树
-        //    注意：不使用 ? 解包，保留 Option 以便后面判断是否找到
-        let var_sb = VARIANT::from(BSTR::from("StartButton"));
-        let cond_sb = uia.CreatePropertyCondition(UIA_AutomationIdPropertyId, &var_sb).ok()?;
-        let start_button = taskbar_frame.FindFirst(TreeScope_Children, &cond_sb).ok();
-
-        let icons_left = if let Some(sb) = start_button.as_ref() {
-            // 找到 StartButton：图标区左边界 = StartButton.right
-            let sb_rect = sb.CurrentBoundingRectangle().ok()?;
-            sb_rect.right
-        } else {
-            // 找不到 StartButton：退回 TaskbarFrame.left（不做固定宽度估算，
-            // 该值仅用于「图标左侧空段」，不可用时 available_zone 会回退托盘侧）
-            tf_rect.left
-        };
+        // 2. 找 Start/Search 按钮，取最左的按钮左沿作为锚点右界
+        let mut buttons_left: Option<i32> = None;
+        for automation_id in ["StartButton", "SearchButton"] {
+            let var = VARIANT::from(BSTR::from(automation_id));
+            let cond = uia.CreatePropertyCondition(UIA_AutomationIdPropertyId, &var).ok()?;
+            if let Ok(button) = taskbar_frame.FindFirst(TreeScope_Children, &cond) {
+                if let Ok(rect) = button.CurrentBoundingRectangle() {
+                    buttons_left = Some(buttons_left.map_or(rect.left, |l: i32| l.min(rect.left)));
+                }
+            }
+        }
 
         Some(RECT {
-            left: icons_left,
+            left: buttons_left.unwrap_or(tf_rect.left),
             top: tf_rect.top,
             right: tf_rect.right,
             bottom: tf_rect.bottom,
@@ -214,9 +208,14 @@ fn find_icons_area_uia(taskbar_hwnd: HWND) -> Option<RECT> {
 ///
 /// 两条路径都失败返回 None，调用方回退到托盘侧可用区。
 pub fn find_icons_area(taskbar_hwnd: HWND) -> Option<RECT> {
+    find_icons_area_with_source(taskbar_hwnd).map(|(rect, _)| rect)
+}
+
+/// 与 `find_icons_area` 相同，同时返回探测来源（供 [anchor] 调试日志使用）。
+pub fn find_icons_area_with_source(taskbar_hwnd: HWND) -> Option<(RECT, &'static str)> {
     // 1. HWND 路径（主路径，修改前已验证可用）
     if let Some(rect) = find_icons_area_hwnd(taskbar_hwnd) {
-        return Some(rect);
+        return Some((rect, "HWND:MSTaskSwWClass"));
     }
 
     // 2. UIA 路径（备选，带 TTL 缓存）
@@ -224,13 +223,13 @@ pub fn find_icons_area(taskbar_hwnd: HWND) -> Option<RECT> {
         let cache = UIA_ICONS_CACHE.lock().unwrap();
         if let Some((ts, rect)) = *cache {
             if (ts.elapsed().as_millis() as u64) < UIA_CACHE_TTL_MS {
-                return Some(rect);
+                return Some((rect, "UIA:cache"));
             }
         }
     }
     if let Some(rect) = find_icons_area_uia(taskbar_hwnd) {
         *UIA_ICONS_CACHE.lock().unwrap() = Some((Instant::now(), rect));
-        return Some(rect);
+        return Some((rect, "UIA:Start/SearchButton"));
     }
 
     None

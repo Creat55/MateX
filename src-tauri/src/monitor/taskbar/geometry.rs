@@ -32,7 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::monitor;
 use crate::monitor::taskbar::engine::layout::ARROW_GUTTER_LOGICAL;
-use crate::monitor::taskbar::positioning::{available_zone, AvailableZone};
+use crate::monitor::taskbar::positioning::{anchor_debug_enabled, available_zone, AvailableZone};
 
 // ---------------------------------------------------------------------
 //  常量
@@ -272,7 +272,7 @@ impl GeometryManager {
             return None;
         }
 
-        let zone = match available_zone(self.params.position_mode, taskbar_hwnd, sp.tray_gap) {
+        let zone = match available_zone(self.params.position_mode, taskbar_hwnd, &taskbar_rect, sp.tray_gap) {
             Some(zone) => {
                 self.last_zone = Some((taskbar_rect, zone));
                 zone
@@ -367,6 +367,19 @@ impl GeometryManager {
             // 不需要 HWND_TOPMOST 强制提升，避免与 Explorer 竞争。
             let _ = SetWindowPos(hwnd, HWND_TOP, x, y, window_width, h, SWP_NOACTIVATE);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if anchor_debug_enabled() {
+                eprintln!(
+                    "[anchor] final x={} y={} w={} h={} mode={:?} zone=[{},{}] avail={}",
+                    x,
+                    y,
+                    window_width,
+                    h,
+                    self.params.position_mode,
+                    metrics.zone.left,
+                    metrics.zone.right,
+                    metrics.avail()
+                );
+            }
             Some((window_width as u32, h as u32))
         } else {
             // rect 没变：检查 Z 序是否被破坏（上方有窗口）。
@@ -419,8 +432,10 @@ impl GeometryManager {
 /// 附加后再次夹紧——保证任何配置都不会突破边界。
 fn target_position(sp: ScaledParams, metrics: &PagingMetrics, w: i32, h: i32) -> (i32, i32) {
     let zone = metrics.zone;
-    let right_limit = zone.right - w;
-    let base_x = right_limit.max(zone.left);
+    // right_limit 不小于 zone.left：可用区为 0 宽时退化为贴左沿，
+    // 但 0 宽区间在 reposition 的安全阀里已经隐藏窗口，不会真正上屏。
+    let right_limit = (zone.right - w).max(zone.left);
+    let base_x = right_limit;
     let x_with_offset = base_x + sp.window_x_offset;
     let x = x_with_offset.clamp(zone.left, right_limit);
     let y = match metrics.edge {
