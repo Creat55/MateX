@@ -8,8 +8,8 @@
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "setup:plugins:dev": "cargo build -p nvml_plugin -p sysinfo_plugin -p smzdm_plugin -p amdgpu_plugin -p weather_plugin -p music_player_plugin -p clipboard_plugin -p mic_camera_monitor -p email_monitor_plugin && node scripts/copy-plugins.mjs debug",
-    "setup:plugins:release": "cargo build -p nvml_plugin -p sysinfo_plugin -p smzdm_plugin -p amdgpu_plugin -p weather_plugin -p music_player_plugin -p clipboard_plugin -p mic_camera_monitor -p email_monitor_plugin --release && node scripts/copy-plugins.mjs release",
+    "setup:plugins:dev": "node scripts/plugins.mjs build debug",
+    "setup:plugins:release": "node scripts/plugins.mjs build release",
     "prebuild": "pnpm setup:plugins:release"
   },
   "dependencies": {

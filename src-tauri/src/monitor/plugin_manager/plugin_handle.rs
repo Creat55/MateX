@@ -467,12 +467,35 @@ impl Drop for PluginHandleV3 {
 // =====================================================================
 //  自动发现 + 加载
 //  ---------------------------------------------------------------------
-//  扫描 resource 目录下所有 .dll，查 abi_version 后走 v1/v2 分支。
-//  返回 Box<dyn PluginHandle>，调用方无需关心具体版本。
+//  插件集合的权威来源是 resources/plugins.json（由 scripts/plugins.mjs 依据
+//  cargo metadata 生成，与 DLL 一起打包）。清单存在时只加载清单声明的文件：
+//  声明了但文件缺失 = 明确错误，不静默跳过。
+//  清单缺失（老包/被删）才回退到目录扫描，且这条回退必须在 load_errors 里可见。
 // =====================================================================
 
+/// 插件清单文件名（构建产物，与 DLL 同目录）。
+const PLUGIN_MANIFEST_FILE: &str = "plugins.json";
+
+#[derive(serde::Deserialize)]
+struct PluginManifest {
+    /// 生成清单时的构建 profile（debug / release）。
+    profile: String,
+    plugins: Vec<PluginManifestEntry>,
+}
+
+#[derive(serde::Deserialize)]
+struct PluginManifestEntry {
+    /// resources 目录内的文件名（例如 nvml_plugin.dll）。
+    file: String,
+}
+
+fn read_plugin_manifest(path: &std::path::Path) -> Result<PluginManifest, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("读取失败：{e}"))?;
+    serde_json::from_str(&text).map_err(|e| format!("格式错误：{e}"))
+}
+
 impl dyn PluginHandle {
-    /// 自动扫描 resource 目录下所有 .dll，加载符合 C ABI 的插件。
+    /// 自动发现插件：优先按清单加载 resources 目录里的 DLL。
     pub fn discover_all(app: &AppHandle) -> Result<(Vec<Box<dyn PluginHandle>>, Vec<AppError>), AppError> {
         // Tauri 2 的 resource_dir() 行为因平台/版本而异：
         //   dev 模式 → src-tauri/
@@ -512,34 +535,67 @@ impl dyn PluginHandle {
                 AppError::StartupFailed(crate::t!("error.resource_dir", tried))
             })?;
 
-        let entries = std::fs::read_dir(&scan_dir)?;
-
-        let mut plugins = Vec::new();
+        let mut plugins: Vec<Box<dyn PluginHandle>> = Vec::new();
         let mut errors: Vec<AppError> = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let is_plugin = path.extension().and_then(|ext| ext.to_str()).map_or(false, |ext| ext.eq_ignore_ascii_case(expected_ext));
-            if !is_plugin {
-                continue;
+
+        match read_plugin_manifest(&scan_dir.join(PLUGIN_MANIFEST_FILE)) {
+            Ok(manifest) => {
+                // profile 不一致 = debug/release DLL 混用，宁可让用户看到提示也不静默。
+                let build_profile = if cfg!(debug_assertions) { "debug" } else { "release" };
+                if !manifest.profile.eq_ignore_ascii_case(build_profile) {
+                    errors.push(AppError::StartupFailed(format!(
+                        "插件清单的 profile 为 {}，当前程序为 {}，可能混入了其它 profile 的 DLL",
+                        manifest.profile, build_profile
+                    )));
+                }
+                for entry in &manifest.plugins {
+                    let path = scan_dir.join(&entry.file);
+                    if !path.is_file() {
+                        // 清单声明但文件缺失：明确上报，不静默跳过。
+                        errors.push(AppError::PluginError(format!("插件清单声明的 {} 在 {} 中不存在", entry.file, scan_dir.display())));
+                        continue;
+                    }
+                    match load_plugin(&scan_dir, &entry.file) {
+                        Ok(Some(p)) => plugins.push(p),
+                        Ok(None) => continue,
+                        Err(e) => errors.push(e),
+                    }
+                }
             }
-            let file_name = match path.file_name().and_then(|n| n.to_str()) {
-                Some(n) => n,
-                None => continue,
-            };
-            let stem = match path.file_stem().and_then(|s| s.to_str()) {
-                Some(s) => s.to_ascii_lowercase(),
-                None => continue,
-            };
-            // 只处理符合插件命名约定的文件，避免把同目录的系统运行库/残留 DLL
-            // 当成插件反复尝试加载（见 matches_plugin_naming 的依据说明）。
-            if !matches_plugin_naming(&stem) {
-                eprintln!("[plugin-manager][debug] 跳过非插件命名文件: {file_name}");
-                continue;
-            }
-            match load_plugin(&scan_dir, file_name) {
-                Ok(Some(p)) => plugins.push(p),
-                Ok(None) => continue,
-                Err(e) => errors.push(e),
+            Err(reason) => {
+                // 没有清单：回退目录扫描（老包或清单被删）。回退必须可见。
+                errors.push(AppError::StartupFailed(format!(
+                    "未读取到插件清单 {}（{}），已回退按文件名扫描插件目录",
+                    scan_dir.join(PLUGIN_MANIFEST_FILE).display(),
+                    reason
+                )));
+                let entries = std::fs::read_dir(&scan_dir)?;
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let is_plugin = path.extension().and_then(|ext| ext.to_str()).map_or(false, |ext| ext.eq_ignore_ascii_case(expected_ext));
+                    if !is_plugin {
+                        continue;
+                    }
+                    let file_name = match path.file_name().and_then(|n| n.to_str()) {
+                        Some(n) => n,
+                        None => continue,
+                    };
+                    let stem = match path.file_stem().and_then(|s| s.to_str()) {
+                        Some(s) => s.to_ascii_lowercase(),
+                        None => continue,
+                    };
+                    // 只处理符合插件命名约定的文件，避免把同目录的系统运行库/残留 DLL
+                    // 当成插件反复尝试加载（见 matches_plugin_naming 的依据说明）。
+                    if !matches_plugin_naming(&stem) {
+                        eprintln!("[plugin-manager][debug] 跳过非插件命名文件: {file_name}");
+                        continue;
+                    }
+                    match load_plugin(&scan_dir, file_name) {
+                        Ok(Some(p)) => plugins.push(p),
+                        Ok(None) => continue,
+                        Err(e) => errors.push(e),
+                    }
+                }
             }
         }
         Ok((plugins, errors))

@@ -16,6 +16,8 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+# build.rs 解析 scripts/plugins.mjs 产出的 resources/plugins.json（已在普通依赖中，不引入新 crate）
+serde_json = "1"
 
 [dependencies]
 tauri = { version = "2.0.0", features = [ "tray-icon" ] }
