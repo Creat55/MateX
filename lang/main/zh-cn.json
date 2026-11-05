@@ -17,6 +17,8 @@
   },
   "tray": {
     "open_settings": "打开设置",
+    "show_monitor": "显示监控条",
+    "hide_monitor": "隐藏监控条",
     "quit": "退出程序",
     "tooltip": "Mate∞"
   },

@@ -17,6 +17,8 @@
   },
   "tray": {
     "open_settings": "Open Settings",
+    "show_monitor": "Show Monitor Bar",
+    "hide_monitor": "Hide Monitor Bar",
     "quit": "Quit",
     "tooltip": "Mate∞"
   },

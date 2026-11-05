@@ -4,17 +4,28 @@ use tauri::{
     App, Manager, Result,
 };
 
+/// 显示主窗口（从托盘 / 监控条右键菜单复用）。
+pub fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
 /// 创建托盘图标 + 菜单 + 事件处理。
 ///
 /// 行为：
-///   - 左键单击托盘图标 → 显示/隐藏主窗口
+///   - 左键单击托盘图标 → 显示主窗口
 ///   - 右键菜单"打开设置" → 显示主窗口
+///   - 右键菜单"显示监控条" → 恢复被监控条右键菜单隐藏的监控条
 ///   - 右键菜单"退出程序" → 退出整个进程
 pub fn create_tray(app: &App) -> Result<()> {
     let show_item = MenuItem::with_id(app, "show", &crate::t!("tray.open_settings"), true, None::<&str>)?;
+    let show_monitor_item = MenuItem::with_id(app, "show_monitor", &crate::t!("tray.show_monitor"), true, None::<&str>)?;
     let separator1 = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, "quit", &crate::t!("tray.quit"), true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show_item, &separator1, &quit_item])?;
+    let menu = Menu::with_items(app, &[&show_item, &show_monitor_item, &separator1, &quit_item])?;
 
     let icon = app.default_window_icon().unwrap().clone();
 
@@ -24,12 +35,8 @@ pub fn create_tray(app: &App) -> Result<()> {
         .show_menu_on_left_click(true)
         .tooltip(crate::t!("tray.tooltip"))
         .on_menu_event(move |app, event| match event.id.as_ref() {
-            "show" => {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
-            }
+            "show" => show_main_window(app),
+            "show_monitor" => crate::monitor::request_show_monitor(),
             "quit" => {
                 app.exit(0);
             }
@@ -37,12 +44,7 @@ pub fn create_tray(app: &App) -> Result<()> {
         })
         .on_tray_icon_event(|tray, event| match event {
             TrayIconEvent::Click { button: MouseButton::Left, .. } => {
-                let app = tray.app_handle();
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.unminimize();
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
+                show_main_window(tray.app_handle());
             }
             _ => {}
         })
