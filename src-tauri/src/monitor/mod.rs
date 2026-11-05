@@ -167,6 +167,8 @@ unsafe fn show_context_menu(hwnd: HWND, state: &mut AppState) {
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
 
+    let prev_foreground = GetForegroundWindow();
+
     // 前台握手（否则点击菜单外部无法关闭菜单）。
     let mut restore_exstyle = None;
     if !SetForegroundWindow(hwnd).as_bool() {
@@ -188,6 +190,11 @@ unsafe fn show_context_menu(hwnd: HWND, state: &mut AppState) {
 
     if let Some(ex) = restore_exstyle {
         let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+        // 临时清除 NOACTIVATE 的路径会真抢焦点：菜单关闭后归还给原前台窗口，
+        // 保证用户回到原应用继续操作。
+        if prev_foreground.0 != 0 && prev_foreground.0 != hwnd.0 {
+            let _ = SetForegroundWindow(prev_foreground);
+        }
     }
     let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
     let _ = DestroyMenu(menu);
@@ -820,6 +827,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             let state = get_state(hwnd);
             // 分辨率变化：清几何 + UIA/容量缓存，强制重新探测
             state.geometry.invalidate_cache();
+            state.last_paging = None;
             taskbar::invalidate_uia_cache();
             let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
             reposition_and_render(state, hwnd, &cells, RenderReason::LayoutChanged);
@@ -832,6 +840,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         WM_DPICHANGED => {
             let state = get_state(hwnd);
             state.geometry.invalidate_cache();
+            state.last_paging = None;
             taskbar::invalidate_uia_cache();
             // 应用系统建议的 rect（DefWindowProc 对分层窗口也建议这样做）
             if lparam.0 != 0 {
@@ -859,6 +868,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             // 设置变化可能影响任务栏布局/可用区，清几何 + UIA 缓存后重新探测
             let state = get_state(hwnd);
             state.geometry.invalidate_cache();
+            state.last_paging = None;
             taskbar::invalidate_uia_cache();
             let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
             reposition_and_render(state, hwnd, &cells, RenderReason::LayoutChanged);
