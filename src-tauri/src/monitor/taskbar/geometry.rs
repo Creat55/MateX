@@ -10,6 +10,12 @@
 //    - 全局仅保留 CONFIG（RwLock<TaskbarParams>）作为跨线程配置中转：
 //        Tauri 命令线程写 CONFIG → PostMessage → monitor 线程读 CONFIG 更新实例
 //
+//  可用区与宽度上界：
+//    PagingMetrics 由 positioning::available_zone 推导（托盘侧/图标左侧空段），
+//    窗口宽度来自排版层 PagedLayout.window_width（所有页最大列宽 + 箭头槽宽）。
+//    x 必须夹在 [zone.left, zone.right - w] 内，window_x_offset 只在夹紧后附加，
+//    并且附加后再次夹紧，保证任何配置都不会压住图标/托盘/开始/搜索。
+//
 //  多显示器支持：
 //    全屏检测和 fallback 用 MonitorFromWindow + GetMonitorInfoW 取窗口所在屏幕，
 //    不再用 GetSystemMetrics(SM_CXSCREEN)（仅主屏）。
@@ -25,7 +31,8 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::monitor;
-use crate::monitor::taskbar::positioning::horizontal_x;
+use crate::monitor::taskbar::engine::layout::ARROW_GUTTER_LOGICAL;
+use crate::monitor::taskbar::positioning::{available_zone, AvailableZone};
 
 // ---------------------------------------------------------------------
 //  常量
@@ -35,9 +42,7 @@ const ABE_TOP: u32 = 1;
 const ABE_RIGHT: u32 = 2;
 const ABE_BOTTOM: u32 = 3;
 
-const DEFAULT_TRAY_FALLBACK_OFFSET: i32 = 200;
 const FALLBACK_TASKBAR_HEIGHT: i32 = 48;
-const FALLBACK_WINDOW_WIDTH: i32 = 600;
 
 // ---------------------------------------------------------------------
 //  PositionMode：任务栏定位模式
@@ -97,7 +102,6 @@ pub struct TaskbarParams {
     pub window_x_offset: i32,
     pub window_y_offset: i32,
     pub tray_gap: i32,
-    pub tray_fallback_offset: i32,
     pub cell_width: i32,
     pub cell_gap_x: i32,
     pub position_mode: PositionMode,
@@ -111,7 +115,6 @@ impl TaskbarParams {
             window_x_offset: 0,
             window_y_offset: 0,
             tray_gap: 0,
-            tray_fallback_offset: DEFAULT_TRAY_FALLBACK_OFFSET,
             cell_width: 96,
             cell_gap_x: 4,
             position_mode: PositionMode::Tray,
@@ -126,13 +129,11 @@ impl Default for TaskbarParams {
 }
 
 /// TaskbarParams 缩放后的快照。一轮定位中只算一次，所有函数共用。
-/// 消除 get_fallback_position / compute_position 中重复的 DPI 缩放样板代码。
 pub struct ScaledParams {
     pub window_height_offset: i32,
     pub window_x_offset: i32,
     pub window_y_offset: i32,
     pub tray_gap: i32,
-    pub tray_fallback_offset: i32,
     pub cell_width: i32,
     pub cell_gap_x: i32,
     pub position_mode: PositionMode,
@@ -146,7 +147,6 @@ impl TaskbarParams {
             window_x_offset: dpi.scale(self.window_x_offset),
             window_y_offset: dpi.scale(self.window_y_offset),
             tray_gap: dpi.scale(self.tray_gap),
-            tray_fallback_offset: dpi.scale(self.tray_fallback_offset),
             cell_width: dpi.scale(self.cell_width),
             cell_gap_x: dpi.scale(self.cell_gap_x),
             position_mode: self.position_mode,
@@ -155,12 +155,32 @@ impl TaskbarParams {
 }
 
 // ---------------------------------------------------------------------
+//  PagingMetrics：一轮排版/定位所需的几何输入
+//  ---------------------------------------------------------------------
+/// 可用区 + 单元格尺寸 + 箭头槽宽。monitor 线程用同一份数据构造 PagingParams，
+/// 保证「窗口宽度」与「渲染内容」同源。
+pub struct PagingMetrics {
+    pub taskbar_rect: RECT,
+    pub edge: u32,
+    pub zone: AvailableZone,
+    /// 单元格宽度（物理像素）。
+    pub cell_w: i32,
+    /// 单元格水平间距（物理像素）。
+    pub cell_gap: i32,
+    /// 翻页箭头槽宽（单侧，物理像素）。
+    pub gutter: i32,
+}
+
+impl PagingMetrics {
+    /// 可用宽度（物理像素）。
+    pub fn avail(&self) -> i32 {
+        self.zone.width()
+    }
+}
+
+// ---------------------------------------------------------------------
 //  全局配置中转（跨线程）
 //  ---------------------------------------------------------------------
-//  Tauri 命令线程（set_display_state）写 CONFIG → PostMessage →
-//  monitor 线程（WM_DISPLAY_CHANGED）读 CONFIG 更新 GeometryManager 实例。
-//  运行时状态（dpi / last_rect）在实例中，不全局化。
-// ---------------------------------------------------------------------
 static CONFIG: RwLock<TaskbarParams> = RwLock::new(TaskbarParams::default_const());
 
 /// Tauri 命令线程调用：更新全局配置（随后 PostMessage 通知 monitor 线程）。
@@ -176,32 +196,38 @@ pub fn current_params() -> TaskbarParams {
 // ---------------------------------------------------------------------
 //  GeometryManager：实例化状态
 //  ---------------------------------------------------------------------
-/// 封装 monitor 窗口的运行时状态：DPI 缓存 + 上次定位 rect + 配置实例。
-///
-/// 消除全局 static：DPI 和 last_rect 随实例走，支持未来多窗口扩展。
-/// 配置通过 update_params 从全局 CONFIG 同步（WM_DISPLAY_CHANGED 时）。
 pub struct GeometryManager {
     dpi: DpiScale,
     last_rect: Option<RECT>,
     /// 上次 reposition 用的列数。WAKE Dirty 分支据此检测列数变化，
     /// 升级为 reposition（防止插件误调 request_redraw 而非 request_layout_change）。
     last_column_count: Option<usize>,
+    /// 上次 reposition 的窗口宽度（物理像素）。
+    last_window_width: Option<i32>,
+    /// 上次探测成功的可用区（连同当时的任务栏 rect）。探测失败时用于降级。
+    last_zone: Option<(RECT, AvailableZone)>,
     params: TaskbarParams,
 }
 
 impl GeometryManager {
     pub fn new(params: TaskbarParams) -> Self {
-        Self { dpi: DpiScale(1.0), last_rect: None, last_column_count: None, params }
+        Self {
+            dpi: DpiScale(1.0),
+            last_rect: None,
+            last_column_count: None,
+            last_window_width: None,
+            last_zone: None,
+            params,
+        }
     }
 
     /// 从全局 CONFIG 读取最新配置并更新实例（清缓存）。
     pub fn sync_from_global(&mut self) {
         self.params = current_params();
-        self.last_rect = None;
-        self.last_column_count = None;
+        self.invalidate_cache();
     }
 
-    /// 更新 DPI 缓存（reposition / create_window 入口调用）。
+    /// 更新 DPI 缓存（paging_metrics / reposition 入口调用）。
     pub fn update_dpi(&mut self, hwnd: Option<HWND>) {
         self.dpi = DpiScale::from_hwnd(hwnd);
     }
@@ -214,15 +240,22 @@ impl GeometryManager {
         &self.params
     }
 
-    /// 清空 last_rect 缓存，强制下次 reposition 调 SetWindowPos。
+    /// 清空所有探测/定位缓存，强制下次重新探测与 SetWindowPos。
     pub fn invalidate_cache(&mut self) {
         self.last_rect = None;
         self.last_column_count = None;
+        self.last_window_width = None;
+        self.last_zone = None;
     }
 
     /// 返回上次 reposition 的列数。WAKE Dirty 分支用此判断列数是否变化。
     pub fn last_column_count(&self) -> Option<usize> {
         self.last_column_count
+    }
+
+    /// 返回上次 reposition 的窗口宽度。
+    pub fn last_window_width(&self) -> Option<i32> {
+        self.last_window_width
     }
 
     /// 返回上次 reposition 的窗口位置 (left, top)。
@@ -231,49 +264,54 @@ impl GeometryManager {
         self.last_rect.map(|r| (r.left, r.top))
     }
 
-    /// 按列数动态计算窗口宽度（物理像素，已含 DPI 缩放）。
-    pub fn compute_window_width(&self, column_count: usize) -> i32 {
-        if column_count == 0 {
-            return FALLBACK_WINDOW_WIDTH;
-        }
+    /// 探测本轮排版/定位所需的几何输入。
+    ///
+    /// 只读一次任务栏控件边界；探测失败时：
+    ///   1) 任务栏 rect 未变且存在上次成功值 → 沿用（打日志）；
+    ///   2) 否则返回 None（上层隐藏窗口，绝不盲目压任务栏按钮）。
+    pub fn paging_metrics(&mut self, hwnd: Option<HWND>) -> Option<PagingMetrics> {
+        self.update_dpi(hwnd);
+        let (taskbar_hwnd, taskbar_rect) = find_taskbar_and_rect()?;
         let sp = self.params.scaled(self.dpi);
-        let cols = column_count as i32;
-        cols * sp.cell_width + (cols - 1).max(0) * sp.cell_gap_x
-    }
+        let edge = get_taskbar_edge(taskbar_hwnd, &taskbar_rect);
 
-    /// 完整定位计算：返回 (x, y, w, h)。含 DPI 更新 + 任务栏探测 + fallback。
-    fn compute_monitor_rect(&mut self, column_count: usize) -> (i32, i32, i32, i32) {
-        if let Some((taskbar_hwnd, taskbar_rect)) = find_taskbar_and_rect() {
-            self.update_dpi(Some(taskbar_hwnd));
-            let sp = self.params.scaled(self.dpi);
-            let taskbar_height = taskbar_rect.bottom - taskbar_rect.top;
-            let edge = get_taskbar_edge(taskbar_hwnd, &taskbar_rect);
-            let w = self.compute_window_width(column_count);
-            let h = taskbar_height - sp.window_height_offset;
-            let (x, y) = compute_position(&sp, self.dpi, taskbar_hwnd, &taskbar_rect, edge, w, h);
-            (x, y, w, h)
-        } else {
-            self.update_dpi(None);
-            self.fallback_position(column_count)
+        // 竖向任务栏暂不支持（可用区模型只覆盖水平空段）。
+        if edge != ABE_TOP && edge != ABE_BOTTOM {
+            eprintln!("[geometry] 竖向任务栏暂不支持，隐藏监控窗口");
+            return None;
         }
-    }
 
-    /// Fallback 定位：窗口所在屏幕右下角（多显示器安全）。
-    fn fallback_position(&self, column_count: usize) -> (i32, i32, i32, i32) {
-        let sp = self.params.scaled(self.dpi);
-        // 多显示器：用主屏兜底（无 hwnd 可用 MonitorFromWindow）
-        let (screen_w, screen_h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-        let h = FALLBACK_TASKBAR_HEIGHT - sp.window_height_offset;
-        let w = self.compute_window_width(column_count);
-        let base_x = screen_w - w - sp.tray_fallback_offset;
-        let base_y = screen_h - h;
-        (base_x + sp.window_x_offset, base_y + sp.window_y_offset, w, h)
+        let zone = match available_zone(self.params.position_mode, taskbar_hwnd, sp.tray_gap) {
+            Some(zone) => {
+                self.last_zone = Some((taskbar_rect, zone));
+                zone
+            }
+            None => match self.last_zone {
+                Some((last_rect, zone)) if rect_eq(&last_rect, &taskbar_rect) => {
+                    eprintln!("[geometry] 可用区探测失败，沿用上次成功值 {:?}", zone);
+                    zone
+                }
+                _ => {
+                    eprintln!("[geometry] 可用区探测失败且无历史值，隐藏监控窗口");
+                    return None;
+                }
+            },
+        };
+
+        Some(PagingMetrics {
+            taskbar_rect,
+            edge,
+            zone,
+            cell_w: sp.cell_width,
+            cell_gap: sp.cell_gap_x,
+            gutter: self.dpi.scale(ARROW_GUTTER_LOGICAL),
+        })
     }
 
     /// 重新定位窗口（500ms 定时器 / 系统事件触发）。
     ///
-    /// 全屏检测 → 隐藏；否则算目标 rect，与缓存比对，变化才 SetWindowPos。
-    /// 位置没变时不调 SetWindowPos，避免 DWM 重新合成导致闪烁。
+    /// 全屏检测 → 隐藏；窗口宽度为 0 或超出可用区 → 隐藏（安全阀）。
+    /// 否则把 x 夹在可用区内，与缓存比对，变化才 SetWindowPos。
     ///
     /// Z 序策略：
     ///   monitor 创建时已带 WS_EX_TOPMOST（见 monitor/mod.rs 的 CreateWindowExW），
@@ -284,18 +322,44 @@ impl GeometryManager {
     ///
     /// 返回值：Some((w, h)) = 窗口尺寸有变化，调用方必须调 renderer.resize 重建 DIB，
     /// 否则 present() 中 UpdateLayeredWindow(psize=旧DIB尺寸) 会把窗口尺寸改回去。
-    /// None = 尺寸没变（或全屏隐藏），不需要 resize。
-    pub unsafe fn reposition(&mut self, hwnd: HWND, column_count: usize) -> Option<(u32, u32)> {
+    /// None = 尺寸没变（或隐藏），不需要 resize。
+    pub unsafe fn reposition(
+        &mut self,
+        hwnd: HWND,
+        metrics: &PagingMetrics,
+        window_width: i32,
+        column_count: usize,
+    ) -> Option<(u32, u32)> {
         if is_fullscreen_active(hwnd) {
             let _ = ShowWindow(hwnd, SW_HIDE);
             self.last_rect = None;
             self.last_column_count = None;
+            self.last_window_width = None;
             return None;
         }
 
-        let (x, y, w, h) = self.compute_monitor_rect(column_count);
+        // 安全阀：无可显示内容 / 窗口比可用区还宽 → 隐藏，绝不挤进任务栏按钮。
+        if window_width <= 0 || window_width > metrics.avail() {
+            if window_width > metrics.avail() {
+                eprintln!(
+                    "[geometry] 窗口宽度 {} 超出可用区 {}，隐藏监控窗口",
+                    window_width,
+                    metrics.avail()
+                );
+            }
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            self.last_rect = None;
+            self.last_column_count = Some(column_count);
+            self.last_window_width = Some(window_width);
+            return None;
+        }
+
+        let sp = self.params.scaled(self.dpi);
+        let h = (metrics.taskbar_rect.bottom - metrics.taskbar_rect.top) - sp.window_height_offset;
+        let (x, y) = target_position(sp, metrics, window_width, h);
         self.last_column_count = Some(column_count);
-        let new_rect = RECT { left: x, top: y, right: x + w, bottom: y + h };
+        self.last_window_width = Some(window_width);
+        let new_rect = RECT { left: x, top: y, right: x + window_width, bottom: y + h };
 
         // ★ 位置迟滞：rect 变化小于阈值时不触发 reposition。
         // 原因：任务栏图标区（MSTaskSwWClass）的 rect 会在窗口增删时抖动
@@ -319,9 +383,9 @@ impl GeometryManager {
             self.last_rect = Some(new_rect);
             // HWND_TOP：同层内排到顶部。窗口已是 TOPMOST（创建时设置），
             // 不需要 HWND_TOPMOST 强制提升，避免与 Explorer 竞争。
-            let _ = SetWindowPos(hwnd, HWND_TOP, x, y, w, h, SWP_NOACTIVATE);
+            let _ = SetWindowPos(hwnd, HWND_TOP, x, y, window_width, h, SWP_NOACTIVATE);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            Some((w as u32, h as u32))
+            Some((window_width as u32, h as u32))
         } else {
             // rect 没变：检查 Z 序是否被破坏（上方有窗口）。
             // monitor 带 WS_EX_TOPMOST，正常在 TOPMOST 层顶部（无前驱窗口）。
@@ -339,18 +403,68 @@ impl GeometryManager {
     }
 
     /// 创建窗口时计算初始位置（不持有 last_rect，不调 SetWindowPos）。
-    pub fn initial_rect(&mut self, column_count: usize) -> (i32, i32, i32, i32) {
+    ///
+    /// `window_width` 必须已经由排版层按可用区容量约束算好，避免先创建超宽窗口再缩回。
+    pub fn initial_rect(
+        &mut self,
+        metrics: Option<&PagingMetrics>,
+        window_width: i32,
+        column_count: usize,
+    ) -> (i32, i32, i32, i32) {
         self.last_column_count = Some(column_count);
-        self.compute_monitor_rect(column_count)
+        match metrics {
+            Some(metrics) => {
+                let sp = self.params.scaled(self.dpi);
+                let h = (metrics.taskbar_rect.bottom - metrics.taskbar_rect.top) - sp.window_height_offset;
+                let w = window_width.max(1).min(metrics.avail().max(1));
+                let (x, y) = target_position(sp, metrics, w, h);
+                (x, y, w, h)
+            }
+            None => self.fallback_rect(window_width),
+        }
     }
+
+    /// Fallback 定位：窗口所在屏幕右下角（多显示器安全）。
+    /// 无任务栏信息时不再使用「右端 − 200」的盲目偏移。
+    fn fallback_rect(&self, window_width: i32) -> (i32, i32, i32, i32) {
+        let sp = self.params.scaled(self.dpi);
+        let (screen_w, screen_h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+        let h = FALLBACK_TASKBAR_HEIGHT - sp.window_height_offset;
+        let w = window_width.max(1);
+        let base_x = screen_w - w - sp.tray_gap;
+        let base_y = screen_h - h;
+        (base_x + sp.window_x_offset, base_y + sp.window_y_offset, w, h)
+    }
+}
+
+/// 计算窗口在可用区内的最终坐标。
+///
+/// x = zone.right - w（右对齐），先夹紧到可用区，再附加 window_x_offset，
+/// 附加后再次夹紧——保证任何配置都不会突破边界。
+fn target_position(sp: ScaledParams, metrics: &PagingMetrics, w: i32, h: i32) -> (i32, i32) {
+    let zone = metrics.zone;
+    let right_limit = zone.right - w;
+    let base_x = right_limit.max(zone.left);
+    let x_with_offset = base_x + sp.window_x_offset;
+    let x = x_with_offset.clamp(zone.left, right_limit);
+    let y = match metrics.edge {
+        ABE_TOP => metrics.taskbar_rect.bottom - h + sp.window_y_offset,
+        _ => metrics.taskbar_rect.top + sp.window_y_offset,
+    };
+    (x, y)
+}
+
+fn rect_eq(a: &RECT, b: &RECT) -> bool {
+    a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
 }
 
 // ---------------------------------------------------------------------
 //  窗口类注册
-//  ---------------------------------------------------------------------
+// ---------------------------------------------------------------------
 pub unsafe fn create_window_class(hinstance: HINSTANCE) -> u16 {
     let wc = WNDCLASSW {
-        style: CS_HREDRAW | CS_VREDRAW,
+        // CS_DBLCLKS：为将来双击交互预留能力（本期不使用）。
+        style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
         lpfnWndProc: Some(monitor::window_proc),
         hInstance: hinstance,
         lpszClassName: w!("TaskbarMonitorClass"),
@@ -400,34 +514,11 @@ fn get_taskbar_edge(taskbar_hwnd: HWND, taskbar_rect: &RECT) -> u32 {
     }
 }
 
-/// 根据任务栏所在屏幕边 + ScaledParams 计算窗口坐标。
-fn compute_position(sp: &ScaledParams, dpi: DpiScale, taskbar_hwnd: HWND, taskbar_rect: &RECT, edge: u32, w: i32, h: i32) -> (i32, i32) {
-    let (base_x, base_y) = match edge {
-        ABE_BOTTOM => (horizontal_x(sp, dpi, taskbar_hwnd, taskbar_rect, w), taskbar_rect.top),
-        ABE_TOP => (horizontal_x(sp, dpi, taskbar_hwnd, taskbar_rect, w), taskbar_rect.bottom - h),
-        ABE_LEFT => (taskbar_rect.right + sp.tray_gap, taskbar_rect.top),
-        ABE_RIGHT => (taskbar_rect.left - w - sp.tray_gap, taskbar_rect.top),
-        _ => (taskbar_rect.right - w - sp.tray_fallback_offset, taskbar_rect.top),
-    };
-    (base_x + sp.window_x_offset, base_y + sp.window_y_offset)
-}
-
 // ---------------------------------------------------------------------
 //  Z 序管理
 //  ---------------------------------------------------------------------
-//  monitor 创建时带 WS_EX_TOPMOST（见 monitor/mod.rs 的 CreateWindowExW），
-//  与系统任务栏（也是 TOPMOST）同在 TOPMOST 层。
-//
-//  reposition 的 Z 序修复策略（避免闪烁）：
-//   1. 位置/尺寸变化时：SetWindowPos(HWND_TOP, x, y, w, h) 顺带修复 Z 序
-//   2. 位置没变时：用 GetWindow(GW_HWNDPREV) 检测上方是否有窗口
-//      - 无前驱（monitor 在顶部）：不调 SetWindowPos，避免 DWM 重绘闪烁
-//      - 有前驱（Z 序被破坏）：调 SetWindowPos(HWND_TOP, SWP_NOMOVE|SWP_NOSIZE) 修复
-//   这样正常情况下不触发 DWM 重绘，仅在 TranslucentTb/任务栏提升自己后才修复。
-//
-//  不在 WM_FOREGROUND_CHANGED 里动 Z 序（高频事件，会与 Explorer 竞争
-//  导致 DWM 把 layered window 标记为 inactive）。
-//  ---------------------------------------------------------------------
+//  见 GeometryManager::reposition 的说明。
+// ---------------------------------------------------------------------
 
 // ---------------------------------------------------------------------
 //  全屏检测（多显示器安全）
@@ -463,8 +554,6 @@ pub fn is_fullscreen_active(monitor_hwnd: HWND) -> bool {
         }
 
         // 2. 排除 explorer.exe 进程的所有窗口
-        //    Win+D 显示桌面时，过渡窗口可能是 explorer 的其他窗口（非 Progman/WorkerW），
-        //    但 rect 盖满屏幕会导致误判。通过进程名彻底排除。
         if is_explorer_process(fg) {
             return false;
         }

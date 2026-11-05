@@ -22,7 +22,7 @@ pub mod positioning;
 // ---- （尺寸/位置/窗口管理）----
 pub use geometry::{
     create_window_class, current_params, is_fullscreen_active, set_params, DpiScale, GeometryManager,
-    PositionMode, ScaledParams, TaskbarParams,
+    PagingMetrics, PositionMode, ScaledParams, TaskbarParams,
 };
 
 // ---- （风格选择/探测）----

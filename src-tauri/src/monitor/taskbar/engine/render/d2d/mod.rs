@@ -32,7 +32,7 @@ use crate::config::DisplayState;
 use crate::error::AppError;
 use crate::monitor::taskbar::engine::layout::Layout;
 use crate::monitor::taskbar::engine::scheduler::RenderReason;
-use crate::monitor::taskbar::engine::{Tile, TileContent};
+use crate::monitor::taskbar::engine::{Align, Tile, TileContent};
 
 use super::Renderer;
 
@@ -45,7 +45,7 @@ pub mod text;
 use cache::{CachedColors, CachedParams};
 use compositor::Compositor;
 use painter::{TilePainter, V1Painter, V2Painter, V3Painter};
-use scene::{build_scene, RenderContext};
+use scene::{arrow_rects, build_scene, RenderContext};
 use text::{TextCache, TextRenderer};
 
 // =====================================================================
@@ -257,6 +257,23 @@ impl Renderer for D2dRenderer {
                     TileContent::V1Text { .. } => V1Painter::paint(&ctx, &node.rect, tile),
                     TileContent::V2Text { .. } => V2Painter::paint(&ctx, &node.rect, tile),
                     TileContent::V3Custom { .. } => V3Painter::paint(&ctx, &node.rect, tile),
+                }
+            }
+
+            // 翻页箭头：仅 page_count > 1 时出现；首/末页置灰。
+            if layout.page_count > 1 {
+                let (left, right) = arrow_rects(layout, width, height);
+                if let Some(rect) = left {
+                    let color = if layout.page_index > 0 { ctx.colors.text } else { ctx.colors.label };
+                    ctx.draw_text("‹", &rect, color, Align::Center);
+                }
+                if let Some(rect) = right {
+                    let color = if layout.page_index + 1 < layout.page_count {
+                        ctx.colors.text
+                    } else {
+                        ctx.colors.label
+                    };
+                    ctx.draw_text("›", &rect, color, Align::Center);
                 }
             }
 

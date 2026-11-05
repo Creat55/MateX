@@ -14,3 +14,5 @@ pub const WM_TASKBAR_LOCATION_CHANGED: u32 = WM_USER + 7;
 // PostMessage 此消息唤醒 monitor 线程 consume dirty + render。
 // PostMessageW 天然合并多次 WAKE 为一次处理，实现"合并多次 dirty 为一次 render"。
 pub const WM_HOST_COMMAND_WAKE: u32 = WM_USER + 8;
+// 托盘「显示监控条」：恢复被右键菜单隐藏的监控条（会话级状态）。
+pub const WM_SHOW_MONITOR: u32 = WM_USER + 9;

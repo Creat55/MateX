@@ -29,9 +29,9 @@
 //         0 = 左对齐
 //         1 = 居中
 //
-//  Start 按钮预留：
-//  HWND 路径拿到的 MSTaskSwWClass.rect 不含 Start 按钮，但仍需预留 Start 宽度
-//  把窗口推到 Start 按钮左侧。UIA 路径已用 StartButton.right 精确定位，无需再减。
+//  关于 Start 按钮：
+//  可用区由 positioning::available_zone 用实际控件 rect 推导（Start/Search 右沿 +
+//  图标区边界），不再使用固定宽度预留。
 //  =====================================================================
 
 use std::cell::RefCell;
@@ -47,13 +47,6 @@ use windows::Win32::UI::Accessibility::{
     UIA_AutomationIdPropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-
-/// Start 按钮预留宽度（100% DPI 下的逻辑像素）。
-///
-/// 48px ≈ Win11 Start 按钮在 100% DPI 下的宽度（40px 图标 + 外边距）。
-/// 仅用于 HWND 路径（MSTaskSwWClass.rect 已是图标区，但仍需把窗口推到 Start 左侧）。
-/// UIA 路径用 StartButton.right 精确定位，不再减此值。
-pub const START_DEFAULT_WIDTH: i32 = 48;
 
 // =====================================================================
 //  居中判断：注册表优先，UIA 几何回退
@@ -199,9 +192,9 @@ fn find_icons_area_uia(taskbar_hwnd: HWND) -> Option<RECT> {
             let sb_rect = sb.CurrentBoundingRectangle().ok()?;
             sb_rect.right
         } else {
-            // 找不到 StartButton：用 TaskbarFrame.left + 估算的 Start 宽度（48px @ 100% DPI）
-            // 这是不太精确的兜底，但比直接用 TaskbarFrame.left 好
-            tf_rect.left + START_DEFAULT_WIDTH
+            // 找不到 StartButton：退回 TaskbarFrame.left（不做固定宽度估算，
+            // 该值仅用于「图标左侧空段」，不可用时 available_zone 会回退托盘侧）
+            tf_rect.left
         };
 
         Some(RECT {
@@ -219,7 +212,7 @@ fn find_icons_area_uia(taskbar_hwnd: HWND) -> Option<RECT> {
 ///   1. HWND 路径：FindWindowExW ReBarWindow32 → MSTaskSwWClass（微秒级，主路径）
 ///   2. UIA 路径：TaskbarFrame + StartButton（带 1s TTL 缓存，备选）
 ///
-/// 两条路径都失败返回 None，调用方回退到 near_tray_x。
+/// 两条路径都失败返回 None，调用方回退到托盘侧可用区。
 pub fn find_icons_area(taskbar_hwnd: HWND) -> Option<RECT> {
     // 1. HWND 路径（主路径，修改前已验证可用）
     if let Some(rect) = find_icons_area_hwnd(taskbar_hwnd) {

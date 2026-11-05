@@ -14,7 +14,15 @@
 //    win11::find_icons_area 内部先试 HWND（ReBarWindow32→MSTaskSwWClass），
 //    失败才试 UIA（TaskbarFrame + StartButton）。HWND 路径微秒级且稳定，
 //    UIA 路径作为 Win11 22H2+ 原生任务栏的兜底。
-//  Icons 模式下探测失败或结果不合理（x<0）都回退到托盘区左边。
+//
+//  可用区（AvailableZone）
+//  ----------------------
+//  窗口允许占据的水平区间，由任务栏实际控件边界推导，绝不压住图标/托盘/开始/搜索：
+//    - 托盘侧空段 [icons_rect.right + gap, TrayNotifyWnd.left - gap]
+//    - 图标左侧空段 [max(Start.right, Search.right) + gap, icons_rect.left - gap]
+//  任一段探测失败或宽度不足 → 返回 None，由 geometry 走「上次成功值」降级。
+//  ★ UIA 路径的 icons_rect.left 实际是 StartButton.right（语义错位），
+//    因此判断宽度必须用 icons_rect.right，不能用 left。
 //
 //  依赖关系：PositionMode / TaskbarParams / DPI 缓存定义在 geometry.rs，
 //  本模块只负责"探测 + 分发"逻辑。
@@ -27,15 +35,14 @@ use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::monitor::taskbar::geometry::{DpiScale, PositionMode, ScaledParams};
+use crate::monitor::taskbar::geometry::PositionMode;
 
-// 重新导出：win11 的 START_DEFAULT_WIDTH 供 geometry 用
-// invalidate_uia_cache 供 monitor 线程在任务栏位置变化时调用
-pub use win11::{invalidate_uia_cache, START_DEFAULT_WIDTH};
+// invalidate_uia_cache 供 monitor 线程在任务栏位置/系统设置变化时调用
+pub use win11::invalidate_uia_cache;
 
 /// 首次启动自动检测定位模式。
 ///
-/// 检测逻辑（与运行时 horizontal_x 无关，仅在配置缺失时运行一次）：
+/// 检测逻辑仅在配置缺失时运行一次：
 ///   1. 找到 Shell_TrayWnd
 ///   2. 优先 Win10 HWND 探测（找到 MSTaskSwWClass → Win10 风格）
 ///   3. Win10 找到 → 按 win10::is_centered 判断（兼容第三方居中工具）
@@ -72,62 +79,80 @@ pub fn detect_initial_position_mode() -> PositionMode {
 }
 
 // =====================================================================
-//  横向 x 分发
-//  =====================================================================
+//  可用区探测
+// =====================================================================
 
-/// 计算x轴起点坐标
-/// 横向 x 的选择，根据 position_mode 分发。  两种情况： 起点<--monitor宽度--icon    起点<--monitor宽度--tray
-///
-/// 两种模式：
-///   - Icons → 走图标区左边（探测失败或 x<0 回退到托盘区）
-///   - Tray  → 走托盘区左边
-///
-/// 探测顺序：win11::find_icons_area 内部 HWND 优先（ReBarWindow32→MSTaskSwWClass），
-/// 失败才试 UIA。win10::find_icons_area 作为额外兜底（与 win11 HWND 路径相同，
-/// 但语义上明确表示 Win10 经典任务栏）。
-///
-/// 参数 sp 已含 DPI 缩放，dpi 仅用于缩放 START_DEFAULT_WIDTH 常量。
-pub fn horizontal_x(sp: &ScaledParams, dpi: DpiScale, taskbar_hwnd: HWND, taskbar_rect: &RECT, window_width: i32) -> i32 {
-    let start_reserved = dpi.scale(START_DEFAULT_WIDTH);
+/// 窗口允许占据的水平区间（任务栏坐标系）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AvailableZone {
+    pub left: i32,
+    pub right: i32,
+}
 
-    match sp.position_mode {
-        PositionMode::Icons => {
-            // win11::find_icons_area 内部 HWND 优先 → UIA 备选
-            let icons_rect = win11::find_icons_area(taskbar_hwnd)
-                .or_else(|| win10::find_icons_area(taskbar_hwnd));
-            if let Some(icons_rect) = icons_rect {
-                let x = icons_rect.left - window_width - sp.tray_gap - start_reserved;
-                if x >= 0 {
-                    return x;
-                }
-            }
-            // 探测失败或 x<0，回退到托盘区
-            near_tray_x(sp, taskbar_hwnd, taskbar_rect, window_width)
-        }
-        PositionMode::Tray => near_tray_x(sp, taskbar_hwnd, taskbar_rect, window_width),
+impl AvailableZone {
+    pub fn width(&self) -> i32 {
+        (self.right - self.left).max(0)
     }
 }
 
-// =====================================================================
-//  托盘区定位（Win10 / Win11 通用）
-//  =====================================================================
-
-/// 选择：贴近系统托盘（任务栏右下角时钟、网络、音量等所在的 TrayNotifyWnd）。
-/// 找不到时退化到"任务栏右端 - 一个固定偏移"。
+/// 按定位模式返回可用区。gap 已按 DPI 缩放（窗口与邻接控件的间距）。
 ///
-/// sp 中 tray_gap / tray_fallback_offset 已含 DPI 缩放，无需再算。
-pub fn near_tray_x(sp: &ScaledParams, taskbar_hwnd: HWND, taskbar_rect: &RECT, window_width: i32) -> i32 {
-    let _ = taskbar_hwnd; // 不再需要 hwnd 算 DPI，保留参数兼容调用方签名
-
-    if let Some(tray) = find_tray() {
-        // x坐标 = 托盘的x坐标 - 向左移动窗口宽度 - 再向左移动gap
-        tray.left - window_width - sp.tray_gap
-    } else {
-        // 找不到托盘时，盲定右端200（default 200px）
-        // 即x坐标 = 任务栏总长 - 向左移动窗口宽度 - 再向左移动200
-        taskbar_rect.right - window_width - sp.tray_fallback_offset
+/// - Tray：托盘侧空段，右界是 TrayNotifyWnd.left，不是任务栏右沿。
+/// - Icons：图标左侧空段；该段不存在时（例如 Win11 居中，Start 紧贴图标）
+///   回退到托盘侧空段。
+pub fn available_zone(mode: PositionMode, taskbar_hwnd: HWND, gap: i32) -> Option<AvailableZone> {
+    match mode {
+        PositionMode::Icons => icons_left_zone(taskbar_hwnd, gap).or_else(|| tray_side_zone(taskbar_hwnd, gap)),
+        PositionMode::Tray => tray_side_zone(taskbar_hwnd, gap),
     }
-    .max(0)
+}
+
+/// 托盘侧空段：[图标区右沿 + gap, 托盘左沿 - gap]。
+fn tray_side_zone(taskbar_hwnd: HWND, gap: i32) -> Option<AvailableZone> {
+    let tray = find_tray()?;
+    let icons_rect = win11::find_icons_area(taskbar_hwnd).or_else(|| win10::find_icons_area(taskbar_hwnd))?;
+    let left = icons_rect.right + gap;
+    let right = tray.left - gap;
+    if right > left {
+        Some(AvailableZone { left, right })
+    } else {
+        None
+    }
+}
+
+/// 图标左侧空段：[max(Start.right, Search.right) + gap, 图标区左沿 - gap]。
+///
+/// Win11 UIA 路径的 icons_rect.left 实际是 StartButton.right，
+/// 该路径下本段天然为空 → 返回 None，由调用方回退托盘侧。
+fn icons_left_zone(taskbar_hwnd: HWND, gap: i32) -> Option<AvailableZone> {
+    let icons_rect = win11::find_icons_area(taskbar_hwnd).or_else(|| win10::find_icons_area(taskbar_hwnd))?;
+    let buttons_right = find_taskbar_buttons_right(taskbar_hwnd)?;
+    let left = buttons_right + gap;
+    let right = icons_rect.left - gap;
+    if right > left {
+        Some(AvailableZone { left, right })
+    } else {
+        None
+    }
+}
+
+/// 探测任务栏上「开始 / 搜索」按钮的最右边界（屏幕坐标）。
+///
+/// Win10 / 第三方任务栏是独立 HWND：class = "Start" / "Search"。
+/// 找不到任何一个返回 None（调用方视为该空段不存在，避免盲目压按钮）。
+fn find_taskbar_buttons_right(taskbar_hwnd: HWND) -> Option<i32> {
+    let mut right = None;
+    for class_name in ["Start", "Search"] {
+        if let Some(hwnd) = find_child_recursive(taskbar_hwnd, class_name) {
+            let mut rect = RECT::default();
+            unsafe {
+                if GetWindowRect(hwnd, &mut rect).is_ok() {
+                    right = Some(right.map_or(rect.right, |r: i32| r.max(rect.right)));
+                }
+            }
+        }
+    }
+    right
 }
 
 /// 找到系统托盘（TrayNotifyWnd）的屏幕坐标。

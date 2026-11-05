@@ -33,6 +33,20 @@ pub struct Scene {
     pub nodes: Vec<SceneNode>,
 }
 
+/// 翻页箭头槽的像素 rect（左、右）。仅 page_count > 1 时存在。
+///
+/// 与 build_scene 使用同一份 Layout.gutter，保证渲染与命中测试位置一致。
+pub fn arrow_rects(layout: &Layout, width: i32, height: i32) -> (Option<PixelRect>, Option<PixelRect>) {
+    if layout.page_count <= 1 || layout.gutter <= 0 {
+        return (None, None);
+    }
+    let g = layout.gutter;
+    (
+        Some(PixelRect { x: 0, y: 0, w: g, h: height }),
+        Some(PixelRect { x: width - g, y: 0, w: g, h: height }),
+    )
+}
+
 /// 由 tiles + layout + 排版参数构造 Scene。
 /// 纯函数，不依赖 D2D 资源。
 ///

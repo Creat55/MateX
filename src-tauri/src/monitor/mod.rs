@@ -69,6 +69,139 @@ struct AppState {
     app: AppHandle,
     /// PluginManager 引用：LayoutChanged 时重新 fetch cells 用。
     plugins: Arc<plugin_manager::PluginManager>,
+    /// 当前页索引（0-based）。翻页只改这里并 render_only，不重新定位。
+    page_index: usize,
+    /// 上次排版得到的总页数（用于翻页前的边界判断）。
+    last_page_count: usize,
+    /// 上次排版使用的分页参数（含可用区/单元格尺寸）。render_only 直接复用，
+    /// 避免在鼠标/内容刷新路径上重复探测任务栏（UIA 成本高）。
+    last_paging: Option<taskbar::engine::layout::PagingParams>,
+    /// 用户是否要求显示监控条（会话级，不写配置）。托盘菜单可恢复。
+    monitor_visible: bool,
+    /// 当前页是否有内容。WM_NCHITTEST 据此决定是否接收鼠标；无内容必须透明。
+    has_content: bool,
+    /// 滚轮翻页节流累加器（每 120 delta 翻一页）。
+    wheel_accum: i32,
+}
+
+// 原生右键菜单命令 ID。
+const MENU_SETTINGS: usize = 1;
+const MENU_TOGGLE_BAR: usize = 2;
+const MENU_QUIT: usize = 3;
+
+/// 当前是否允许接收鼠标：用户可见 + 有内容 + 窗口可见。
+unsafe fn mouse_hittable(state: &AppState, hwnd: HWND) -> bool {
+    state.monitor_visible && state.has_content && IsWindowVisible(hwnd).as_bool()
+}
+
+/// 客户坐标是否落在窗口内。
+unsafe fn point_in_client(hwnd: HWND, x: i32, y: i32) -> bool {
+    let mut rc = RECT::default();
+    if GetClientRect(hwnd, &mut rc).is_err() {
+        return false;
+    }
+    x >= 0 && y >= 0 && x < rc.right && y < rc.bottom
+}
+
+/// WM_NCHITTEST 的 lParam 是屏幕坐标：先 ScreenToClient 再判断。
+unsafe fn screen_hit(state: &AppState, hwnd: HWND, lparam: LPARAM) -> bool {
+    if !mouse_hittable(state, hwnd) {
+        return false;
+    }
+    let mut pt = POINT { x: (lparam.0 as i16) as i32, y: ((lparam.0 >> 16) as i16) as i32 };
+    if !ScreenToClient(hwnd, &mut pt).as_bool() {
+        return false;
+    }
+    point_in_client(hwnd, pt.x, pt.y)
+}
+
+/// 鼠标按键消息的 lParam 是客户坐标，直接判断。
+unsafe fn client_hit(state: &AppState, hwnd: HWND, lparam: LPARAM) -> bool {
+    if !mouse_hittable(state, hwnd) {
+        return false;
+    }
+    point_in_client(hwnd, (lparam.0 as i16) as i32, ((lparam.0 >> 16) as i16) as i32)
+}
+
+/// 翻一页（delta = -1 上一页 / +1 下一页），夹紧后 render_only。
+unsafe fn change_page(state: &mut AppState, hwnd: HWND, delta: isize) {
+    let max_page = state.last_page_count.saturating_sub(1);
+    let target = (state.page_index as isize + delta).clamp(0, max_page as isize) as usize;
+    if target == state.page_index {
+        return;
+    }
+    state.page_index = target;
+    let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
+    // 翻页只改内容，宽度不变 → 不 reposition。
+    render_only(state, hwnd, &cells, RenderReason::LayoutChanged);
+}
+
+/// 弹出原生右键菜单。
+///
+/// - 每次现建现毁，语言/主题即时生效。
+/// - 前台握手：SetForegroundWindow → TrackPopupMenuEx → PostMessage(WM_NULL)。
+///   NOACTIVATE 下 SetForegroundWindow 可能失败，回退为临时清除 NOACTIVATE，
+///   菜单关闭后恢复原扩展样式（不改变窗口行为）。
+unsafe fn show_context_menu(hwnd: HWND, state: &mut AppState) {
+    use windows::core::HSTRING;
+
+    let menu = match CreatePopupMenu() {
+        Ok(m) => m,
+        Err(_) => return,
+    };
+
+    let show_label = if state.monitor_visible {
+        crate::t!("tray.hide_monitor")
+    } else {
+        crate::t!("tray.show_monitor")
+    };
+    let settings = HSTRING::from(crate::t!("tray.open_settings"));
+    let toggle = HSTRING::from(show_label);
+    let quit = HSTRING::from(crate::t!("tray.quit"));
+
+    let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, &settings);
+    let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_BAR, &toggle);
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, &quit);
+
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+
+    // 前台握手（否则点击菜单外部无法关闭菜单）。
+    let mut restore_exstyle = None;
+    if !SetForegroundWindow(hwnd).as_bool() {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_NOACTIVATE.0 as isize));
+        let _ = SetForegroundWindow(hwnd);
+        restore_exstyle = Some(ex);
+    }
+
+    let cmd = TrackPopupMenuEx(
+        menu,
+        (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN).0,
+        pt.x,
+        pt.y,
+        hwnd,
+        None,
+    )
+    .0 as usize;
+
+    if let Some(ex) = restore_exstyle {
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+    }
+    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+    let _ = DestroyMenu(menu);
+
+    match cmd {
+        MENU_SETTINGS => crate::tray::show_main_window(&state.app),
+        MENU_TOGGLE_BAR => {
+            // 点击时窗口一定可见，因此此处置为隐藏；恢复入口在托盘菜单。
+            state.monitor_visible = false;
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        MENU_QUIT => state.app.exit(0),
+        _ => {}
+    }
 }
 
 unsafe fn get_state(hwnd: HWND) -> &'static mut AppState {
@@ -84,28 +217,106 @@ unsafe fn get_state(hwnd: HWND) -> &'static mut AppState {
 /// 否则 present() 中 UpdateLayeredWindow(psize=旧DIB尺寸) 会把窗口尺寸改回去。
 /// 分层窗口的 SetWindowPos 不发送 WM_SIZE，不能依赖 WM_SIZE 触发 resize。
 unsafe fn reposition_and_render(state: &mut AppState, hwnd: HWND, cells: &[Tile], reason: RenderReason) {
-    let paging = taskbar::engine::layout::PagingParams::unbounded();
-    let layout = taskbar::engine::layout::layout(cells, &paging);
-    if let Some((w, h)) = state.geometry.reposition(hwnd, layout.page_cols) {
-        let _ = state.renderer.resize(w, h);
-    }
-    // 分层窗口位置必须通过 UpdateLayeredWindow 的 pptDst 显式设置，
-    // SetWindowPos 更新的位置不会反映到 ULW（DWM 用上次 ULW 的位置渲染）。
-    // 因此 render 前把 last_position 同步给 Compositor。
-    if let Some((x, y)) = state.geometry.last_position() {
-        state.renderer.set_position(x, y);
-    }
-    let _ = state.renderer.render(cells, &layout, reason);
+    plan_and_render(state, hwnd, cells, reason, true);
 }
 
 /// 仅渲染（不 reposition）。用于数据内容变化但结构未变的场景。
-/// Layout 由缓存提供（结构指纹匹配时零计算）。
-unsafe fn render_only(state: &mut AppState, cells: &[Tile], reason: RenderReason) {
-    let paging = taskbar::engine::layout::PagingParams::unbounded();
-    let layout = taskbar::engine::layout::layout(cells, &paging);
-    // 即使不 reposition，也要把上次位置同步给 Compositor：
-    // 窗口可能被其他路径（如 SetWindowPos 修复 Z 序）移动过，
-    // 而 ULW 的 pptDst 是位置的唯一权威来源。
+unsafe fn render_only(state: &mut AppState, hwnd: HWND, cells: &[Tile], reason: RenderReason) {
+    plan_and_render(state, hwnd, cells, reason, false);
+}
+
+/// 排版 + 定位 + 渲染的唯一入口。
+///
+/// 宽度与内容同源：一次 layout() 同时给出 window_width 和当前页内容，
+/// 不存在「宽度按旧页、内容按新页」的错位帧。
+///
+/// reposition_requested = false 时复用 last_paging（不探测任务栏），
+/// 但若发现宽度/列数相对上次定位发生变化，自动升级为 reposition。
+unsafe fn plan_and_render(
+    state: &mut AppState,
+    hwnd: HWND,
+    cells: &[Tile],
+    reason: RenderReason,
+    reposition_requested: bool,
+) {
+    use taskbar::engine::layout::{layout, PagingParams};
+
+    // 用户隐藏监控条：后续定时器/内容刷新都不得把它重新显示出来。
+    if !state.monitor_visible {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        return;
+    }
+
+    let mut metrics =
+        if reposition_requested || state.last_paging.is_none() { state.geometry.paging_metrics(Some(hwnd)) } else { None };
+
+    let params = match &metrics {
+        Some(m) => PagingParams {
+            avail: m.avail(),
+            cell_w: m.cell_w,
+            gap: m.cell_gap,
+            gutter: m.gutter,
+            page_index: state.page_index,
+        },
+        None => match state.last_paging {
+            Some(p) => PagingParams { page_index: state.page_index, ..p },
+            None => PagingParams::unbounded(),
+        },
+    };
+
+    let layout = layout(cells, &params);
+    state.page_index = layout.page_index;
+    state.last_page_count = layout.page_count;
+    state.has_content = layout.page_cols > 0 && layout.window_width > 0;
+
+    // 结构/宽度变化但本次未要求重定位 → 升级为 reposition。
+    let need_reposition = reposition_requested
+        || state.geometry.last_column_count() != Some(layout.page_cols)
+        || state.geometry.last_window_width() != Some(layout.window_width);
+
+    if need_reposition && metrics.is_none() {
+        metrics = state.geometry.paging_metrics(Some(hwnd));
+    }
+
+    if need_reposition {
+        match &metrics {
+            Some(m) => {
+                if let Some((w, h)) = state.geometry.reposition(hwnd, m, layout.window_width, layout.page_cols) {
+                    let _ = state.renderer.resize(w, h);
+                }
+            }
+            None => {
+                // 无法确定安全可用区 → 隐藏并清缓存，下一轮重新探测。
+                // 同时清 has_content，避免前台全屏退出时把隐形窗口显示出来。
+                state.has_content = false;
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                state.geometry.invalidate_cache();
+            }
+        }
+    }
+
+    if let Some(m) = &metrics {
+        state.last_paging = Some(PagingParams {
+            avail: m.avail(),
+            cell_w: m.cell_w,
+            gap: m.cell_gap,
+            gutter: m.gutter,
+            page_index: layout.page_index,
+        });
+    } else if let Some(p) = state.last_paging.as_mut() {
+        p.page_index = layout.page_index;
+    }
+
+    // 安全阀：无内容（宽度 0）不渲染，避免隐形窗口吞点击。
+    // 没有可用区信息（也从未成功过）时同样不渲染。
+    let paging_known = metrics.is_some() || state.last_paging.is_some();
+    if layout.window_width <= 0 || !paging_known {
+        return;
+    }
+
+    // 分层窗口位置必须通过 UpdateLayeredWindow 的 pptDst 显式设置，
+    // SetWindowPos 更新的位置不会反映到 ULW（DWM 用上次 ULW 的位置渲染）。
+    // 因此 render 前把 last_position 同步给 Compositor。
     if let Some((x, y)) = state.geometry.last_position() {
         state.renderer.set_position(x, y);
     }
@@ -181,21 +392,18 @@ pub fn init_taskbar_monitor(app: &AppHandle, pm: Arc<plugin_manager::PluginManag
             window_x_offset: display_state.window_x_offset,
             window_y_offset: display_state.window_y_offset,
             tray_gap: 0,
-            tray_fallback_offset: 200,
             cell_width: display_state.cell_width as i32,
             cell_gap_x: display_state.cell_gap_x as i32,
             position_mode: taskbar::PositionMode::from_str(&display_state.position_mode),
         });
 
-        // 算初始列数：构造占位 cells 走 count_columns 贪心排版，与运行时一致。
-        // v3 插件初始不可见（fetch 返回 false），不计入；首个 collect 周期后由
-        // count_columns 精确校正（v3 激活时 WM_V3_LAYOUT_CHANGED 会触发 reposition）。
-        let initial_column_count = {
+        // 构造初始占位 cells（v3 插件初始不可见，跳过）。
+        // 首帧必须先按可用区容量排版再 CreateWindowExW，避免先创建超宽窗口再缩回。
+        let initial_cells = {
             let metric_state = app.state::<Mutex<MetricEnabledState>>();
             let guard = metric_state.lock().unwrap();
             let mut cells: Vec<Tile> = Vec::new();
             for plugin in pm.all_plugins() {
-                // v3 初始不可见，跳过
                 if plugin.info().abi_version >= 3 {
                     continue;
                 }
@@ -211,20 +419,34 @@ pub fn init_taskbar_monitor(app: &AppHandle, pm: Arc<plugin_manager::PluginManag
                     }
                 }
             }
-            taskbar::engine::layout::layout(&cells, &taskbar::engine::layout::PagingParams::unbounded()).page_cols
+            cells
         };
 
         let _atom = taskbar::create_window_class(hinstance);
 
-        // 创建 GeometryManager 实例，算初始位置（DPI + 任务栏探测 + fallback）
+        // 创建 GeometryManager 实例，探测可用区后算初始窗口宽度/位置。
         let mut geometry = taskbar::GeometryManager::new(taskbar::current_params());
-        let (init_x, init_y, init_w, init_h) = geometry.initial_rect(initial_column_count);
+        let initial_metrics = geometry.paging_metrics(None);
+        let initial_paging = match &initial_metrics {
+            Some(m) => taskbar::engine::layout::PagingParams {
+                avail: m.avail(),
+                cell_w: m.cell_w,
+                gap: m.cell_gap,
+                gutter: m.gutter,
+                page_index: 0,
+            },
+            None => taskbar::engine::layout::PagingParams::unbounded(),
+        };
+        let initial_layout = taskbar::engine::layout::layout(&initial_cells, &initial_paging);
+        let (init_x, init_y, init_w, init_h) =
+            geometry.initial_rect(initial_metrics.as_ref(), initial_layout.window_width, initial_layout.page_cols);
 
         // 创建分层弹出窗口：
         //   WS_EX_LAYERED    : per-pixel alpha 分层窗口（UpdateLayeredWindow 上屏）
         //   WS_EX_TOOLWINDOW : 不在任务栏/Alt+Tab 显示
-        //   WS_EX_TRANSPARENT: 鼠标穿透，不干扰任务栏交互
         //   WS_EX_TOPMOST    : 与系统任务栏同层（任务栏本身是 TOPMOST），Z 序由 SetWindowPos 稳定控制
+        //   （已移除 WS_EX_TRANSPARENT：改为 WM_NCHITTEST 精确命中；
+        //     无内容时必须返回 HTTRANSPARENT，否则隐形窗口会吞掉任务栏点击）
         //   WS_EX_NOACTIVATE : ★ 不参与激活流程。窗口永不抢焦点，Windows 不会在 Tauri 主窗口
         //                      隐藏/关闭时尝试激活 monitor。缺这个标志会导致：
         //                      - Tauri 关闭后进程只剩 monitor popup，Windows 重排 activation/z-order
@@ -233,7 +455,7 @@ pub fn init_taskbar_monitor(app: &AppHandle, pm: Arc<plugin_manager::PluginManag
         //                      配合 ShowWindow(SW_SHOWNOACTIVATE) + SetWindowPos(SWP_NOACTIVATE) 三重保证。
         //   hWndParent = NULL：无 owner，避免干扰系统任务栏 Z 序稳定性。
         let hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             w!("TaskbarMonitorClass"),
             w!("TaskbarMonitor"),
             WS_POPUP,
@@ -271,6 +493,18 @@ pub fn init_taskbar_monitor(app: &AppHandle, pm: Arc<plugin_manager::PluginManag
             last_fullscreen: AtomicBool::new(false),
             app: app.clone(),
             plugins: pm.clone(),
+            page_index: initial_layout.page_index,
+            last_page_count: initial_layout.page_count,
+            last_paging: initial_metrics.as_ref().map(|m| taskbar::engine::layout::PagingParams {
+                avail: m.avail(),
+                cell_w: m.cell_w,
+                gap: m.cell_gap,
+                gutter: m.gutter,
+                page_index: initial_layout.page_index,
+            }),
+            monitor_visible: true,
+            has_content: initial_layout.page_cols > 0,
+            wheel_accum: 0,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(app_state) as isize); //把 AppState放进WndProc
 
@@ -412,6 +646,80 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     match msg {
+        // ---- 鼠标激活 ----
+        // 返回 MA_NOACTIVATE：不抢焦点、不进入激活流程，但保留鼠标消息。
+        // 不用 MA_NOACTIVATEANDEAT——吃掉消息会导致右键菜单弹不出来。
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        // ---- 命中测试 ----
+        // 只有「当前页有内容 + 有安全可用区 + 窗口可见」才接收鼠标；
+        // 否则 HTTRANSPARENT，点击穿透到任务栏（无内容时绝不能吞掉任务栏点击）。
+        // 本路径只读缓存状态，不做 UIA / FindWindowExW，保证鼠标移动无卡顿。
+        WM_NCHITTEST => {
+            let state = get_state(hwnd);
+            if screen_hit(state, hwnd, lparam) {
+                LRESULT(HTCLIENT as isize)
+            } else {
+                LRESULT(HTTRANSPARENT as isize)
+            }
+        }
+        // ---- 左键 ----
+        // 普通区域只接收不动作（client 坐标复核一次）；仅箭头槽触发翻页。
+        WM_LBUTTONUP => {
+            let state = get_state(hwnd);
+            if !client_hit(state, hwnd, lparam) {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            if state.last_page_count > 1 {
+                let gutter = state.last_paging.map(|p| p.gutter).unwrap_or(0);
+                if gutter > 0 {
+                    let pt = POINT { x: (lparam.0 as i16) as i32, y: ((lparam.0 >> 16) as i16) as i32 };
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut rc);
+                    if pt.x < gutter {
+                        change_page(state, hwnd, -1);
+                    } else if pt.x >= rc.right - gutter {
+                        change_page(state, hwnd, 1);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        // ---- 右键：原生菜单 ----
+        WM_RBUTTONUP => {
+            let state = get_state(hwnd);
+            if !client_hit(state, hwnd, lparam) {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            show_context_menu(hwnd, state);
+            LRESULT(0)
+        }
+        // ---- 滚轮翻页：一格一页（120 delta 节流）----
+        WM_MOUSEWHEEL => {
+            let state = get_state(hwnd);
+            if !state.monitor_visible || !state.has_content || state.last_page_count <= 1 {
+                state.wheel_accum = 0;
+                return LRESULT(0);
+            }
+            let delta = ((wparam.0 >> 16) as i16) as i32;
+            state.wheel_accum += delta;
+            while state.wheel_accum >= 120 {
+                state.wheel_accum -= 120;
+                change_page(state, hwnd, -1); // 上滚 → 上一页
+            }
+            while state.wheel_accum <= -120 {
+                state.wheel_accum += 120;
+                change_page(state, hwnd, 1); // 下滚 → 下一页
+            }
+            LRESULT(0)
+        }
+        // ---- 托盘「显示监控条」----
+        WM_SHOW_MONITOR => {
+            let state = get_state(hwnd);
+            state.monitor_visible = true;
+            let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
+            reposition_and_render(state, hwnd, &cells, RenderReason::LayoutChanged);
+            LRESULT(0)
+        }
         // ---- 前台窗口变化钩子发来的通知 ----
         // 做两件事：
         //   1. 快速全屏检测 + ShowWindow
@@ -436,7 +744,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                 if now_fs {
                     // 进入全屏：隐藏窗口
                     let _ = ShowWindow(hwnd, SW_HIDE);
-                } else {
+                } else if state.monitor_visible && state.has_content {
                     // 退出全屏：恢复显示（位置由下次 reposition timer 校正）
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 }
@@ -444,7 +752,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
 
             // Z 序修复：仅在非全屏 + Z 序被破坏时才调 SetWindowPos。
             // 这样任务栏提升后，monitor 会在同一消息处理中立即恢复，延迟极小。
-            if !now_fs {
+            if !now_fs && state.monitor_visible {
                 let need_z_fix = unsafe {
                     let prev = GetWindow(hwnd, GW_HWNDPREV);
                     prev.0 != 0
@@ -493,7 +801,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                 // 动画定时器：强制重绘（不检查指纹），让天气滚动等基于时间的动画流畅
                 let state = get_state(hwnd);
                 let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
-                render_only(state, &cells, RenderReason::Timer);
+                render_only(state, hwnd, &cells, RenderReason::Timer);
             } else if wparam.0 == WM_REPOSITION_TIMER {
                 // 从 monitor_data 算当前 metric 数量，让宽度随启用的 metric 动态变化
                 let state = get_state(hwnd);
@@ -512,8 +820,9 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         // ---- 系统显示参数变化（分辨率/多显示器）----
         WM_DISPLAYCHANGE => {
             let state = get_state(hwnd);
-            // 分辨率变化：清缓存强制重新探测位置
+            // 分辨率变化：清几何 + UIA/容量缓存，强制重新探测
             state.geometry.invalidate_cache();
+            taskbar::invalidate_uia_cache();
             let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
             reposition_and_render(state, hwnd, &cells, RenderReason::LayoutChanged);
             LRESULT(0)
@@ -525,6 +834,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         WM_DPICHANGED => {
             let state = get_state(hwnd);
             state.geometry.invalidate_cache();
+            taskbar::invalidate_uia_cache();
             // 应用系统建议的 rect（DefWindowProc 对分层窗口也建议这样做）
             if lparam.0 != 0 {
                 let suggested = unsafe { &*(lparam.0 as *const RECT) };
@@ -548,8 +858,10 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         // Shell 也用它通知任务栏自动隐藏，我们同步跟随。
         WM_WININICHANGE => {
             let _ = DefWindowProcW(hwnd, msg, wparam, lparam);
-            // 设置变化可能影响任务栏可见性，立即重新定位（含显隐判断）
+            // 设置变化可能影响任务栏布局/可用区，清几何 + UIA 缓存后重新探测
             let state = get_state(hwnd);
+            state.geometry.invalidate_cache();
+            taskbar::invalidate_uia_cache();
             let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
             reposition_and_render(state, hwnd, &cells, RenderReason::LayoutChanged);
             LRESULT(0)
@@ -565,7 +877,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             if w > 0 && h > 0 {
                 let _ = state.renderer.resize(w, h);
                 let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
-                render_only(state, &cells, RenderReason::LayoutChanged);
+                render_only(state, hwnd, &cells, RenderReason::LayoutChanged);
             }
             LRESULT(0)
         }
@@ -575,7 +887,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut ps);
             let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
-            render_only(state, &cells, RenderReason::Timer);
+            render_only(state, hwnd, &cells, RenderReason::Timer);
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -618,13 +930,8 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                         // 防御性检查：如果列数变了（插件可能误调 request_redraw
                         // 而非 request_layout_change），升级为 reposition。
                         // layout() 带结构指纹缓存，这里调用零计算。
-                        let paging = taskbar::engine::layout::PagingParams::unbounded();
-                        let layout = taskbar::engine::layout::layout(&cells, &paging);
-                        if state.geometry.last_column_count() != Some(layout.page_cols) {
-                            reposition_and_render(state, hwnd, &cells, reason);
-                        } else {
-                            render_only(state, &cells, reason);
-                        }
+                        // plan_and_render 内部会检测宽度/列数变化并自动升级为 reposition。
+                        render_only(state, hwnd, &cells, reason);
                     }
                 }
             }
@@ -648,9 +955,6 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
-        // 鼠标命中测试：返回 HTTRANSPARENT 告诉 Windows "鼠标没点中我，穿透到底下"。
-        // 双保险：即使 WS_EX_TRANSPARENT 在某些场景未生效，这里也能保证不触发光标 Loading。
-        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
@@ -689,6 +993,16 @@ fn data_fingerprint(cells: &[Tile]) -> (usize, u64, u64, u64) {
     }
     let text_hash = hasher.finish();
     (len, text_hash, level_sum, last_val_bits)
+}
+
+/// 托盘「显示监控条」：向 monitor 窗口投递恢复消息（线程安全、无阻塞）。
+pub fn request_show_monitor() {
+    let monitor_hwnd = HWND(MONITOR_HWND.load(Ordering::Relaxed));
+    if monitor_hwnd.0 != 0 {
+        unsafe {
+            let _ = PostMessageW(monitor_hwnd, WM_SHOW_MONITOR, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 /// WinEvent 钩子回调：前台窗口变化时被系统调用。
