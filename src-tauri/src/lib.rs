@@ -15,7 +15,8 @@ use tauri_plugin_dialog::DialogExt;
 use tray::create_tray;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::core::HSTRING;
+use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK, PostMessageW};
 
 use crate::config::{load_settings, save_settings_to_disk, DisplayState, MetricEnabledState, PluginConfigs};
 use crate::error::AppError;
@@ -369,7 +370,7 @@ fn get_locale_options() -> std::collections::HashMap<String, serde_json::Value> 
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let result = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init()) // ⚠️必须先注册 dialog 插件，这样可以第一时间弹出错误提示，以免漏下
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(
@@ -511,6 +512,24 @@ pub fn run() {
             get_i18n_translations,
             get_locale_options
         ])
-        .run(tauri::generate_context!())
-        .unwrap();
+        .run(tauri::generate_context!());
+
+    // 启动失败不要直接 panic：记录原因（stderr + exe 同目录 crash.log，release 无控制台时
+    // 也能事后排查），并弹系统原生对话框告知用户，最后以非零码退出。
+    // 此时 Tauri 尚未进入事件循环，dialog 插件不可用，因此直接用 Win32 MessageBoxW。
+    if let Err(e) = result {
+        let msg = format!("应用启动失败: {e}");
+        eprintln!("[app] {}", msg);
+        if let Ok(mut path) = std::env::current_exe() {
+            path.pop();
+            path.push("crash.log");
+            let _ = std::fs::write(path, &msg);
+        }
+        unsafe {
+            let title = HSTRING::from(t!("dialog.fatal_title"));
+            let text = HSTRING::from(msg);
+            MessageBoxW(None, &text, &title, MB_OK | MB_ICONERROR);
+        }
+        std::process::exit(1);
+    }
 }
