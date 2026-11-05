@@ -35,6 +35,9 @@ dist-ssr/
 /src-tauri/resources/*.dylib
 /src-tauri/resources/lang/
 
+# .NET 构建输出（librehw_plugin 等工具的中间产物目录）
+/bin/
+
 # 可执行文件与动态库
 *.exe
 *.msi
