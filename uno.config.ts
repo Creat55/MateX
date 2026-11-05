@@ -7,6 +7,12 @@ export default defineConfig({
     presetIcons({
       scale: 1.2,
       warn: true,
+      // 显式声明图标集合：在 VS Code 集成终端里构建时 VSCODE_CWD 会让
+      // presetIcons 跳过本地 node loader，转而走网络加载并失败。
+      // 直接绑定已安装的 @iconify-json/ion，构建不再依赖运行环境。
+      collections: {
+        ion: () => import('@iconify-json/ion').then(m => m.icons),
+      },
     }),
   ],
   transformers: [
@@ -40,7 +46,6 @@ export default defineConfig({
     'i-ion-color-palette-outline',
     'i-ion-information-circle-outline',
     'i-ion-options-outline',
-    'i-ion-checkmark-outline',
     'i-ion-folder-open-outline',
   ],
 })
