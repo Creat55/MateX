@@ -19,3 +19,6 @@
 [submodule "email_monitor_plugin"]
 	path = email_monitor_plugin
 	url = https://github.com/Creat55/matex-plugin-email-monitor.git
+[submodule "weather_plugin"]
+	path = weather_plugin
+	url = https://github.com/Creat55/matex-plugin-weather.git
