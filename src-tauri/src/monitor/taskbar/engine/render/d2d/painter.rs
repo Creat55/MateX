@@ -78,7 +78,12 @@ impl TilePainter for V3Painter {
         let TileContent::V3Custom { render_fn, plugin_id } = &tile.content else { return };
 
         use monitor_plugin_abi::v3::HostTarget;
-        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        // 已判定失败的插件不再调用：宿主侧失败隔离（停止调用 + 上报），
+        // 避免对同一故障插件反复执行自绘。
+        if crate::monitor::plugin_manager::is_plugin_failed(plugin_id) {
+            return;
+        }
 
         // 退化 rect（宽/高 <= 0）会让 D2D 裁剪矩形无效；此时不压栈也不绘制，
         // 保证 Push/Pop 严格配对。
@@ -104,20 +109,12 @@ impl TilePainter for V3Painter {
         // PushAxisAlignedClip 裁剪：插件画的内容不会越出 tile 外框
         unsafe { ctx.target.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_ALIASED); }
 
-        // ⚠️ 这里的 catch_unwind 包住的是一次穿过 `extern "C"` 函数指针（render_fn）的调用。
-        // Rust ≥1.81 起 panic 不允许跨越 `extern "C"` 边界：插件内部 panic 会在边界处
-        // 直接 abort 整个进程，catch_unwind 根本拦不住，只能捕获宿主闭包自身的 panic。
-        // 因此它并不提供真正的插件隔离，反而带来 Twice-Unwind 的认知/编码成本。
-        // 真正的隔离需要插件侧自行兜住 panic + 宿主在失败后卸载插件，另行排期；
-        // 本次仅澄清注释语义，不改变运行时行为。
-        let pid_log = plugin_id.clone();
-        let panicked = catch_unwind(AssertUnwindSafe(|| {
-            unsafe { (render_fn)(target_handle, rect_arr.as_ptr(), ctx.dpi_scale); }
-        }))
-        .is_err();
-        if panicked {
-            eprintln!("[v3] plugin {} render panicked", pid_log);
-        }
+        // 直接调用，不做 catch_unwind：Rust ≥1.81 起 panic 不允许跨越 `extern "C"` 边界，
+        // 插件内部 panic 会在边界处直接 abort 整个进程，宿主侧的 catch_unwind 无法拦截。
+        // 真正的 panic 兜底必须由插件在自己的最外层 `extern "C"` 函数内完成；
+        // 宿主侧只负责失败隔离：观测到失败后停止调用该插件（见 PluginHandle::is_failed
+        // 与上面的 is_plugin_failed 检查），并把它从 tile 布局中移除。
+        unsafe { (render_fn)(target_handle, rect_arr.as_ptr(), ctx.dpi_scale); }
 
         unsafe { ctx.target.PopAxisAlignedClip(); }
     }

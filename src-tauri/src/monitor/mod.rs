@@ -924,11 +924,21 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                 match reason {
                     RenderReason::LayoutChanged => {
                         // 布局结构变化（tile 增删 / grid 变化 / metric 开关切换）：
-                        // 重新 fetch tiles → 更新 monitor_data → reposition + render
-                        let cells = state.plugins.fetch_tiles();
-                        let fp = data_fingerprint(&cells);
-                        { *state.monitor_data.lock().unwrap() = cells.clone(); }
-                        { *state.last_data_fingerprint.lock().unwrap() = fp; }
+                        // 重新 fetch tiles → 更新 monitor_data → reposition + render。
+                        //
+                        // 渲染线程不阻塞 fetch：采集线程可能正在插件里做网络请求
+                        // （weather ≈20s 级），这里用 try_lock 降级——拿不到锁就用缓存
+                        // cells 先重排+重绘，采集线程结束后发现结构变化会再次
+                        // mark_layout_dirty，布局自然补齐。
+                        let cells = match state.plugins.try_fetch_tiles() {
+                            Some(cells) => {
+                                let fp = data_fingerprint(&cells);
+                                { *state.monitor_data.lock().unwrap() = cells.clone(); }
+                                { *state.last_data_fingerprint.lock().unwrap() = fp; }
+                                cells
+                            }
+                            None => state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default(),
+                        };
                         reposition_and_render(state, hwnd, &cells, RenderReason::LayoutChanged);
                     }
                     _ => {

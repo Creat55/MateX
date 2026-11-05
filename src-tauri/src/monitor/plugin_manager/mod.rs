@@ -17,7 +17,8 @@
 pub mod plugin_handle;
 
 use indexmap::IndexMap;
-use std::sync::Mutex;
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
 use tauri::{AppHandle, Emitter};
 
 use plugin_handle::PluginHandle;
@@ -44,6 +45,23 @@ pub struct PluginManager {
     alignments: Mutex<IndexMap<String, Align>>,
     /// 保证 fetch_tiles 互斥执行，防止采集线程与 Monitor 重排线程并发调用插件 fetch 造成 Use-After-Free
     fetch_mutex: Mutex<()>,
+    /// 运行期失败上报用（PluginFault 的原因经既有 plugin-load-error 路径送达前端）
+    app: AppHandle,
+}
+
+/// 已被宿主判定失败的插件 id 集合。
+///
+/// 渲染线程（painter）逐帧查询，避免对已隔离插件继续调用其自绘函数。
+/// 只增不减：插件一旦失败即隔离到进程结束（不重启插件，避免反复踩坏状态）。
+static FAILED_PLUGINS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn failed_plugins() -> &'static Mutex<HashSet<String>> {
+    FAILED_PLUGINS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// 查询插件是否已被隔离（供渲染线程快速判断，失败返回 false 即按正常路径处理）。
+pub fn is_plugin_failed(plugin_id: &str) -> bool {
+    failed_plugins().lock().map(|guard| guard.contains(plugin_id)).unwrap_or(false)
 }
 
 impl PluginManager {
@@ -61,6 +79,7 @@ impl PluginManager {
             order_index: Mutex::new(IndexMap::new()),
             alignments: Mutex::new(IndexMap::new()),
             fetch_mutex: Mutex::new(()),
+            app: app_handle.clone(),
         })
     }
 
@@ -84,11 +103,26 @@ impl PluginManager {
     }
 
     /// 从所有插件各 fetch 一次原始数据，通过 Renderable::render 转成 Tile，
-    /// 按渲染顺序排序后返回。
+    /// 按渲染顺序排序后返回。采集线程使用（可等待锁）。
     pub fn fetch_tiles(&self) -> Vec<Tile> {
         // 保证全局 fetch_tiles 互斥，防止多线程并发调用插件导致内存竞争
         let _fetch_guard = self.fetch_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        self.collect_tiles()
+    }
 
+    /// 非阻塞版本：渲染线程（Monitor）专用。
+    ///
+    /// 拿不到 fetch 锁说明采集线程正在调用插件 fetch。此时直接返回 None，
+    /// 由渲染线程降级为"用缓存 cells 重排 + 重绘"，绝不排队等采集线程
+    /// （插件 fetch 可能做网络请求，会让任务栏渲染卡住数秒）。
+    /// 采集线程结束后若发现结构变化会再次 mark_layout_dirty，布局自然补齐。
+    pub fn try_fetch_tiles(&self) -> Option<Vec<Tile>> {
+        let _fetch_guard = self.fetch_mutex.try_lock().ok()?;
+        Some(self.collect_tiles())
+    }
+
+    /// 实际采集 + 排序（调用方必须已持有 fetch_mutex）。
+    fn collect_tiles(&self) -> Vec<Tile> {
         // 0. 预取对齐配置（短锁）
         let align_map = self.alignments.lock().unwrap().clone();
 
@@ -109,7 +143,40 @@ impl PluginManager {
         keyed.sort_by_key(|(k, _)| order.get(k).copied().unwrap_or(usize::MAX));
         drop(order);
 
+        // 3. 失败隔离：把本轮新出现的插件失败写入错误队列并刷新输入分发。
+        //    失败插件不会再出现在 tiles 里（fetch 已被短路）。
+        self.report_new_failures();
+
         keyed.into_iter().map(|(_, c)| c).collect()
+    }
+
+    /// 上报本轮新出现的插件失败，并把它们的输入回调从分发表移除。
+    ///
+    /// 宿主无法拦住插件的进程级 abort；这里兜住宿主可观测到的失败
+    /// （见 PluginFault），保证"失败即停止调用 + 前端可见"。
+    fn report_new_failures(&self) {
+        let mut messages = Vec::new();
+        let mut any_new = false;
+        let mut guard = failed_plugins().lock().unwrap_or_else(|e| e.into_inner());
+        for plugin in &self.plugins {
+            if let Some(reason) = plugin.take_failure_report() {
+                any_new = true;
+                guard.insert(plugin.id().to_string());
+                messages.push(format!("插件 {} 运行失败，已停止调用：{}", plugin.id(), reason));
+            }
+        }
+        drop(guard);
+        if !any_new {
+            return;
+        }
+        for msg in &messages {
+            eprintln!("[plugin-manager] {}", msg);
+        }
+        self.load_errors.lock().unwrap_or_else(|e| e.into_inner()).extend(messages.clone());
+        let _ = self.app.emit("plugin-load-error", &messages);
+        // 失败插件的键盘/剪贴板回调从分发表摘除，后台不再响应输入。
+        crate::monitor::input::refresh_keyboard(self.collect_keyboard_hooks());
+        crate::monitor::input::refresh_clipboard(self.collect_clipboard_hooks());
     }
 
     /// 根据用户的开关配置重算所有插件的 mask 并写入缓存。
