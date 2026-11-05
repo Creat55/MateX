@@ -84,8 +84,9 @@ unsafe fn get_state(hwnd: HWND) -> &'static mut AppState {
 /// 否则 present() 中 UpdateLayeredWindow(psize=旧DIB尺寸) 会把窗口尺寸改回去。
 /// 分层窗口的 SetWindowPos 不发送 WM_SIZE，不能依赖 WM_SIZE 触发 resize。
 unsafe fn reposition_and_render(state: &mut AppState, hwnd: HWND, cells: &[Tile], reason: RenderReason) {
-    let layout = taskbar::engine::layout::layout(cells);
-    if let Some((w, h)) = state.geometry.reposition(hwnd, layout.total_cols) {
+    let paging = taskbar::engine::layout::PagingParams::unbounded();
+    let layout = taskbar::engine::layout::layout(cells, &paging);
+    if let Some((w, h)) = state.geometry.reposition(hwnd, layout.page_cols) {
         let _ = state.renderer.resize(w, h);
     }
     // 分层窗口位置必须通过 UpdateLayeredWindow 的 pptDst 显式设置，
@@ -100,7 +101,8 @@ unsafe fn reposition_and_render(state: &mut AppState, hwnd: HWND, cells: &[Tile]
 /// 仅渲染（不 reposition）。用于数据内容变化但结构未变的场景。
 /// Layout 由缓存提供（结构指纹匹配时零计算）。
 unsafe fn render_only(state: &mut AppState, cells: &[Tile], reason: RenderReason) {
-    let layout = taskbar::engine::layout::layout(cells);
+    let paging = taskbar::engine::layout::PagingParams::unbounded();
+    let layout = taskbar::engine::layout::layout(cells, &paging);
     // 即使不 reposition，也要把上次位置同步给 Compositor：
     // 窗口可能被其他路径（如 SetWindowPos 修复 Z 序）移动过，
     // 而 ULW 的 pptDst 是位置的唯一权威来源。
@@ -209,7 +211,7 @@ pub fn init_taskbar_monitor(app: &AppHandle, pm: Arc<plugin_manager::PluginManag
                     }
                 }
             }
-            taskbar::engine::layout::count_columns(&cells)
+            taskbar::engine::layout::layout(&cells, &taskbar::engine::layout::PagingParams::unbounded()).page_cols
         };
 
         let _atom = taskbar::create_window_class(hinstance);
@@ -616,8 +618,9 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                         // 防御性检查：如果列数变了（插件可能误调 request_redraw
                         // 而非 request_layout_change），升级为 reposition。
                         // layout() 带结构指纹缓存，这里调用零计算。
-                        let layout = taskbar::engine::layout::layout(&cells);
-                        if state.geometry.last_column_count() != Some(layout.total_cols) {
+                        let paging = taskbar::engine::layout::PagingParams::unbounded();
+                        let layout = taskbar::engine::layout::layout(&cells, &paging);
+                        if state.geometry.last_column_count() != Some(layout.page_cols) {
                             reposition_and_render(state, hwnd, &cells, reason);
                         } else {
                             render_only(state, &cells, reason);

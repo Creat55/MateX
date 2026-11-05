@@ -41,24 +41,18 @@ pub fn build_scene(
     tiles: &[Tile],
     layout: &Layout,
     params: &LayoutParams,
-    width: i32,
+    _width: i32,
     height: i32,
 ) -> Scene {
-    let Layout { placements, total_cols } = layout;
-    let total_cols = *total_cols;
-
-    let grid_w = if total_cols > 0 {
-        total_cols as i32 * params.cell_w + (total_cols as i32 - 1) * params.gap_x
-    } else {
-        0
-    };
     let grid_h = 2 * params.cell_h + params.gap_y;
-    let offset_x = (width - grid_w).max(0) / 2;
     let offset_y = (height - grid_h).max(0) / 2;
+    // 页内容在槽内固定左对齐：不同页列宽不同时不会左右跳。
+    let offset_x = layout.gutter;
 
-    let mut nodes = Vec::with_capacity(tiles.len());
-    for (i, tile) in tiles.iter().enumerate() {
-        let placed = &placements[i];
+    let mut nodes = Vec::with_capacity(layout.visible_tile_indices.len());
+    for &i in &layout.visible_tile_indices {
+        let tile = &tiles[i];
+        let placed = &layout.placements[i];
         // 跳过被 overlay 覆盖的 v1 cell（不生成 SceneNode，渲染器不会画它）
         if placed.suppressed {
             continue;
