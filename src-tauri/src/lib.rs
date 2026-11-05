@@ -13,9 +13,12 @@ use tauri::{Manager, State, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
 use tauri_plugin_dialog::DialogExt;
 use tray::create_tray;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{BOOL, CloseHandle, GetLastError, HWND, LPARAM, WPARAM, ERROR_ALREADY_EXISTS, HANDLE, WAIT_OBJECT_0};
 
 use windows::core::HSTRING;
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK, PostMessageW};
 
 use crate::config::{load_settings, save_settings_to_disk, DisplayState, MetricEnabledState, PluginConfigs};
@@ -368,8 +371,107 @@ fn get_locale_options() -> std::collections::HashMap<String, serde_json::Value> 
     result
 }
 
+// =====================================================================
+//  单实例保护
+//  ---------------------------------------------------------------------
+//  用具名内核对象做进程级互斥：
+//  - 第一个实例持有 Local\Mate8.SingleInstance 互斥量，并创建激活事件；
+//  - 后续实例检测到 ERROR_ALREADY_EXISTS 后，先 SetEvent 唤醒已有实例，
+//    再静默退出（此时 Tauri 尚未初始化，不会创建 WebView / 监控窗口）；
+//  - 已有实例的监听线程收到事件后把设置窗口提到前台，提示"已在运行"。
+//  命名空间用 Local\（每登录会话唯一），不要求管理员权限。
+// =====================================================================
+
+/// 互斥量名（进程存活期间句柄不关闭，名字存在即代表已有实例）
+fn single_instance_mutex_name() -> windows::core::PCWSTR {
+    windows::core::w!("Local\\Mate8.SingleInstance")
+}
+
+/// 激活事件名：重复启动时用来唤醒第一个实例
+fn single_instance_event_name() -> windows::core::PCWSTR {
+    windows::core::w!("Local\\Mate8.SingleInstance.Activate")
+}
+
+/// 单实例检查结果。
+/// Unavailable 表示内核对象创建失败（例如异常环境），此时降级为不保护启动，避免应用完全无法打开。
+enum SingleInstanceState {
+    Primary(SingleInstance),
+    AlreadyRunning,
+    Unavailable,
+}
+
+/// 第一个实例持有的内核对象句柄，run() 期间一直存活。
+struct SingleInstance {
+    _mutex: HANDLE,
+    activate_event: HANDLE,
+}
+
+/// 尝试成为唯一实例。
+fn acquire_single_instance() -> SingleInstanceState {
+    unsafe {
+        let mutex = match CreateMutexW(None, BOOL(0), single_instance_mutex_name()) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("[single-instance] CreateMutexW 失败，跳过单实例保护: {e}");
+                return SingleInstanceState::Unavailable;
+            }
+        };
+        // CreateMutexW 成功但同名对象已存在时，LastError 为 ERROR_ALREADY_EXISTS
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(mutex);
+            return SingleInstanceState::AlreadyRunning;
+        }
+        let activate_event = match CreateEventW(None, BOOL(0), BOOL(0), single_instance_event_name()) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("[single-instance] CreateEventW 失败，跳过单实例保护: {e}");
+                let _ = CloseHandle(mutex);
+                return SingleInstanceState::Unavailable;
+            }
+        };
+        SingleInstanceState::Primary(SingleInstance {
+            _mutex: mutex,
+            activate_event,
+        })
+    }
+}
+
+/// 通知已有实例"用户又点了一次"，然后由调用方退出。
+fn activate_existing_instance() {
+    unsafe {
+        if let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, BOOL(0), single_instance_event_name()) {
+            let _ = SetEvent(event);
+            let _ = CloseHandle(event);
+        }
+    }
+}
+
+/// 已有实例的监听线程：每收到一次激活事件，就把设置窗口显示到前台。
+fn spawn_single_instance_listener(app: tauri::AppHandle, event: HANDLE) {
+    std::thread::spawn(move || unsafe {
+        loop {
+            if WaitForSingleObject(event, INFINITE) == WAIT_OBJECT_0 {
+                let app_handle = app.clone();
+                // 托盘/窗口操作必须在主线程执行
+                let _ = app.run_on_main_thread(move || tray::show_main_window(&app_handle));
+            }
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // 单实例检查必须在 Tauri 初始化之前：重复启动不创建任何窗口或插件实例。
+    let instance = match acquire_single_instance() {
+        SingleInstanceState::Primary(guard) => Some(guard),
+        SingleInstanceState::AlreadyRunning => {
+            activate_existing_instance();
+            std::process::exit(0);
+        }
+        SingleInstanceState::Unavailable => None,
+    };
+    let activate_event = instance.as_ref().map(|guard| guard.activate_event);
+
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init()) // ⚠️必须先注册 dialog 插件，这样可以第一时间弹出错误提示，以免漏下
         .plugin(tauri_plugin_opener::init())
@@ -377,7 +479,12 @@ pub fn run() {
             MacosLauncher::LaunchAgent,
             None, // 无额外启动参数
         ))
-        .setup(|app| {
+        .setup(move |app| {
+            // 单实例激活监听：重复双击 exe 时把已有实例的设置窗口提到前台
+            if let Some(event) = activate_event {
+                spawn_single_instance_listener(app.handle().clone(), event);
+            }
+
             let app_handle = app.handle();
             let mut persistence_settings = load_settings(app_handle);
 
