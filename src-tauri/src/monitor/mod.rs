@@ -42,8 +42,7 @@ use crate::monitor::wm::*;
 // 任务栏及其子窗口的位置/顺序/显隐由 WinEvent 事件驱动（见 taskbar_event_callback），
 // 这里只兜底「事件钩子丢失 / Explorer 重启 / 未覆盖的变更」，不再承担同步职责。
 const REPOSITION_WATCHDOG_INTERVAL_MS: u32 = 5_000;
-// 动画更新间隔（毫秒）：500ms。
-const ANIM_INTERVAL_MS: u32 = 500;
+
 // 重绘间隔（毫秒）：1000ms。
 const UPDATE_INTERVAL_MS: u64 = 1000;
 
@@ -286,7 +285,8 @@ unsafe fn plan_and_render(
     state.page_index = layout.page_index;
     state.last_page_count = layout.page_count;
     state.has_content = layout.page_cols > 0 && layout.window_width > 0;
-    {
+    // 跟踪关闭时连格式化字符串都不生成：本函数每秒都会被采集线程唤醒执行。
+    if trace::enabled() {
         // 排版证据：记录「可用宽度 → 容量 → 列数/页数 → 窗口宽度」整条链。
         let (zone, taskbar) = match &metrics {
             Some(m) => (format!("[{},{}]", m.zone.left, m.zone.right), format!("taskbar={} hwnd={}", trace::rect_str(&m.taskbar_rect), m.taskbar_hwnd.0)),
@@ -695,10 +695,11 @@ pub fn init_taskbar_monitor(app: &AppHandle, pm: Arc<plugin_manager::PluginManag
 
         // ---- 设置定时器 ----
         // 重绘由 RenderScheduler 调度（采集线程 mark dirty + 插件 invalidate）。
-        // reposition 看门狗：仅兜底钩子丢失 / Explorer 重启 / 未覆盖的系统变更。
-        // 动画定时器驱动基于时间的动画（天气滚动等）。
+        // 页面轮播等「基于时间」的内容由插件在 fetch 里按当前时刻取页，文本变化后
+        // 采集线程 mark dirty 触发渲染；v3 动画由插件 request_redraw 逐帧驱动。
+        // 因此这里不再保留 500ms 强制重绘定时器，只留 reposition 看门狗兜底
+        // 钩子丢失 / Explorer 重启 / 未覆盖的系统变更。
         SetTimer(hwnd, WM_REPOSITION_TIMER, REPOSITION_WATCHDOG_INTERVAL_MS, None);
-        SetTimer(hwnd, WM_ANIM_TIMER, ANIM_INTERVAL_MS as u32, None);
 
         // ---- 安装前台窗口变化钩子 ----
         // 用户切到全屏游戏/视频时，前台窗口变化事件比 500ms 轮询快得多，
@@ -940,13 +941,7 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             LRESULT(0)
         }
         WM_TIMER => {
-            if wparam.0 == WM_ANIM_TIMER {
-                // 动画定时器：强制重绘（不检查指纹），让天气滚动等基于时间的动画流畅
-                let state = get_state(hwnd);
-                trace::set_trigger("timer:anim");
-                let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
-                render_only(state, hwnd, &cells, RenderReason::Timer);
-            } else if wparam.0 == WM_REPOSITION_TIMER {
+            if wparam.0 == WM_REPOSITION_TIMER {
                 // 从 monitor_data 算当前 metric 数量，让宽度随启用的 metric 动态变化
                 let state = get_state(hwnd);
                 trace::set_trigger("timer:watchdog");
@@ -1225,6 +1220,9 @@ unsafe extern "system" fn taskbar_event_callback(
 }
 
 /// hwnd 是否属于任务栏子树（任务栏本身或它的任意内容窗口）。
+///
+/// 这是每个 WinEvent 回调的第一道过滤，直接用宽字符比较，
+/// 不做 `String::from_utf16_lossy` —— 全桌面 LOCATIONCHANGE 的每次回调都会走到这里。
 unsafe fn is_taskbar_subtree(hwnd: HWND) -> bool {
     let root = GetAncestor(hwnd, GA_ROOT);
     if root.0 == 0 {
@@ -1235,6 +1233,6 @@ unsafe fn is_taskbar_subtree(hwnd: HWND) -> bool {
     if len == 0 {
         return false;
     }
-    let name = String::from_utf16_lossy(&class_name[..len as usize]);
-    name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd"
+    let name = &class_name[..len as usize];
+    name == w!("Shell_TrayWnd").as_wide() || name == w!("Shell_SecondaryTrayWnd").as_wide()
 }

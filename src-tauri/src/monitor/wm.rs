@@ -2,8 +2,6 @@ use windows::Win32::UI::WindowsAndMessaging::WM_USER;
 
 // 定时器事件，要求窗口重新定位自身位置。
 pub const WM_REPOSITION_TIMER: usize = (WM_USER + 2) as usize;
-// 定时器事件，驱动动画更新。
-pub const WM_ANIM_TIMER: usize = (WM_USER + 3) as usize;
 // 前台窗口变化钩子发来：需要立即重新定位（含全屏检测）。
 pub const WM_FOREGROUND_CHANGED: u32 = WM_USER + 5;
 // 前端 set_display_state 命令发来：DisplayState 已变更，需更新 renderer + 重定位 + 重绘。

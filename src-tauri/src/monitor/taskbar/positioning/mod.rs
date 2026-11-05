@@ -139,18 +139,22 @@ fn icons_anchor_zone(taskbar_hwnd: HWND, taskbar_rect: &RECT, gap: i32) -> Optio
         .or_else(|| win10::find_icons_area(taskbar_hwnd).map(|r| (r, "HWND:win10")))?;
 
     // 右沿先贴图标簇左沿，再被 Start/Search 的按钮带左沿收窄。
+    // UIA 路径的 left 已经是 Start/Search 按钮带左沿，无需再遍历任务栏子树：
+    // Win11 原生任务栏没有 "Start"/"Search" 类名的 HWND，这一步会空跑两次整棵树。
     let mut right = icons_rect.left - gap;
     let mut guarded = String::new();
-    for class_name in ["Start", "Search"] {
-        if let Some(hwnd) = find_child_recursive(taskbar_hwnd, class_name) {
-            let mut rect = RECT::default();
-            unsafe {
-                if GetWindowRect(hwnd, &mut rect).is_ok() && rect.left < icons_rect.left {
-                    right = right.min(rect.left - gap);
-                    if !guarded.is_empty() {
-                        guarded.push(' ');
+    if source.starts_with("HWND") {
+        for class_name in ["Start", "Search"] {
+            if let Some(hwnd) = find_child_recursive(taskbar_hwnd, class_name) {
+                let mut rect = RECT::default();
+                unsafe {
+                    if GetWindowRect(hwnd, &mut rect).is_ok() && rect.left < icons_rect.left {
+                        right = right.min(rect.left - gap);
+                        if !guarded.is_empty() {
+                            guarded.push(' ');
+                        }
+                        guarded.push_str(&format!("{}=[{},{}]", class_name, rect.left, rect.right));
                     }
-                    guarded.push_str(&format!("{}=[{},{}]", class_name, rect.left, rect.right));
                 }
             }
         }
@@ -214,8 +218,10 @@ fn icons_anchor_zone(taskbar_hwnd: HWND, taskbar_rect: &RECT, gap: i32) -> Optio
 
 /// [anchor] 受控调试日志开关：debug 构建默认开启；release 需显式设置
 /// `MATEX_ANCHOR_DEBUG=1`，默认不输出，避免污染正式运行日志。
+/// 结果只取一次：该函数在每次 reposition 里都被调用，不应重复扫描环境块。
 pub fn anchor_debug_enabled() -> bool {
-    cfg!(debug_assertions) || std::env::var_os("MATEX_ANCHOR_DEBUG").is_some()
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| cfg!(debug_assertions) || std::env::var_os("MATEX_ANCHOR_DEBUG").is_some())
 }
 
 /// 任务栏所在显示器的 rcMonitor（仅调试日志用）。

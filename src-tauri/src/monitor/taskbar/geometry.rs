@@ -317,7 +317,10 @@ impl GeometryManager {
             return false;
         }
         let taskbar = self.last_taskbar_hwnd.filter(|t| IsWindow(*t).as_bool());
-        let before = taskbar.map(|tb| trace::z_snapshot(hwnd, tb)).unwrap_or_default();
+        // 跟踪关闭时不要生成 z_snapshot / self_state：它们要多次 GetWindow + 分配 String，
+        // 而这条路径由前台切换和任务栏事件驱动（最多 8 次/秒），属于纯浪费。
+        let tracing = trace::enabled();
+        let before = if tracing { taskbar.map(|tb| trace::z_snapshot(hwnd, tb)).unwrap_or_default() } else { String::new() };
         let _ = SetWindowPos(
             hwnd,
             HWND_TOPMOST,
@@ -329,21 +332,23 @@ impl GeometryManager {
         );
         self.last_z_fix = Some(Instant::now());
         self.z_fix_total += 1;
-        let after = taskbar.map(|tb| trace::z_snapshot(hwnd, tb)).unwrap_or_default();
-        // key 里带计数：zfix 不做状态去重，每次都写一行。
-        // 调用频率已被 Z_FIX_EVENT_MIN_INTERVAL_MS 硬限到 ≤8 行/秒，
-        // 排障时需要看到「每一次事件都真的置顶了」，而不是被去重合并。
-        trace::log_change(
-            "zfix",
-            &format!("reason=event taskbar={} n={}", taskbar.map(|t| t.0).unwrap_or(0), self.z_fix_total),
-            &format!(
-                "reason=event target=HWND_TOPMOST zfix_total={} before=[{}] after=[{}] {}",
-                self.z_fix_total,
-                before,
-                after,
-                trace::self_state(hwnd)
-            ),
-        );
+        if tracing {
+            let after = taskbar.map(|tb| trace::z_snapshot(hwnd, tb)).unwrap_or_default();
+            // key 里带计数：zfix 不做状态去重，每次都写一行。
+            // 调用频率已被 Z_FIX_EVENT_MIN_INTERVAL_MS 硬限到 ≤8 行/秒，
+            // 排障时需要看到「每一次事件都真的置顶了」，而不是被去重合并。
+            trace::log_change(
+                "zfix",
+                &format!("reason=event taskbar={} n={}", taskbar.map(|t| t.0).unwrap_or(0), self.z_fix_total),
+                &format!(
+                    "reason=event target=HWND_TOPMOST zfix_total={} before=[{}] after=[{}] {}",
+                    self.z_fix_total,
+                    before,
+                    after,
+                    trace::self_state(hwnd)
+                ),
+            );
+        }
         true
     }
 
@@ -384,19 +389,21 @@ impl GeometryManager {
         // 这是「物理不可能」的一类：任务栏本身不在屏幕上，监控条没有贴靠对象。
         if let Some(reason) = taskbar_unavailable_reason(taskbar_hwnd, &taskbar_rect) {
             self.pending_hide_reason = Some(reason);
-            trace::log_change(
-                "hide",
-                &format!("reason={}", reason),
-                &format!(
-                    "reason={} taskbar_hwnd={} taskbar={} monitor={}",
-                    reason,
-                    taskbar_hwnd.0,
-                    trace::rect_str(&taskbar_rect),
-                    taskbar_monitor_rect(taskbar_hwnd)
-                        .map(|r| trace::rect_str(&r))
-                        .unwrap_or_else(|| "<none>".to_string())
-                ),
-            );
+            if trace::enabled() {
+                trace::log_change(
+                    "hide",
+                    &format!("reason={}", reason),
+                    &format!(
+                        "reason={} taskbar_hwnd={} taskbar={} monitor={}",
+                        reason,
+                        taskbar_hwnd.0,
+                        trace::rect_str(&taskbar_rect),
+                        taskbar_monitor_rect(taskbar_hwnd)
+                            .map(|r| trace::rect_str(&r))
+                            .unwrap_or_else(|| "<none>".to_string())
+                    ),
+                );
+            }
             return None;
         }
 
@@ -463,11 +470,13 @@ impl GeometryManager {
             let _ = ShowWindow(hwnd, SW_HIDE);
             self.last_rect = None;
             self.last_window_width = None;
-            trace::log_change(
-                "hide",
-                "reason=fullscreen",
-                &format!("reason=fullscreen {} {}", trace::self_state(hwnd), trace::z_snapshot(hwnd, metrics.taskbar_hwnd)),
-            );
+            if trace::enabled() {
+                trace::log_change(
+                    "hide",
+                    "reason=fullscreen",
+                    &format!("reason=fullscreen {} {}", trace::self_state(hwnd), trace::z_snapshot(hwnd, metrics.taskbar_hwnd)),
+                );
+            }
             return None;
         }
 
@@ -486,20 +495,22 @@ impl GeometryManager {
             let _ = ShowWindow(hwnd, SW_HIDE);
             self.last_rect = None;
             self.last_window_width = Some(window_width);
-            trace::log_change(
-                "hide",
-                &format!("reason={} width={} avail={}", reason, window_width, metrics.avail()),
-                &format!(
-                    "reason={} width={} avail={} zone=[{},{}] {} {}",
-                    reason,
-                    window_width,
-                    metrics.avail(),
-                    metrics.zone.left,
-                    metrics.zone.right,
-                    trace::self_state(hwnd),
-                    trace::z_snapshot(hwnd, metrics.taskbar_hwnd)
-                ),
-            );
+            if trace::enabled() {
+                trace::log_change(
+                    "hide",
+                    &format!("reason={} width={} avail={}", reason, window_width, metrics.avail()),
+                    &format!(
+                        "reason={} width={} avail={} zone=[{},{}] {} {}",
+                        reason,
+                        window_width,
+                        metrics.avail(),
+                        metrics.zone.left,
+                        metrics.zone.right,
+                        trace::self_state(hwnd),
+                        trace::z_snapshot(hwnd, metrics.taskbar_hwnd)
+                    ),
+                );
+            }
             return None;
         }
 
@@ -559,24 +570,26 @@ impl GeometryManager {
                     metrics.avail()
                 );
             }
-            trace::log_change(
-                "show",
-                &format!("x={} y={} w={} h={}", x, y, window_width, h),
-                &format!(
-                    "reason=reposition zfix_total={} x={} y={} w={} h={} mode={:?} zone=[{},{}] avail={} {} {}",
-                    self.z_fix_total,
-                    x,
-                    y,
-                    window_width,
-                    h,
-                    self.params.position_mode,
-                    metrics.zone.left,
-                    metrics.zone.right,
-                    metrics.avail(),
-                    trace::self_state(hwnd),
-                    trace::z_snapshot(hwnd, metrics.taskbar_hwnd)
-                ),
-            );
+            if trace::enabled() {
+                trace::log_change(
+                    "show",
+                    &format!("x={} y={} w={} h={}", x, y, window_width, h),
+                    &format!(
+                        "reason=reposition zfix_total={} x={} y={} w={} h={} mode={:?} zone=[{},{}] avail={} {} {}",
+                        self.z_fix_total,
+                        x,
+                        y,
+                        window_width,
+                        h,
+                        self.params.position_mode,
+                        metrics.zone.left,
+                        metrics.zone.right,
+                        metrics.avail(),
+                        trace::self_state(hwnd),
+                        trace::z_snapshot(hwnd, metrics.taskbar_hwnd)
+                    ),
+                );
+            }
             Some((window_width as u32, h as u32))
         } else {
             // rect 没变：兜底看门狗也重新确认置顶（限频防抖），确保没有「藏起来不再出来」的窗口期。
@@ -598,23 +611,25 @@ impl GeometryManager {
             }
             // 位置没变也留一行状态（同 key 60s 心跳）：用于区分「主动隐藏」与
             // 「已 show 但被任务栏 / 第三方工具盖住」。
-            trace::log_change(
-                "state",
-                &format!("x={} w={} zfix={}", x, window_width, need_z_fix),
-                &format!(
-                    "reason=no-change zfix_total={} x={} w={} zfix={} mode={:?} zone=[{},{}] avail={} {} {}",
-                    self.z_fix_total,
-                    x,
-                    window_width,
-                    need_z_fix,
-                    self.params.position_mode,
-                    metrics.zone.left,
-                    metrics.zone.right,
-                    metrics.avail(),
-                    trace::self_state(hwnd),
-                    trace::z_snapshot(hwnd, metrics.taskbar_hwnd)
-                ),
-            );
+            if trace::enabled() {
+                trace::log_change(
+                    "state",
+                    &format!("x={} w={} zfix={}", x, window_width, need_z_fix),
+                    &format!(
+                        "reason=no-change zfix_total={} x={} w={} zfix={} mode={:?} zone=[{},{}] avail={} {} {}",
+                        self.z_fix_total,
+                        x,
+                        window_width,
+                        need_z_fix,
+                        self.params.position_mode,
+                        metrics.zone.left,
+                        metrics.zone.right,
+                        metrics.avail(),
+                        trace::self_state(hwnd),
+                        trace::z_snapshot(hwnd, metrics.taskbar_hwnd)
+                    ),
+                );
+            }
             None
         }
     }

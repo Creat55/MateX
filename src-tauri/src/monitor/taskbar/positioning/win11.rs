@@ -125,7 +125,7 @@ pub fn is_centered(taskbar_hwnd: HWND, taskbar_rect: &RECT) -> bool {
 //    2. UIA 路径：TaskbarFrame + StartButton，用「Start/Search 左沿」作为图标区左边界
 //  =====================================================================
 
-/// UIA 图标区缓存 TTL（毫秒）。500ms 定时器 + 1s 缓存 = 每 2 次定时器才调 1 次 UIA。
+/// UIA 图标区缓存 TTL（毫秒）。事件风暴里 1s 内多次探测只调 1 次 UIA。
 const UIA_CACHE_TTL_MS: u64 = 1000;
 
 // UIA 实例（thread_local：IUIAutomation 非 Send+Sync，只能线程本地持有）。

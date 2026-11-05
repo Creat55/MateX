@@ -39,7 +39,7 @@ use std::sync::OnceLock;
 /// 没变就只 render。DPI/Resize/Display 变化本质上也是布局变化，统一归为 LayoutChanged。
 #[derive(Debug, Clone)]
 pub enum RenderReason {
-    /// 定时器触发（500ms reposition timer）
+    /// 定时器触发（5s 兜底看门狗）
     Timer,
     /// 布局结构变化（tile 增删 / grid 变化 / visible 变化 / metric 开关 / DPI / Resize / DisplayState）
     LayoutChanged,
