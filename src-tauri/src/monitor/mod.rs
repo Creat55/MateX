@@ -269,10 +269,9 @@ unsafe fn plan_and_render(
     state.last_page_count = layout.page_count;
     state.has_content = layout.page_cols > 0 && layout.window_width > 0;
 
-    // 结构/宽度变化但本次未要求重定位 → 升级为 reposition。
-    let need_reposition = reposition_requested
-        || state.geometry.last_column_count() != Some(layout.page_cols)
-        || state.geometry.last_window_width() != Some(layout.window_width);
+    // 宽度变化但本次未要求重定位 → 升级为 reposition。
+    // 翻页不改变 window_width（所有页最大列宽 + 槽宽），因此翻页只走 render_only。
+    let need_reposition = reposition_requested || state.geometry.last_window_width() != Some(layout.window_width);
 
     if need_reposition && metrics.is_none() {
         metrics = state.geometry.paging_metrics(Some(hwnd));
@@ -281,7 +280,7 @@ unsafe fn plan_and_render(
     if need_reposition {
         match &metrics {
             Some(m) => {
-                if let Some((w, h)) = state.geometry.reposition(hwnd, m, layout.window_width, layout.page_cols) {
+                if let Some((w, h)) = state.geometry.reposition(hwnd, m, layout.window_width) {
                     let _ = state.renderer.resize(w, h);
                 }
             }
@@ -438,8 +437,7 @@ pub fn init_taskbar_monitor(app: &AppHandle, pm: Arc<plugin_manager::PluginManag
             None => taskbar::engine::layout::PagingParams::unbounded(),
         };
         let initial_layout = taskbar::engine::layout::layout(&initial_cells, &initial_paging);
-        let (init_x, init_y, init_w, init_h) =
-            geometry.initial_rect(initial_metrics.as_ref(), initial_layout.window_width, initial_layout.page_cols);
+        let (init_x, init_y, init_w, init_h) = geometry.initial_rect(initial_metrics.as_ref(), initial_layout.window_width);
 
         // 创建分层弹出窗口：
         //   WS_EX_LAYERED    : per-pixel alpha 分层窗口（UpdateLayeredWindow 上屏）

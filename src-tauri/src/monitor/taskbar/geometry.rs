@@ -199,10 +199,8 @@ pub fn current_params() -> TaskbarParams {
 pub struct GeometryManager {
     dpi: DpiScale,
     last_rect: Option<RECT>,
-    /// 上次 reposition 用的列数。WAKE Dirty 分支据此检测列数变化，
-    /// 升级为 reposition（防止插件误调 request_redraw 而非 request_layout_change）。
-    last_column_count: Option<usize>,
-    /// 上次 reposition 的窗口宽度（物理像素）。
+    /// 上次 reposition 的窗口宽度（物理像素）。宽度是分页的唯一结果：
+    /// 宽度变化才需要重新定位（翻页不改变宽度，因此只 render_only）。
     last_window_width: Option<i32>,
     /// 上次探测成功的可用区（连同当时的任务栏 rect）。探测失败时用于降级。
     last_zone: Option<(RECT, AvailableZone)>,
@@ -214,7 +212,6 @@ impl GeometryManager {
         Self {
             dpi: DpiScale(1.0),
             last_rect: None,
-            last_column_count: None,
             last_window_width: None,
             last_zone: None,
             params,
@@ -243,14 +240,8 @@ impl GeometryManager {
     /// 清空所有探测/定位缓存，强制下次重新探测与 SetWindowPos。
     pub fn invalidate_cache(&mut self) {
         self.last_rect = None;
-        self.last_column_count = None;
         self.last_window_width = None;
         self.last_zone = None;
-    }
-
-    /// 返回上次 reposition 的列数。WAKE Dirty 分支用此判断列数是否变化。
-    pub fn last_column_count(&self) -> Option<usize> {
-        self.last_column_count
     }
 
     /// 返回上次 reposition 的窗口宽度。
@@ -323,17 +314,10 @@ impl GeometryManager {
     /// 返回值：Some((w, h)) = 窗口尺寸有变化，调用方必须调 renderer.resize 重建 DIB，
     /// 否则 present() 中 UpdateLayeredWindow(psize=旧DIB尺寸) 会把窗口尺寸改回去。
     /// None = 尺寸没变（或隐藏），不需要 resize。
-    pub unsafe fn reposition(
-        &mut self,
-        hwnd: HWND,
-        metrics: &PagingMetrics,
-        window_width: i32,
-        column_count: usize,
-    ) -> Option<(u32, u32)> {
+    pub unsafe fn reposition(&mut self, hwnd: HWND, metrics: &PagingMetrics, window_width: i32) -> Option<(u32, u32)> {
         if is_fullscreen_active(hwnd) {
             let _ = ShowWindow(hwnd, SW_HIDE);
             self.last_rect = None;
-            self.last_column_count = None;
             self.last_window_width = None;
             return None;
         }
@@ -349,7 +333,6 @@ impl GeometryManager {
             }
             let _ = ShowWindow(hwnd, SW_HIDE);
             self.last_rect = None;
-            self.last_column_count = Some(column_count);
             self.last_window_width = Some(window_width);
             return None;
         }
@@ -357,7 +340,6 @@ impl GeometryManager {
         let sp = self.params.scaled(self.dpi);
         let h = (metrics.taskbar_rect.bottom - metrics.taskbar_rect.top) - sp.window_height_offset;
         let (x, y) = target_position(sp, metrics, window_width, h);
-        self.last_column_count = Some(column_count);
         self.last_window_width = Some(window_width);
         let new_rect = RECT { left: x, top: y, right: x + window_width, bottom: y + h };
 
@@ -405,13 +387,7 @@ impl GeometryManager {
     /// 创建窗口时计算初始位置（不持有 last_rect，不调 SetWindowPos）。
     ///
     /// `window_width` 必须已经由排版层按可用区容量约束算好，避免先创建超宽窗口再缩回。
-    pub fn initial_rect(
-        &mut self,
-        metrics: Option<&PagingMetrics>,
-        window_width: i32,
-        column_count: usize,
-    ) -> (i32, i32, i32, i32) {
-        self.last_column_count = Some(column_count);
+    pub fn initial_rect(&mut self, metrics: Option<&PagingMetrics>, window_width: i32) -> (i32, i32, i32, i32) {
         match metrics {
             Some(metrics) => {
                 let sp = self.params.scaled(self.dpi);
