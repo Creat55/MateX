@@ -6,6 +6,10 @@
     "interval": { "label": "Scroll (s)", "description": "Seconds per page" }
   },
   "status": { "error": "⚠ Err", "loading": "⏳ Loading…" },
+  "error": {
+    "network": "Net", "http": "HTTP", "empty": "Empty",
+    "parse": "JSON", "city": "No city", "city_empty": "Set city"
+  },
   "weekday": { "0": "Mon", "1": "Tue", "2": "Wed", "3": "Thu", "4": "Fri", "5": "Sat", "6": "Sun" },
   "period": { "morning": "AM", "afternoon": "PM", "evening": "Dusk", "night": "Night" },
   "label": { "tomorrow": "Tmrw" }

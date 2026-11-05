@@ -6,6 +6,10 @@
     "interval": { "label": "滚动间隔(秒)", "description": "每页信息的显示秒数" }
   },
   "status": { "error": "⚠ 错误", "loading": "⏳ 加载中…" },
+  "error": {
+    "network": "网络", "http": "HTTP", "empty": "空响应",
+    "parse": "格式", "city": "无此城市", "city_empty": "未设城市"
+  },
   "weekday": { "0": "星期一", "1": "星期二", "2": "星期三", "3": "星期四", "4": "星期五", "5": "星期六", "6": "星期日" },
   "period": { "morning": "上午", "afternoon": "下午", "evening": "傍晚", "night": "夜间" },
   "label": { "tomorrow": "明日" }

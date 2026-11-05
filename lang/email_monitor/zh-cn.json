@@ -5,9 +5,15 @@
     "imap_host": { "label": "IMAP 服务器", "description": "IMAP 服务器地址（如 imap.gmail.com）" },
     "imap_port": { "label": "IMAP 端口", "description": "IMAP 端口（SSL 通常为 993）" },
     "username": { "label": "账号", "description": "邮箱地址（如 user@gmail.com）" },
-    "password": { "label": "密码", "description": "邮箱密码或应用专用密码（本地加密存储）" },
+    "password": { "label": "密码", "description": "邮箱密码或应用专用密码（保存在本地配置中）" },
     "poll_interval": { "label": "轮询间隔(秒)", "description": "不支持推送的邮箱需主动查询，建议 60-300 秒" },
     "display_duration": { "label": "显示时长(秒)", "description": "新邮件提醒显示时长" },
     "open_webmail_key": { "label": "打开网页邮箱", "description": "快捷键打开对应 Web 邮箱登录页面" }
+  },
+  "status": {
+    "not_configured": "未配置", "syncing": "同步中…",
+    "auth_failed": "认证失败", "auth_failed_hint": "请检查账号与授权码",
+    "network_error": "网络异常", "network_error_hint": "将自动重试",
+    "protocol_error": "服务器响应异常", "protocol_error_hint": "请稍后重试或检查服务器设置"
   }
 }

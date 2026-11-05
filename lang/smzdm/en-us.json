@@ -5,5 +5,5 @@
     "scroll_interval": { "label": "Scroll (s)", "description": "Display duration per deal" },
     "open_link_key": { "label": "Open Link", "description": "Hotkey to open current deal's buy page" }
   },
-  "status": { "error": "Err", "loading": "Loading…" }
+  "status": { "error": "Err", "loading": "Loading…", "no_price": "No price" }
 }

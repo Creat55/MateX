@@ -5,9 +5,15 @@
     "imap_host": { "label": "IMAP Host", "description": "IMAP server address (e.g., imap.gmail.com)" },
     "imap_port": { "label": "IMAP Port", "description": "IMAP port (993 for SSL)" },
     "username": { "label": "Account", "description": "Email address (e.g., user@gmail.com)" },
-    "password": { "label": "Password", "description": "Password or app-specific password (locally encrypted)" },
+    "password": { "label": "Password", "description": "Password or app-specific password (stored in local settings)" },
     "poll_interval": { "label": "Poll (s)", "description": "Poll interval for servers without push (60-300s)" },
     "display_duration": { "label": "Display (s)", "description": "New mail alert duration" },
     "open_webmail_key": { "label": "Open Webmail", "description": "Hotkey to open webmail login" }
+  },
+  "status": {
+    "not_configured": "Not set", "syncing": "Syncing…",
+    "auth_failed": "Authentication failed", "auth_failed_hint": "Check account and app password",
+    "network_error": "Network error", "network_error_hint": "Will retry automatically",
+    "protocol_error": "Unexpected server response", "protocol_error_hint": "Retry later or check server settings"
   }
 }
