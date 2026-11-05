@@ -99,6 +99,15 @@ async function loadLocaleMessages(locale: string) {
   }
 }
 
+function normalizeFrontendLocale(raw: string): string {
+  const lower = raw.toLowerCase().replace('_', '-').trim()
+  if (!lower) return 'zh-cn'
+  if (lower.startsWith('zh-hans') || lower === 'zh-cn' || lower === 'zh-sg' || lower === 'zh') return 'zh-cn'
+  if (lower.startsWith('zh-hant') || lower === 'zh-tw' || lower === 'zh-hk' || lower === 'zh-mo') return 'zh-tw'
+  if (lower.startsWith('en')) return 'en-us'
+  return lower
+}
+
 /**
  * 初始化 i18n：从后端加载当前 locale + 翻译表。
  * 在 app.mount 之前调用，确保首帧即有翻译。
@@ -106,9 +115,7 @@ async function loadLocaleMessages(locale: string) {
 export async function initI18n() {
   try {
     const raw = await getLanguage()
-    // 后端首次启动时 current_locale 可能为空（setup 阶段尚未 set_locale），
-    // 此时回退到 en-us，避免 setLocaleMessage('', msg) 导致 vue-i18n 查找失败
-    const locale = raw || 'en-us'
+    const locale = normalizeFrontendLocale(raw)
     await loadLocaleMessages(locale)
     ;(i18n.global as unknown as Composer).locale.value = locale
   } catch (e) {

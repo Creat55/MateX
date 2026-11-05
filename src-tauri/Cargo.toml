@@ -51,10 +51,6 @@ windows = { version = "0.57", features = [
     "Win32_UI_Input_KeyboardAndMouse",
 ] }
 libloading = "0.8"
-png = "0.17"
 sys-locale = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 sha2 = "0.10"
-rand = "0.8"
-urlencoding = "2"
-log = "0.4"

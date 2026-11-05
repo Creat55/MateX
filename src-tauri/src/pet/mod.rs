@@ -1,31 +1,34 @@
 // =====================================================================
 //  pet/mod.rs
 //  ---------------------------------------------------------------------
-//  桌面伴侣伴侣子系统（基于 PromptSoul 改造的 Live2D 桌面伴侣）。
+//  桌面伴侣子系统（VRM 3D + AI 聊天）。
 //
 //  设计原则：
-//    - 渲染层在前端（Pet.vue 用 PixiJS + pixi-live2d-display）
-//    - 业务层在 Rust（动作定义/编译/存储、AI provider、聊天、动作生成）
+//    - 渲染层在前端（Pet.vue 用 Three.js + @pixiv/three-vrm）
+//    - 业务层在 Rust（资源路径解析、动作能力查询、AI provider、聊天）
 //    - 通信走 Tauri command（前端 invoke）和 Tauri event（Rust 主动推）
-//    - 动作文件落盘到 appConfigDir/pet/<model>/motion/，避免重复 token 消费
 //
 //  子模块：
-//    motion_doc:    MotionDocument 数据结构 + build_curve/build_motion 纯函数
-//    motion_defs:   内置动作定义（从 motion-defs/hiyori_pro_t11.ts 移植）
-//    motion_store:  动作文件落盘 + model3.json 合并 + 模型 profile
+//    vrm_resources: VRM 模型/动画资源路径查找 + capabilities 数据结构
+//    capabilities:  VRM 动作能力查询（builtin 程序化动作 + .fbx/.vrma 文件扫描）
 //    provider:      OpenAI 兼容 Chat Completions 客户端（reqwest + rustls）
 //    chat:          聊天服务（demo reply + AI chat）
-//    motion_api:    AI 动作生成（脱敏 catalog + 严格 JSON 解析 + 编译落盘）
 //    host:          request_pet_motion C 回调实现（emit Tauri event）
+//
+//  动作类型（与前端 vrm-pose.ts / vrm-fbx.ts / vrm-vrma.ts 对应）：
+//    1. JSON 程序化关键帧（vrm-pose.ts MOTION_LIBRARY）：Rust 端只列名称，
+//       前端用关键帧插值驱动 VRM humanoid 骨骼
+//    2. Mixamo FBX（vrm-fbx.ts）：Rust 端提供 .fbx 文件路径，
+//       前端 FBXLoader 加载 + retarget mixamorig 骨骼到 VRM humanoid
+//    3. VRM Animation .vrma（vrm-vrma.ts）：Rust 端提供 .vrma 文件路径，
+//       前端 GLTFLoader + VRMAnimationLoaderPlugin 自动对齐 humanoid
 // =====================================================================
 
+pub mod capabilities;
 pub mod chat;
 pub mod host;
-pub mod motion_api;
-pub mod motion_defs;
-pub mod motion_doc;
-pub mod motion_store;
 pub mod provider;
+pub mod vrm_resources;
 
 use std::sync::Mutex;
 
@@ -42,8 +45,7 @@ pub struct PetState {
 /// 桌面伴侣事件载荷（Rust → 前端 via Tauri event）。
 ///
 /// 事件名 `pet-motion-request`：插件请求桌面伴侣播放动作。
-/// 事件名 `pet-model-changed`：模型切换，前端需重新加载 Live2DModel。
-/// 事件名 `pet-motion-list-changed`：动作列表变化（生成/删除），前端需刷新按钮。
+/// 事件名 `pet-model-changed`：模型切换，前端需重新加载 VRM。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PetMotionRequest {
     /// 动作名（emotion 别名或 motionId）

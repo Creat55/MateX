@@ -6,8 +6,6 @@ import {
   getPetModels,
   getPetCapabilities,
   getPetModelUrl,
-  petGenerateMotion,
-  petDeleteMotion,
   petChat,
   petPlayMotion,
   getPetVisible,
@@ -16,7 +14,6 @@ import {
   type MotionCapabilities,
   type HistoryMessage,
   type ChatResult,
-  type GenerateMotionResult,
 } from '@/api'
 
 /**
@@ -157,20 +154,9 @@ export const usePetStore = defineStore('pet', () => {
     if (pending.value) pending.value.model_name = name
   }
 
-  // ---- 动作测试 / 删除 / 生成 ----
+  // ---- 动作测试 ----
   async function playMotion(motionName: string, duration: number, restorePolicy: number): Promise<number> {
     return petPlayMotion(motionName, duration, restorePolicy)
-  }
-
-  async function deleteMotion(motionId: string) {
-    await petDeleteMotion(motionId)
-    await loadCapabilities()
-  }
-
-  async function generateMotion(prompt: string): Promise<GenerateMotionResult> {
-    const r = await petGenerateMotion(prompt)
-    await loadCapabilities()
-    return r
   }
 
   // ---- 聊天 ----
@@ -207,8 +193,6 @@ export const usePetStore = defineStore('pet', () => {
     setVisibility,
     setModel,
     playMotion,
-    deleteMotion,
-    generateMotion,
     chat,
     getModelUrl,
   }

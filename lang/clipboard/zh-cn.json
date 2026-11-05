@@ -1,19 +1,25 @@
 {
   "plugin": { "name": "加强型剪贴板", "description": "剪贴板历史栈，Ctrl+V 遍历粘贴" },
   "config": {
-    "stack_size": { "label": "剪贴板容量", "description": "最多保留多少条历史记录（5-50）" }
+    "stack_size": { "label": "剪贴板容量", "description": "最多保留多少条历史记录（5-100）" },
+    "dedup_window_ms": { "label": "去重窗口(ms)", "description": "此时间内相同内容只保留最新一条" },
+    "auto_delete_cut_src": { "label": "自动删除剪切源", "description": "粘贴剪切内容后自动删除源文件（走回收站）" }
   },
   "status": {
     "empty": "暂无记录",
     "clipboard": "剪贴板",
     "empty_paren": "（空）",
-    "unknown_file": "未知文件"
+    "unknown_file": "未知文件",
+    "rich_text": "富文本"
   },
   "kind": {
     "rich_text": "富文本",
     "text": "文字",
     "files": "文件",
-    "image": "图片"
+    "image": "图片",
+    "table": "表格",
+    "private": "私有",
+    "cut": "剪切"
   },
   "unit": {
     "items": "条",

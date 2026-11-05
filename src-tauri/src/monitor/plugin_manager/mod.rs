@@ -21,6 +21,7 @@ use std::sync::Mutex;
 use tauri::{AppHandle, Emitter};
 
 use plugin_handle::PluginHandle;
+use monitor_plugin_abi::v3::{INPUT_CLIPBOARD, INPUT_KEYBOARD};
 
 use crate::config::{MetricEnabledState, PluginConfigs};
 use crate::error::AppError;
@@ -39,6 +40,8 @@ pub struct PluginManager {
     /// v2 插件文字对齐缓存：plugin_id → Align。由 update_alignments 写入。
     /// fetch 时短锁读取，传给 fetch_cells。
     alignments: Mutex<IndexMap<String, Align>>,
+    /// 保证 fetch_tiles 互斥执行，防止采集线程与 Monitor 重排线程并发调用插件 fetch 造成 Use-After-Free
+    fetch_mutex: Mutex<()>,
 }
 
 impl PluginManager {
@@ -50,7 +53,13 @@ impl PluginManager {
             eprintln!("[plugin-manager] {}", e);
         }
         let _ = app_handle.emit("plugin-load-error", &error_strings);
-        Ok(Self { plugins, load_errors: error_strings, order_index: Mutex::new(IndexMap::new()), alignments: Mutex::new(IndexMap::new()) })
+        Ok(Self {
+            plugins,
+            load_errors: error_strings,
+            order_index: Mutex::new(IndexMap::new()),
+            alignments: Mutex::new(IndexMap::new()),
+            fetch_mutex: Mutex::new(()),
+        })
     }
 
     /// 返回加载阶段收集到的错误信息（供前端弹窗展示）
@@ -66,6 +75,9 @@ impl PluginManager {
     /// 从所有插件各 fetch 一次原始数据，通过 Renderable::render 转成 Tile，
     /// 按渲染顺序排序后返回。
     pub fn fetch_tiles(&self) -> Vec<Tile> {
+        // 保证全局 fetch_tiles 互斥，防止多线程并发调用插件导致内存竞争
+        let _fetch_guard = self.fetch_mutex.lock().unwrap_or_else(|e| e.into_inner());
+
         // 0. 预取对齐配置（短锁）
         let align_map = self.alignments.lock().unwrap().clone();
 
@@ -119,14 +131,26 @@ impl PluginManager {
         }
     }
 
-    /// 收集所有声明了 INPUT_KEYBOARD 的 v3 插件的键盘钩子函数指针。
+    /// 是否存在声明 INPUT_KEYBOARD 的插件（决定是否安装物理键盘钩子）。
+    /// 只看声明、不看开关——插件被关闭时钩子空转即可，重新启用无需重装。
+    pub fn declares_keyboard(&self) -> bool {
+        self.plugins.iter().any(|p| p.input_mask() & INPUT_KEYBOARD != 0)
+    }
+
+    /// 是否存在声明 INPUT_CLIPBOARD 的插件（决定是否注册剪贴板格式监听）。
+    pub fn declares_clipboard(&self) -> bool {
+        self.plugins.iter().any(|p| p.input_mask() & INPUT_CLIPBOARD != 0)
+    }
+
+    /// 收集所有"已启用"(mask != 0) 且声明了 INPUT_KEYBOARD 的 v3 插件的键盘钩子函数指针。
     /// 返回的指针供宿主 WH_KEYBOARD_LL 回调直接调用（跳过 vtable）。
     /// 生命周期与 PluginManager 一致——DLL 在 PluginManager drop 前不会卸载。
+    /// 插件被关闭时其 hook 指针为 None，自动从分发表移除 → 后台不再响应。
     pub fn collect_keyboard_hooks(&self) -> Vec<monitor_plugin_abi::v3::PluginKeyboardHookFn> {
         self.plugins.iter().filter_map(|p| p.keyboard_hook_fn_ptr()).collect()
     }
 
-    /// 收集所有声明了 INPUT_CLIPBOARD 的 v3 插件的剪贴板回调函数指针。
+    /// 收集所有"已启用"(mask != 0) 且声明了 INPUT_CLIPBOARD 的 v3 插件的剪贴板回调函数指针。
     pub fn collect_clipboard_hooks(&self) -> Vec<monitor_plugin_abi::v3::PluginClipboardEventFn> {
         self.plugins.iter().filter_map(|p| p.clipboard_event_fn_ptr()).collect()
     }

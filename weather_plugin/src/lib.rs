@@ -397,11 +397,13 @@ pub unsafe extern "C" fn plugin_fetch(mask: u32) -> *const MetricValueV2 {
     let mut strings: Vec<CString> = Vec::new();
     let mut cell_ptrs: Vec<*const c_char> = Vec::new();
 
-    let top_cstr = CString::new(top_text.as_str()).unwrap();
+    let top_clean = top_text.replace('\0', " ");
+    let top_cstr = CString::new(top_clean).unwrap_or_else(|_| CString::new("").unwrap());
     cell_ptrs.push(top_cstr.as_ptr());
     strings.push(top_cstr);
 
-    let bot_cstr = CString::new(bot_text.as_str()).unwrap();
+    let bot_clean = bot_text.replace('\0', " ");
+    let bot_cstr = CString::new(bot_clean).unwrap_or_else(|_| CString::new("").unwrap());
     cell_ptrs.push(bot_cstr.as_ptr());
     strings.push(bot_cstr);
 
@@ -665,6 +667,9 @@ pub(crate) fn http_get(host: &str, path: &str) -> Option<Vec<u8>> {
                 break;
             }
             body.extend_from_slice(&buf[..bytes_read as usize]);
+            if body.len() > 10 * 1024 * 1024 {
+                break;
+            }
         }
 
         // SafeHandle Drop 自动 close 全部句柄

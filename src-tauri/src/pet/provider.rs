@@ -23,8 +23,6 @@ use crate::config::PetAiProvider;
 
 /// 默认请求超时（聊天场景）
 const DEFAULT_CHAT_TIMEOUT_SECS: u64 = 30;
-/// 默认请求超时（动作生成场景，reasoner 模型可能更慢）
-const DEFAULT_MOTION_TIMEOUT_SECS: u64 = 90;
 /// 请求体上限（128KB，防止过大请求）
 const MAX_REQUEST_BYTES: usize = 128 * 1024;
 /// 响应体上限（512KB）
@@ -188,9 +186,4 @@ fn truncate(s: &str, max: usize) -> String {
 /// 聊天场景的默认超时
 pub fn default_chat_timeout() -> u64 {
     DEFAULT_CHAT_TIMEOUT_SECS
-}
-
-/// 动作生成场景的默认超时
-pub fn default_motion_timeout() -> u64 {
-    DEFAULT_MOTION_TIMEOUT_SECS
 }

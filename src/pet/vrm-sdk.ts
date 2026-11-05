@@ -1,38 +1,60 @@
 /**
- * VRM 3D 渲染 SDK 封装
+ * VRM 3D 渲染引擎（引擎层）。
  *
- * 基于 Three.js + @pixiv/three-vrm，替代 Live2D（PixiJS + pixi-live2d-display）。
- * 相比 Live2D 方案，VRM 的优势：
- *  - SpringBone 头发/裙摆物理自动生效（零开发）
- *  - LookAt 视线追踪自动看向目标（零开发）
- *  - BlendShape 标准表情预设（happy/angry/sad/relaxed/surprised/aa/ih/ou/ee/oh/blink...）
- *  - 全 MIT 许可，无 Live2D Cubism Core 专有授权风险
+ * 架构定位（动作 → 引擎 → 模型）：
+ *  - 模型层（vrm-loader.ts）：VRM 加载、版本适配（rotateVRM0）、SpringBone 初始化
+ *  - 引擎层（本文件）：场景管理、渲染循环、AnimationMixer 统一驱动
+ *  - 动作层（vrm-pose/vrm-fbx/vrm-vrma）：生成 VRMAnimation 对象
  *
- * 封装内容：
+ * 引擎层职责：
  *  1. createVrmScene(canvas) — 创建 Three.js Scene/Camera/Renderer（透明背景）
- *  2. loadVrmModel(url) — 用 GLTFLoader + VRMLoaderPlugin 加载 .vrm
- *  3. setLookAt(vrm, x, y) — 视线追踪目标
- *  4. setExpression(vrm, name, weight) — 表情驱动
- *  5. measureBounds(vrm) — 测量模型包围盒（用于窗口尺寸计算）
+ *  2. loadVrmModel(url) — 调用模型层加载 VRM，挂到 scene，应用基础姿态
+ *  3. 渲染循环：mixer.update + idle 微动画 + 眨眼 + 表情 + vrm.update
+ *  4. playVrmMotion / playVrmClipMotion — 统一动作播放管线
+ *  5. setLookAt / setExpression — 视线追踪 + 表情驱动
+ *  6. measureBounds — 测量包围盒（窗口尺寸 + bounds 上报）
+ *
+ * 关键设计：
+ *  - 不再设置 modelBaseRotationY：模型朝向由 vrm-loader.ts 的 VRMUtils.rotateVRM0 处理
+ *    （VRM 0.x 旋转 Math.PI，VRM 1.0 不旋转）。引擎层不再触碰 scene.rotation，
+ *    仅叠加用户旋转（userRotation）。
+ *  - idle 状态：applyBasePose 让手臂下垂，呼吸用 chest scale.y，不旋转 spine/head
+ *    （避免破坏 SpringBone 物理稳定性，头发/裙摆自然下垂）。
+ *  - 动作播放：三种动作源都走 createVRMAnimationClip + AnimationMixer，由 pixiv 库
+ *    统一处理坐标系镜像（VRM 0.x quaternion x/z 取反），方向一致。
+ *
+ * SpringBone 重置时机（关键，修复头发散开 bug）：
+ *  SpringBone 物理基于骨骼"世界矩阵"记录初始态（_initialLocalRotation /
+ *  _currentTail / _prevTail）。任何改变骨骼世界矩阵的操作后都必须重新 reset：
+ *    1. loadVrmModel 后（applyBasePose 改了骨骼 local rotation）
+ *    2. 渲染循环中 applyBasePose 后（每帧 set local rotation）
+ *  第 1 点由 reinitSpringBone() 封装；第 2 点在 updateIdleAnimation 内部
+ *  调用 updateMatrixWorld(true) 确保 vrm.update 读取到最新世界矩阵。
+ *  xiaoyu 模型头发更长/弹簧更硬，对此问题放大最明显，其他模型不敏感所以看不出。
+ *
+ * 缩放设计（vrm-view.ts）：模型永不缩放/移动，相机加载时摆好一次永不移动，
+ * scale 只调窗口像素尺寸。SpringBone 世界矩阵与缩放完全解耦，物理永远稳定。
  */
 
 import * as THREE from 'three'
-import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
-import { VRMLoaderPlugin, type VRM } from '@pixiv/three-vrm'
+import { createVRMAnimationClip } from '@pixiv/three-vrm-animation'
+import type { VRM } from '@pixiv/three-vrm'
 import {
-  createMotionPlayer,
-  updateMotionPlayer,
-  playMotion as playPoseMotion,
-  stopMotion as stopPoseMotion,
-  type MotionPlayerState,
-} from './vrm-pose'
-import { loadMixamoClip, loadVrmaClip, playClip, clearClipCache } from './vrm-clip'
+  loadVrm,
+  resetSpringBone,
+  measureVrmBoundsTight,
+  disposeVrm as disposeVrmModel,
+} from './vrm-loader'
+import { computeCameraFit, type CameraFit, type ModelBounds } from './vrm-view'
+import { MOTION_LIBRARY, poseMotionToVRMAnimation, applyBasePose, measureBodyProfile, setBodyProfile } from './vrm-pose'
+import { loadMixamoClip } from './vrm-fbx'
+import { loadVrmaClip } from './vrm-vrma'
 
 /**
  * VRM 渲染场景句柄。
  *
- * 持有 Three.js 的 Scene/Camera/Renderer 和时钟，
- * 以及渲染循环控制。VRM 模型通过 loadVrmModel 加载后挂到 scene 上。
+ * 持有 Three.js 的 Scene/Camera/Renderer 和时钟，以及渲染循环控制。
+ * VRM 模型通过 loadVrmModel 加载后挂到 scene 上。
  */
 export interface VrmSceneHandle {
   scene: THREE.Scene
@@ -47,42 +69,71 @@ export interface VrmSceneHandle {
   onTick: ((delta: number) => void) | null
   /** 自动眨眼状态机（内部使用） */
   blinkState: BlinkState
-  /** 表情渐变状态机（内部使用，记录每个表情的目标权重和当前权重） */
+  /** 表情渐变状态机（记录每个表情的目标权重和当前权重） */
   expressionTransitions: Map<string, { current: number; target: number; speed: number }>
-  /** 用户手动旋转偏移（弧度）：X=俯仰, Y=偏航。idle 动画叠加在此之上。 */
-  userRotation: { x: number; y: number }
-  /**
-   * 模型基础 Y 旋转偏移（弧度）。
-   * VRM 0.x 模型默认朝 -Z（glTF 约定），相机在 +Z 时看到背面。
-   * 设置 Math.PI 让模型正面朝向 +Z 的相机，且不翻转骨骼局部坐标系
-   * （Mixamo 动作基于骨骼局部旋转，scene 根节点旋转不影响动作左右/前后）。
-   */
-  modelBaseRotationY: number
-  /** 程序化动作播放器（vrm-pose.ts 管理，用于无 clip 时的微动作） */
-  motionPlayer: MotionPlayerState
-  /** AnimationMixer（播放 clip 动画用，clip 优先于 motionPlayer） */
+  /** 用户手动俯仰偏移（弧度）：叠加到 scene.rotation.x（偏航由鼠标事件直接累加 scene.rotation.y） */
+  userRotation: { x: number }
+  /** 相机取景参数（loadVrmModel 时计算一次，恒定；缩放只调窗口大小，相机永不移动） */
+  cameraFit: CameraFit | null
+  /** 待机姿态精确包围盒（loadVrmModel 时测量一次，恒定；穿透上报用） */
+  idleBounds: ModelBounds | null
+  /** AnimationMixer（统一驱动 clip 动画，三种动作源共用） */
   mixer: THREE.AnimationMixer | null
   /** 当前正在播放的 clip action（用于 fade out 切换） */
   currentClipAction: THREE.AnimationAction | null
+  /** 当前动作元信息（null = 待机中）。用于时长计时和自动恢复。 */
+  currentMotion: CurrentMotionMeta | null
+  /** 被中断的动作栈（后进先出）。新动作打断时压栈，结束后弹栈恢复。 */
+  motionStack: MotionStackEntry[]
+  /** 距下次随机待机小动作的剩余秒数（无动作时倒计时，到 0 随机播放 idle_ 小动作） */
+  nextIdleMotionIn: number
+}
+
+/** 当前动作的元信息 */
+interface CurrentMotionMeta {
+  name: string
+  /** 已播放时长（秒） */
+  elapsed: number
+  /** 最大时长（秒），超过后 fade out。0 = 无限制（手动停止） */
+  duration: number
+  /** 是否循环（LoopRepeat/LoopOnce） */
+  loop: boolean
+  /** 来源类型：file（FBX/VRMA 文件加载）或 pose（程序化关键帧转 clip） */
+  source: 'file' | 'pose'
+  /** 是否正在 fade out（等待完成后切换下一个动作） */
+  fadingOut: boolean
+  /** fade out 已进行时长（秒），超过 FADE_OUT_TIME 后强制清理弹栈 */
+  fadeOutElapsed: number
+  /** 是否待机小动作（idle_ 前缀）：被新动作中断时不压栈恢复 */
+  isIdle: boolean
+}
+
+/** fade out 持续时长（秒），与 playClip 的 fadeTime 对齐 */
+const FADE_OUT_TIME = 0.3
+
+/** 动作栈条目：被中断动作的快照 */
+interface MotionStackEntry {
+  name: string
+  elapsed: number
+  duration: number
+  loop: boolean
+  source: 'file' | 'pose'
 }
 
 /** 自动眨眼状态机 */
 interface BlinkState {
-  /** 距离下次眨眼的倒计时（秒） */
   nextBlinkIn: number
-  /** 当前眨眼动画进度（0=未眨，0~1=闭眼中，1=完全闭眼） */
   blinkProgress: number
-  /** 是否正在眨眼 */
   isBlinking: boolean
 }
 
 /** 眨眼间隔范围（秒） */
 const BLINK_INTERVAL_MIN = 2.0
 const BLINK_INTERVAL_MAX = 4.5
-/** 一次眨眼的总时长（秒），闭眼+睁眼各半 */
+/** 一次眨眼的总时长（秒） */
 const BLINK_DURATION = 0.18
 
-/** 呼吸 + 摇摆动画的累计时间（秒） */
+/** 呼吸动画的累计时间（秒） */
 let idleAnimTime = 0
 
 /**
@@ -101,33 +152,33 @@ export function createVrmScene(
   const scene = new THREE.Scene()
 
   // 透视相机：30° 视场，近裁面 0.1，远裁面 20
-  // 相机放在 +Z 轴上看向原点（-Z 方向）。
-  // VRM 0.x 模型默认朝 -Z（glTF 约定），直接看会看到背面。
-  // 解决方案：不移动相机，而是在 loadVrmModel 时给 vrm.scene 加 Math.PI 旋转，
-  // 让模型正面翻向 +Z。scene 根节点旋转不改变骨骼局部坐标系，Mixamo 动作不受影响。
+  // 相机放在 +Z 轴上看向原点（-Z 方向）
+  // VRM 模型朝向由 vrm-loader.ts 的 VRMUtils.rotateVRM0 处理：
+  //   - VRM 0.x：scene.rotation.y = Math.PI（让正面朝向 +Z 相机）
+  //   - VRM 1.0：不旋转（已朝 +Z）
   const camera = new THREE.PerspectiveCamera(30, width / height, 0.1, 20)
   camera.position.set(0, 1.35, 2.2)
   camera.lookAt(0, 1.35, 0)
 
   // 透明背景渲染器
-  // alpha:true 启用透明背景，premultipliedAlpha:false 配合 Tauri 透明窗口
   const renderer = new THREE.WebGLRenderer({
     canvas,
     alpha: true,
     antialias: true,
     premultipliedAlpha: false,
   })
-  renderer.setPixelRatio(window.devicePixelRatio)
+  // pixelRatio 取设备值但限制上限 2.0（过高浪费 GPU，缩放后细节仍清晰）
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2.0))
   renderer.setSize(width, height, false)
   renderer.outputColorSpace = THREE.SRGBColorSpace
 
-  // 灯光：主方向光 + 环境光，保证模型可见
-  // 方向光从右上前照射，强度 1.0
-  const dirLight = new THREE.DirectionalLight(0xffffff, 1.0)
+  // 灯光：主方向光 + 半球光 + 环境光，保证 MToon 材质明亮不灰暗
+  const dirLight = new THREE.DirectionalLight(0xffffff, 1.5)
   dirLight.position.set(1, 1.5, 1).normalize()
   scene.add(dirLight)
-  // 环境光填充阴影，强度 0.6
-  const ambLight = new THREE.AmbientLight(0xffffff, 0.6)
+  const hemiLight = new THREE.HemisphereLight(0xffffff, 0xcccccc, 1.0)
+  scene.add(hemiLight)
+  const ambLight = new THREE.AmbientLight(0xffffff, 0.5)
   scene.add(ambLight)
 
   const clock = new THREE.Clock()
@@ -146,51 +197,48 @@ export function createVrmScene(
       isBlinking: false,
     },
     expressionTransitions: new Map(),
-    userRotation: { x: 0, y: 0 },
-    // VRM 0.x 默认朝 -Z，相机在 +Z 看到背面 → 加 180° 偏移让模型正面朝向相机
-    modelBaseRotationY: Math.PI,
-    motionPlayer: createMotionPlayer(),
+    userRotation: { x: 0 },
+    cameraFit: null,
+    idleBounds: null,
     mixer: null,
     currentClipAction: null,
+    currentMotion: null,
+    motionStack: [],
+    nextIdleMotionIn: randomIdleMotionInterval(),
   }
 
   // 启动渲染循环
   const animate = () => {
     handle.rafId = requestAnimationFrame(animate)
     try {
-      // 限制 delta 最大值 0.1 秒
       const delta = Math.min(clock.getDelta(), 0.1)
-      // VRM 更新
       if (handle.vrm) {
         idleAnimTime += delta
 
-        // 1. clip 动画（Mixamo retarget）优先：mixer.update 会写入骨骼旋转
-        //    若 clip 正在播放，跳过程序化 motionPlayer，避免两者打架
+        // 1. 动作时长计时 + 栈恢复（在 mixer update 之前检查）
+        updateMotionStateMachine(handle, delta)
+
+        // 1.5 随机待机小动作调度（无动作时倒计时，到 0 播放 idle_ 小动作）
+        updateIdleMotionScheduler(handle, delta)
+
+        // 2. mixer 驱动 clip 动画：三种动作源都走 AnimationMixer
         const clipActive = handle.currentClipAction !== null && handle.currentClipAction.isRunning()
         if (handle.mixer) {
           handle.mixer.update(delta)
         }
-        if (!clipActive) {
-          // 2. 程序化动作播放器：应用基础姿态（手臂下垂）+ 当前动作叠加
-          updateMotionPlayer(handle.motionPlayer, handle.vrm, delta, idleAnimTime)
-        }
-        // 3. idle 微动画：呼吸 + 身体微摆 + 头部微摆
-        //    clip 播放时呼吸仍叠加（scale 不冲突），头部微摆只在无动作时应用
-        updateIdleAnimation(handle, delta, clipActive)
+        // 3. idle 微动画：呼吸 + applyBasePose（仅无动作时）
+        updateIdleAnimation(handle, clipActive)
         // 4. 眨眼 + 表情渐变
         updateBlink(handle, delta)
         updateExpressionTransitions(handle, delta)
         // 5. 动作播放期间禁用 LookAt，防止 vrm.update() 内部覆盖 head 骨骼旋转
         const lookAt = handle.vrm.lookAt
-        const motionActive = clipActive
-          || (handle.motionPlayer.current !== null && handle.motionPlayer.weight > 0.1)
         if (lookAt) {
-          lookAt.autoUpdate = !motionActive
+          lookAt.autoUpdate = !clipActive
         }
         // 6. VRM 内部更新（SpringBone 物理 + LookAt + Expression 插值）
         handle.vrm.update(delta)
       }
-      // 外部每帧回调
       if (handle.onTick) {
         handle.onTick(delta)
       }
@@ -205,21 +253,35 @@ export function createVrmScene(
 }
 
 /**
- * 更新待机微动画：呼吸 + 身体微摇摆。
+ * 更新待机微动画：呼吸 + applyBasePose。
  *
- * 与 pose/clip 系统的协作：
- *  - 呼吸（chest scale.y）：不冲突，始终应用
- *  - 身体摇摆（scene.rotation）：clip 播放时停止（clip 控制骨骼，scene 微摆会干扰）
- *  - 头部微摆（head rotation）：只在无动作时应用
+ * 设计原则：
+ *  - 呼吸（chest scale.y）：不冲突，始终应用（scale 不影响 SpringBone 物理）
+ *  - applyBasePose：仅无动作时应用，让手臂下垂（覆盖 mixer fade out 残留）
+ *  - 【不添加 spine/head 旋转微摆】——
+ *    SpringBone 物理基于 head/spine 的世界矩阵计算，每帧 set rotation 会让
+ *    世界矩阵抖动，SpringBone 被反复"甩"动，头发无法稳定下垂（散开飘起）。
+ *    头发/裙摆自然下垂需要 head/spine 保持稳定（rotation = 0）。
+ *    待机的"活气"由呼吸（scale.y）+ 自动眨眼 + 视线追踪提供。
  *
- * 用户手动旋转（userRotation）叠加在 base rotation 之上，不被 idle 覆盖。
+ * 关键修复（头发散开 bug）：
+ *  applyBasePose 改了骨骼 local rotation 后，必须立即 updateMatrixWorld(true)
+ *  刷新世界矩阵，否则下一步 vrm.update 内的 SpringBone 会读到陈旧世界矩阵
+ *  （上一帧的值），物理计算基于错误姿态 → 头发从散开态开始模拟。
+ *  xiaoyu 模型头发长/弹簧硬，对此问题放大最明显。
+ *
+ * 用户旋转（userRotation）：
+ *  - x（俯仰）：直接 set 到 scene.rotation.x
+ *  - y（偏航）：由鼠标事件直接累加到 scene.rotation.y（增量式），
+ *    updateIdleAnimation 不触碰 rotation.y，保留 vrm-loader 设置的基础朝向 +
+ *    鼠标事件累计的偏航
  */
-function updateIdleAnimation(handle: VrmSceneHandle, _delta: number, clipActive = false): void {
+function updateIdleAnimation(handle: VrmSceneHandle, clipActive = false): void {
   const vrm = handle.vrm
   if (!vrm?.humanoid) return
   const t = idleAnimTime
 
-  // 1. 呼吸：upperChest 或 chest 的 scale.y 微调（与 pose/clip 不冲突，不改 scale）
+  // 1. 呼吸：upperChest 或 chest 的 scale.y 微调
   const breathBone = vrm.humanoid.getNormalizedBoneNode('upperChest')
     ?? vrm.humanoid.getNormalizedBoneNode('chest')
     ?? vrm.humanoid.getNormalizedBoneNode('spine')
@@ -228,29 +290,22 @@ function updateIdleAnimation(handle: VrmSceneHandle, _delta: number, clipActive 
     breathBone.scale.y = breathScale
   }
 
-  // 2. 身体微摇摆 + 用户旋转叠加（scene 级别）
-  //    始终保留 modelBaseRotationY 基础偏移，确保模型正面朝向相机。
-  //    clip 播放时停止微摆（clip 控制骨骼，scene 旋转会干扰动画观感）
-  const baseY = handle.modelBaseRotationY
-  if (clipActive) {
-    vrm.scene.rotation.y = baseY + handle.userRotation.y
-    vrm.scene.rotation.x = handle.userRotation.x
-    vrm.scene.rotation.z = 0
-  } else {
-    const swayRot = Math.sin(t * Math.PI * 2 / 6.0) * 0.015
-    vrm.scene.rotation.y = baseY + handle.userRotation.y + swayRot
-    vrm.scene.rotation.x = handle.userRotation.x
-    vrm.scene.rotation.z = Math.sin(t * Math.PI * 2 / 7.0) * 0.01
+  // 2. 俯仰角（userRotation.x）：直接 set 到 scene.rotation.x
+  //    rotation.y 不触碰（保留 vrm-loader 的基础朝向 + 鼠标事件累加的偏航）
+  vrm.scene.rotation.x = handle.userRotation.x
+  vrm.scene.rotation.z = 0
+
+  // 3. 待机姿态（骨骼级别，仅无动作时应用）
+  if (!clipActive && !handle.currentMotion) {
+    applyBasePose(vrm)
   }
 
-  // 3. 头部微摆：只在无动作时应用（动作期间 head 由 pose/clip 系统控制）
-  if (!clipActive && !handle.motionPlayer.current) {
-    const headBone = vrm.humanoid.getNormalizedBoneNode('head')
-    if (headBone) {
-      headBone.rotation.y = Math.sin(t * Math.PI * 2 / 8.0) * 0.03
-      headBone.rotation.x = Math.sin(t * Math.PI * 2 / 11.0) * 0.015
-    }
-  }
+  // 4. 关键：强制刷新世界矩阵。
+  //    上面的 applyBasePose / breathBone.scale.y / scene.rotation.x 都改了 local 变换，
+  //    但 three.js 的 worldMatrix 是惰性更新的（renderer.render 时才批量更新）。
+  //    下一步 vrm.update 内的 SpringBone 会读取骨骼 worldMatrix 做物理计算，
+  //    若不刷新会读到上一帧的陈旧值 → 头发基于错误姿态模拟 → 散开飘起。
+  vrm.scene.updateMatrixWorld(true)
 }
 
 /** 随机生成下次眨眼间隔（秒） */
@@ -278,13 +333,11 @@ function updateBlink(handle: VrmSceneHandle, delta: number): void {
   } else {
     st.blinkProgress += delta / BLINK_DURATION
     if (st.blinkProgress >= 1) {
-      // 眨眼结束
       st.isBlinking = false
       st.blinkProgress = 0
       st.nextBlinkIn = randomBlinkInterval()
       vrm.expressionManager.setValue('blink', 0)
     } else {
-      // sin 曲线：0→1→0，闭眼在 progress=0.5 时达到最大
       const weight = Math.sin(st.blinkProgress * Math.PI)
       vrm.expressionManager.setValue('blink', weight)
     }
@@ -304,11 +357,9 @@ function updateExpressionTransitions(handle: VrmSceneHandle, delta: number): voi
   if (entries.size === 0) return
 
   for (const [name, tr] of entries) {
-    // 指数衰减：current += (target - current) * (1 - exp(-speed * delta))
     const factor = 1 - Math.exp(-tr.speed * delta)
     tr.current += (tr.target - tr.current) * factor
     vrm.expressionManager.setValue(name, tr.current)
-    // 已到达目标且目标为 0 时清理，避免 Map 无限增长
     if (tr.target === 0 && Math.abs(tr.current) < 0.001) {
       entries.delete(name)
     }
@@ -316,142 +367,107 @@ function updateExpressionTransitions(handle: VrmSceneHandle, delta: number): voi
 }
 
 /**
- * 加载 VRM 模型。
+ * 重新初始化 SpringBone（基于当前骨骼姿态记录初始态）。
  *
- * 使用 GLTFLoader + VRMLoaderPlugin，支持 VRM 0.x 和 1.0。
- * 加载后挂到 scene 上，更新 handle.vrm。
+ * 封装三步：applyBasePose → updateMatrixWorld → resetSpringBone。
+ * 调用时机：loadVrmModel 加载新模型后（模型 scale 恒 1、position 恒 0，
+ * 骨骼世界矩阵只受骨骼 local rotation 影响，之后不会再变，只需初始化一次）。
  *
  * @param handle 场景句柄
- * @param url .vrm 文件 URL（可用 convertFileSrc 或 petasset:// 协议）
+ */
+export function reinitSpringBone(handle: VrmSceneHandle): void {
+  const vrm = handle.vrm
+  if (!vrm) return
+  // 1. 应用基础姿态（手臂下垂），必须在 resetSpringBone 之前
+  applyBasePose(vrm)
+  // 2. 强制刷新世界矩阵（applyBasePose 只改 local rotation，worldMatrix 是陈旧的）
+  //    SpringBone.reset() 读取骨骼 worldMatrix 记录 _initialLocalRotation /
+  //    _currentTail / _prevTail，不刷新会基于错误姿态初始化 → 头发散开
+  vrm.scene.updateMatrixWorld(true)
+  // 3. 重置 SpringBone：基于当前骨骼世界矩阵重新记录初始态
+  resetSpringBone(vrm)
+}
+
+/**
+ * 加载 VRM 模型并挂到场景。
+ *
+ * 委托模型层 vrm-loader.ts 完成：
+ *  1. GLTFLoader + VRMLoaderPlugin 加载 .vrm
+ *  2. VRMUtils.rotateVRM0 自动适配版本（VRM 0.x 旋转 Math.PI，1.0 不旋转）
+ *  3. 修复纹理色彩空间
+ *  4. vrm.update(0) 初始化 SpringBone / LookAt / Expression
+ *
+ * 引擎层额外处理：
+ *  - 清除旧模型资源
+ *  - reinitSpringBone 让手臂下垂 + 基于下垂态重置 SpringBone（头发自然下垂）
+ *  - 测量待机姿态精确包围盒（idleBounds，穿透上报用，恒定）
+ *  - 摆相机一次（cameraFit，恒定；之后缩放只调窗口大小，相机永不移动）
+ *
+ * @param handle 场景句柄
+ * @param url .vrm 文件 URL
  * @returns 加载的 VRM 实例
  */
 export async function loadVrmModel(handle: VrmSceneHandle, url: string): Promise<VRM> {
-  const loader = new GLTFLoader()
-  loader.register((parser) => new VRMLoaderPlugin(parser))
-
-  const gltf = await loader.loadAsync(url)
-  const vrm = gltf.userData.vrm as VRM
-  if (!vrm) {
-    throw new Error('GLTF 文件不包含 VRM 数据')
-  }
-
   // 清除旧模型
   if (handle.vrm) {
     handle.scene.remove(handle.vrm.scene)
-    // 释放旧模型资源（几何体/材质/纹理）
-    disposeVrm(handle.vrm)
+    disposeVrmModel(handle.vrm)
   }
 
+  // 模型层加载（含版本适配 + SpringBone 初始化）
+  const vrm = await loadVrm(url)
   handle.scene.add(vrm.scene)
   handle.vrm = vrm
 
-  // 应用基础 Y 旋转偏移：VRM 0.x 默认朝 -Z，加 Math.PI 让正面朝向 +Z 的相机。
-  // 只旋转 scene 根节点，不触碰骨骼局部旋转，Mixamo 动作左右/前后不变。
-  vrm.scene.rotation.y = handle.modelBaseRotationY
+  // 实测体型档案并注入动作层（T-pose 状态下测量，reinitSpringBone 会改骨骼姿态，
+  // 必须先测）。两骨 IK（托腮/擦汗/捂脸等手到头动作）依赖肩位置/臂长/头部尺寸，
+  // 实测后才能适配高个/Q版不同比例模型。骨骼缺失时返回 null → 保持默认档案。
+  setBodyProfile(measureBodyProfile(vrm))
 
-  // 初始化 VRM：调用 update(0) 让 SpringBone / LookAt / Expression 进入稳定初始状态。
-  vrm.update(0)
+  // 清空 clip 缓存（clip 绑定到特定 VRM 骨骼，切换模型后需重新 retarget）
+  clearClipCache()
 
-  // 调试：打印模型朝向信息（包围盒 + head 骨骼世界坐标 + 相机位置）
-  debugModelOrientation(vrm)
+  // 重置 mixer（旧 mixer 绑定到旧 vrm.scene，需重建）
+  handle.mixer = null
+  handle.currentClipAction = null
+  handle.currentMotion = null
+  handle.motionStack = []
+  handle.nextIdleMotionIn = randomIdleMotionInterval()
+
+  // 重新初始化 SpringBone（基于下垂态记录初始态，内部已刷新世界矩阵）
+  reinitSpringBone(handle)
+
+  // 测量待机姿态精确包围盒（骨骼已下垂 + 世界矩阵已刷新，reinitSpringBone 保证）。
+  // 模型 scale/position 恒定，此包围盒终身有效（用户旋转 scene 时由上报方
+  // 用 matrixWorld 变换角点，包围盒本身不变）。
+  handle.idleBounds = measureVrmBoundsTight(vrm)
+
+  // 摆相机一次：基于待机包围盒取景，模型紧贴视野不裁剪。
+  // 之后缩放只调窗口像素尺寸（vrm-view.ts），相机永不移动。
+  const fit = computeCameraFit(handle.idleBounds, handle.camera.fov)
+  handle.cameraFit = fit
+  handle.camera.aspect = fit.aspect
+  handle.camera.updateProjectionMatrix()
+  handle.camera.position.set(fit.lookAt.x, fit.lookAt.y, fit.lookAt.z + fit.distance)
+  handle.camera.lookAt(fit.lookAt)
 
   return vrm
 }
 
-/**
- * 调试模型朝向：打印包围盒、head 骨骼位置、面部法线方向。
- *
- * 通过 head 骨骼的 Z 坐标判断面朝方向：
- *  - 若 head 在模型前侧（Z 较大），说明模型面朝 +Z
- *  - 若 head 在模型后侧（Z 较小），说明模型面朝 -Z
- */
-function debugModelOrientation(vrm: VRM): void {
-  const box = new THREE.Box3().setFromObject(vrm.scene)
-  const size = new THREE.Vector3()
-  box.getSize(size)
-  const center = new THREE.Vector3()
-  box.getCenter(center)
-  console.log('[VRM-Debug] 模型包围盒:', {
-    min: { x: box.min.x.toFixed(3), y: box.min.y.toFixed(3), z: box.min.z.toFixed(3) },
-    max: { x: box.max.x.toFixed(3), y: box.max.y.toFixed(3), z: box.max.z.toFixed(3) },
-    size: { x: size.x.toFixed(3), y: size.y.toFixed(3), z: size.z.toFixed(3) },
-    center: { x: center.x.toFixed(3), y: center.y.toFixed(3), z: center.z.toFixed(3) },
-  })
+// =====================================================================
+//  测量 / 视线 / 表情（供前端调用）
+// =====================================================================
 
-  // head 骨骼的世界坐标
-  const headBone = vrm.humanoid?.getNormalizedBoneNode('head')
-  if (headBone) {
-    const headWorld = new THREE.Vector3()
-    headBone.getWorldPosition(headWorld)
-    console.log('[VRM-Debug] head 骨骼世界坐标:', {
-      x: headWorld.x.toFixed(3), y: headWorld.y.toFixed(3), z: headWorld.z.toFixed(3),
-    })
-  }
-
-  // leftUpperArm vs rightUpperArm 判断左右
-  const leftArm = vrm.humanoid?.getNormalizedBoneNode('leftUpperArm')
-  const rightArm = vrm.humanoid?.getNormalizedBoneNode('rightUpperArm')
-  if (leftArm && rightArm) {
-    const lPos = new THREE.Vector3()
-    const rPos = new THREE.Vector3()
-    leftArm.getWorldPosition(lPos)
-    rightArm.getWorldPosition(rPos)
-    console.log('[VRM-Debug] leftUpperArm:', { x: lPos.x.toFixed(3), y: lPos.y.toFixed(3), z: lPos.z.toFixed(3) })
-    console.log('[VRM-Debug] rightUpperArm:', { x: rPos.x.toFixed(3), y: rPos.y.toFixed(3), z: rPos.z.toFixed(3) })
-  }
-
-  console.log('[VRM-Debug] 相机位置: (0, 1.35, +2.2)，看向 (0, 1.35, 0)')
-  console.log('[VRM-Debug] 若 head.z > 0 → 模型面朝 +Z（相机在 +Z 看到正面，无需偏移）')
-  console.log('[VRM-Debug] 若 head.z < 0 → 模型面朝 -Z（需要 modelBaseRotationY=Math.PI 翻转）')
-}
-
-/**
- * 测量 VRM 模型的轴对齐包围盒（AABB）。
- *
- * 用于计算窗口大小（窗口 = 模型显示尺寸 + 边距）。
- * 遍历所有 SkinnedMeshRenderer 的 boundingBox 合并。
- *
- * @param vrm VRM 实例
- * @returns 包围盒 { min: Vector3, max: Vector3, size: Vector3 }
- */
-export function measureVrmBounds(vrm: VRM): {
-  min: THREE.Vector3
-  max: THREE.Vector3
-  size: THREE.Vector3
-} {
-  const box = new THREE.Box3()
-  vrm.scene.traverse((obj) => {
-    if (obj.type === 'Mesh' || obj.type === 'SkinnedMesh') {
-      const mesh = obj as THREE.Mesh
-      const meshBox = new THREE.Box3().setFromObject(mesh)
-      box.union(meshBox)
-    }
-  })
-  // 如果模型为空，给个默认值
-  if (box.isEmpty()) {
-    box.set(new THREE.Vector3(-0.5, 0, -0.5), new THREE.Vector3(0.5, 1.5, 0.5))
-  }
-  const size = new THREE.Vector3()
-  box.getSize(size)
-  return { min: box.min, max: box.max, size }
-}
-
-/**
- * 视线追踪目标对象（复用单个 Object3D，避免每次 setLookAt 都创建新对象）。
- * three-vrm 的 VRMLookAt.target 要求是 Object3D，不是 Vector3。
- */
+/** 视线追踪目标对象（复用单个 Object3D） */
 let lookAtTarget: THREE.Object3D | null = null
 
 /**
  * 设置 VRM 视线追踪目标。
  *
- * three-vrm 的 VRMLookAt 会自动转动眼球和头部（如果模型支持）。
- * 内部复用同一个 Object3D，仅更新其 position。
- *
  * @param vrm VRM 实例
  * @param x 目标 X 坐标（世界坐标）
  * @param y 目标 Y 坐标（世界坐标）
- * @param z 目标 Z 坐标（世界坐标），默认 0（屏幕平面）
+ * @param z 目标 Z 坐标（世界坐标），默认 0
  */
 export function setLookAt(vrm: VRM, x: number, y: number, z = 0): void {
   if (!vrm.lookAt) return
@@ -459,26 +475,13 @@ export function setLookAt(vrm: VRM, x: number, y: number, z = 0): void {
     lookAtTarget = new THREE.Object3D()
   }
   lookAtTarget.position.set(x, y, z)
-  // 首次设置时挂到 scene 根，否则 three-vrm 无法读取世界坐标
   if (!lookAtTarget.parent) {
     vrm.scene.parent?.add(lookAtTarget)
   }
   vrm.lookAt.target = lookAtTarget
 }
 
-/**
- * 设置 VRM 表情权重。
- *
- * VRM 1.0 标准表情预设：
- *  - happy / angry / sad / surprised / relaxed
- *  - aa / ih / ou / ee / oh（口型）
- *  - blink / blinkLeft / blinkRight
- *  - lookUp / lookDown / lookLeft / lookRight
- *
- * @param vrm VRM 实例
- * @param name 表情名（见上方预设列表）
- * @param weight 权重 0~1
- */
+/** 设置 VRM 表情权重 */
 export function setExpression(vrm: VRM, name: string, weight: number): void {
   if (vrm.expressionManager) {
     vrm.expressionManager.setValue(name, weight)
@@ -486,93 +489,7 @@ export function setExpression(vrm: VRM, name: string, weight: number): void {
 }
 
 /**
- * 播放程序化动作（通过 motionPlayer 驱动）。
- *
- * 启动新动作时清空 expressionTransitions，防止上一轮 setExpressionWithFade 的
- * 渐变值覆盖新动作的 applyExpression 设置。
- *
- * 注意：若有 clip 动画正在播放，会先停止 clip 再走程序化动作。
- *
- * @param handle 场景句柄
- * @param motionName 动作名（wave/nod/shakehead/happy/shy/thinking/surprised/dance/sit/bow）
- */
-export function playVrmMotion(handle: VrmSceneHandle, motionName: string): boolean {
-  // 若有 clip 在播，先停止 clip（fade out）
-  if (handle.currentClipAction) {
-    handle.currentClipAction.fadeOut(0.2)
-    handle.currentClipAction = null
-  }
-  handle.expressionTransitions.clear()
-  return playPoseMotion(handle.motionPlayer, motionName)
-}
-
-/**
- * 播放 Mixamo clip 动画。
- *
- * 通过 AnimationMixer 驱动，clip 优先于程序化 motionPlayer。
- * 播放 clip 时会停止 motionPlayer，避免两者打架。
- *
- * @param handle 场景句柄
- * @param motionName 动画名（对应 resources/pet/animations/<name>.fbx）
- * @param loop 是否循环
- * @returns 是否成功加载并播放
- */
-export async function playVrmClipMotion(
-  handle: VrmSceneHandle,
-  motionName: string,
-  loop: boolean,
-): Promise<boolean> {
-  if (!handle.vrm) return false
-
-  try {
-    // 获取动画文件路径（后端在 resources/pet/animations/ 下查找 .fbx / .vrma）
-    const { invoke } = await import('@tauri-apps/api/core')
-    const { convertFileSrc } = await import('@tauri-apps/api/core')
-    const absPath: string = await invoke('get_animation_path', { name: motionName })
-    const url = convertFileSrc(absPath)
-
-    // 根据扩展名选择加载器：
-    //  - .vrma：VRM Animation 官方格式，用 VRMAnimationLoaderPlugin 自动对齐 humanoid
-    //  - .fbx：Mixamo FBX，需要手动 retarget mixamorigXXX → VRM humanoid 骨骼
-    const ext = absPath.toLowerCase().split('.').pop() ?? ''
-    const clip = ext === 'vrma'
-      ? await loadVrmaClip(handle.vrm, url, motionName)
-      : await loadMixamoClip(handle.vrm, url, motionName)
-
-    // 初始化 mixer（首次播放时创建）
-    if (!handle.mixer) {
-      handle.mixer = new THREE.AnimationMixer(handle.vrm.scene)
-    }
-
-    // 停止程序化动作
-    stopPoseMotion(handle.motionPlayer)
-    handle.expressionTransitions.clear()
-
-    // 播放 clip
-    handle.currentClipAction = playClip(
-      handle.mixer,
-      handle.currentClipAction,
-      clip,
-      loop,
-    )
-    return true
-  } catch (e) {
-    console.error(`[VRM] 播放 clip 动画失败 ${motionName}:`, e)
-    return false
-  }
-}
-
-/** 停止当前所有动作（clip + pose，开始 fade out） */
-export function stopVrmMotion(handle: VrmSceneHandle): void {
-  if (handle.currentClipAction) {
-    handle.currentClipAction.fadeOut(0.2)
-    handle.currentClipAction = null
-  }
-  stopPoseMotion(handle.motionPlayer)
-}
-
-/**
- * 带渐变的表情设置（通过场景句柄的 expressionTransitions 驱动）。
+ * 带渐变的表情设置（通过 expressionTransitions 驱动）。
  *
  * @param handle 场景句柄
  * @param name 表情名
@@ -590,59 +507,421 @@ export function setExpressionWithFade(
     existing.target = targetWeight
     existing.speed = fadeSpeed
   } else {
-    // 从当前权重开始渐变（读取 expressionManager 的当前值）
     const current = handle.vrm?.expressionManager?.getValue(name) ?? 0
     handle.expressionTransitions.set(name, { current, target: targetWeight, speed: fadeSpeed })
   }
 }
 
+// =====================================================================
+//  动作播放统一管线（三种动作源 → VRMAnimation → createVRMAnimationClip → AnimationMixer）
+// =====================================================================
+
 /**
- * 释放 VRM 模型资源。
+ * clip 缓存：name → AnimationClip（避免重复加载 + retarget / 转换）。
  *
- * 遍历模型所有 Mesh，释放几何体/材质/纹理，避免内存泄漏。
+ * 三种来源共享：
+ *  - vrm-fbx.ts 的 loadMixamoClip（FBX retarget）
+ *  - vrm-vrma.ts 的 loadVrmaClip（.vrma 加载）
+ *  - 本文件的 pose clip（poseMotionToVRMAnimation → createVRMAnimationClip）
+ */
+const clipCache = new Map<string, THREE.AnimationClip>()
+
+/** 获取 clip 缓存（vrm-fbx.ts / vrm-vrma.ts 使用） */
+export function getClipCache(): Map<string, THREE.AnimationClip> {
+  return clipCache
+}
+
+/** 清空 clip 缓存（切换模型时调用，clip 绑定到特定 VRM 骨骼） */
+export function clearClipCache(): void {
+  clipCache.clear()
+}
+
+/**
+ * 在 VRM 上播放 clip（AnimationMixer 驱动，支持 fade in/out）。
+ *
+ * 一次性动画播完保持末帧（clampWhenFinished），循环动画重复播放。
+ */
+export function playClip(
+  mixer: THREE.AnimationMixer,
+  currentAction: THREE.AnimationAction | null,
+  clip: THREE.AnimationClip,
+  loop: boolean,
+  fadeTime = 0.3,
+): THREE.AnimationAction {
+  if (currentAction) {
+    currentAction.fadeOut(fadeTime)
+  }
+  const action = mixer.clipAction(clip)
+  action.setLoop(loop ? THREE.LoopRepeat : THREE.LoopOnce, 1)
+  action.clampWhenFinished = true
+  action.reset().fadeIn(fadeTime).play()
+  return action
+}
+
+// =====================================================================
+//  随机待机小动作调度器
+// =====================================================================
+
+/** 随机待机小动作间隔范围（秒）：避免过于频繁打扰，也避免长期僵住 */
+const IDLE_MOTION_INTERVAL_MIN = 12
+const IDLE_MOTION_INTERVAL_MAX = 30
+
+/** 随机生成下次待机小动作间隔（秒） */
+function randomIdleMotionInterval(): number {
+  return IDLE_MOTION_INTERVAL_MIN + Math.random() * (IDLE_MOTION_INTERVAL_MAX - IDLE_MOTION_INTERVAL_MIN)
+}
+
+/**
+ * 待机小动作清单（idle_ 前缀，vrm-pose.ts 中定义）。
+ * 仅调度器内部使用：不进后端 VRM_BUILTIN_MOTIONS 能力清单，不对用户/AI 暴露。
+ */
+const IDLE_MOTION_NAMES = Object.keys(MOTION_LIBRARY).filter((n) => n.startsWith('idle_'))
+
+/**
+ * 随机待机小动作调度器（每帧调用）。
+ *
+ * 无动作播放时倒计时，到 0 随机播放一个 idle_ 前缀小动作（vrm-pose.ts）。
+ * 任何动作播放期间（含 fade out）持续重置倒计时，保证：
+ *  - 刚播完动作不会立刻又动（间隔重新计）
+ *  - 小动作被用户动作打断后不恢复（isIdle 不压栈，播完用户动作直接回待机）
+ */
+function updateIdleMotionScheduler(handle: VrmSceneHandle, delta: number): void {
+  // 有动作播放（含 fade out 中）：重置倒计时，不调度
+  if (handle.currentMotion !== null) {
+    handle.nextIdleMotionIn = randomIdleMotionInterval()
+    return
+  }
+  handle.nextIdleMotionIn -= delta
+  if (handle.nextIdleMotionIn > 0) return
+  handle.nextIdleMotionIn = randomIdleMotionInterval()
+  if (IDLE_MOTION_NAMES.length === 0) return
+  // 随机选一个 idle 小动作（不经压栈路径，栈本来就是空的）
+  const name = IDLE_MOTION_NAMES[Math.floor(Math.random() * IDLE_MOTION_NAMES.length)]
+  playVrmPoseMotionInternal(handle, name, 0, true)
+}
+
+/**
+ * 动作时长计时 + 栈恢复状态机（每帧在 mixer update 之前调用）。
+ *
+ * 职责：
+ *  1. 累加当前动作的 elapsed
+ *  2. 检测时长超限 → 启动 fade out
+ *  3. 检测 fade out 完成 → 重置骨骼 + 弹栈恢复上一个动作（或回待机）
+ */
+function updateMotionStateMachine(handle: VrmSceneHandle, delta: number): void {
+  const meta = handle.currentMotion
+  if (!meta) return
+
+  if (meta.fadingOut) {
+    meta.fadeOutElapsed += delta
+    if (meta.fadeOutElapsed >= FADE_OUT_TIME) {
+      if (handle.currentClipAction) {
+        handle.currentClipAction.stop()
+        handle.currentClipAction = null
+      }
+      if (handle.vrm?.humanoid) {
+        handle.vrm.humanoid.resetNormalizedPose()
+      }
+      restoreFromStack(handle)
+    }
+    return
+  }
+
+  meta.elapsed += delta
+  if (meta.duration > 0 && meta.elapsed >= meta.duration) {
+    meta.fadingOut = true
+    meta.fadeOutElapsed = 0
+    if (handle.currentClipAction) {
+      handle.currentClipAction.fadeOut(FADE_OUT_TIME)
+    }
+  }
+}
+
+/**
+ * 从动作栈恢复上一个被中断的动作。
+ *
+ * 弹栈后：
+ *  - 栈非空：恢复栈顶动作（从头播放，剩余时长 = duration - elapsed）
+ *  - 栈空：清空 currentMotion，回待机（idle 的 applyBasePose 接管）
+ */
+function restoreFromStack(handle: VrmSceneHandle): void {
+  handle.currentMotion = null
+  const entry = handle.motionStack.pop()
+  if (!entry) return
+
+  const remaining = Math.max(0.5, entry.duration - entry.elapsed)
+  if (entry.source === 'file') {
+    void playVrmClipMotionInternal(handle, entry.name, entry.loop, remaining)
+  } else {
+    playVrmPoseMotionInternal(handle, entry.name, remaining)
+  }
+}
+
+/**
+ * 把当前动作压栈（被新动作中断时调用）。
+ * 若当前动作正在 fade out，不压栈。
+ */
+function pushCurrentToStack(handle: VrmSceneHandle): void {
+  const meta = handle.currentMotion
+  // 待机小动作（isIdle）被中断时不压栈：播完新动作直接回待机，不恢复小动作
+  if (!meta || meta.fadingOut || meta.isIdle) return
+  handle.motionStack.push({
+    name: meta.name,
+    elapsed: meta.elapsed,
+    duration: meta.duration,
+    loop: meta.loop,
+    source: meta.source,
+  })
+  while (handle.motionStack.length > 3) {
+    handle.motionStack.shift()
+  }
+}
+
+/**
+ * 播放程序化动作（vrm-pose.ts 定义的 wave/nod/shakehead 等）。
+ *
+ * 把 MotionDef 转 VRMAnimation → createVRMAnimationClip → AnimationMixer，
+ * 与 FBX/VRMA 走完全相同的管线，由 pixiv 库统一处理坐标系镜像。
+ *
+ * @param handle 场景句柄
+ * @param motionName 动作名
+ * @param duration 最大时长（秒）。0 = 用动作定义的 duration；>0 = 限时
+ * @param restorePolicy 0=恢复先前动作（压栈），1=回待机（清栈）
+ */
+export function playVrmMotion(
+  handle: VrmSceneHandle,
+  motionName: string,
+  duration = 0,
+  restorePolicy = 0,
+): boolean {
+  if (restorePolicy === 0) {
+    pushCurrentToStack(handle)
+  } else {
+    handle.motionStack = []
+  }
+  return playVrmPoseMotionInternal(handle, motionName, duration)
+}
+
+/** pose 动作播放内部实现（不处理压栈）。isIdle 标记待机小动作（被中断不压栈恢复） */
+function playVrmPoseMotionInternal(
+  handle: VrmSceneHandle,
+  motionName: string,
+  duration: number,
+  isIdle = false,
+): boolean {
+  if (!handle.vrm) return false
+
+  const def = MOTION_LIBRARY[motionName]
+  if (!def) {
+    console.warn(`[VRM] 未知 pose 动作: ${motionName}`)
+    return false
+  }
+
+  try {
+    const cacheKey = `pose:${motionName}`
+    let clip = clipCache.get(cacheKey)
+    if (!clip) {
+      const vrmAnimation = poseMotionToVRMAnimation(def)
+      clip = createVRMAnimationClip(vrmAnimation, handle.vrm)
+      clip.name = motionName
+      clipCache.set(cacheKey, clip)
+    }
+
+    if (!handle.mixer) {
+      handle.mixer = new THREE.AnimationMixer(handle.vrm.scene)
+    }
+
+    handle.expressionTransitions.clear()
+    handle.currentClipAction = playClip(
+      handle.mixer,
+      handle.currentClipAction,
+      clip,
+      def.loop,
+    )
+
+    const effectiveDuration = duration > 0
+      ? duration
+      : (def.loop ? 0 : def.duration)
+
+    handle.currentMotion = {
+      name: motionName,
+      elapsed: 0,
+      duration: effectiveDuration,
+      loop: def.loop,
+      source: 'pose',
+      fadingOut: false,
+      fadeOutElapsed: 0,
+      isIdle,
+    }
+    return true
+  } catch (e) {
+    console.error(`[VRM] 播放 pose 动作失败 ${motionName}:`, e)
+    return false
+  }
+}
+
+/**
+ * 播放 clip 动画（FBX/VRMA 文件）。
+ *
+ * @param handle 场景句柄
+ * @param motionName 动画名（对应 resources/pet/animations/<name>.fbx|.vrma）
+ * @param loop 是否循环
+ * @param duration 最大时长（秒）。0 = 用 clip 自身时长或无限循环；>0 = 限时
+ * @param restorePolicy 0=恢复先前动作（压栈），1=回待机（清栈）
+ */
+export async function playVrmClipMotion(
+  handle: VrmSceneHandle,
+  motionName: string,
+  loop: boolean,
+  duration = 0,
+  restorePolicy = 0,
+): Promise<boolean> {
+  if (restorePolicy === 0) {
+    pushCurrentToStack(handle)
+  } else {
+    handle.motionStack = []
+  }
+  return playVrmClipMotionInternal(handle, motionName, loop, duration)
+}
+
+/** file clip 播放内部实现（不处理压栈） */
+async function playVrmClipMotionInternal(
+  handle: VrmSceneHandle,
+  motionName: string,
+  loop: boolean,
+  duration: number,
+): Promise<boolean> {
+  if (!handle.vrm) return false
+
+  try {
+    const { invoke } = await import('@tauri-apps/api/core')
+    const { convertFileSrc } = await import('@tauri-apps/api/core')
+    const absPath: string = await invoke('get_animation_path', { name: motionName })
+    const url = convertFileSrc(absPath)
+
+    const ext = absPath.toLowerCase().split('.').pop() ?? ''
+    const clip = ext === 'vrma'
+      ? await loadVrmaClip(handle.vrm, url, motionName)
+      : await loadMixamoClip(handle.vrm, url, motionName)
+
+    if (!handle.mixer) {
+      handle.mixer = new THREE.AnimationMixer(handle.vrm.scene)
+    }
+
+    handle.expressionTransitions.clear()
+    handle.currentClipAction = playClip(
+      handle.mixer,
+      handle.currentClipAction,
+      clip,
+      loop,
+    )
+
+    const effectiveDuration = duration > 0
+      ? duration
+      : (loop ? 0 : clip.duration)
+
+    handle.currentMotion = {
+      name: motionName,
+      elapsed: 0,
+      duration: effectiveDuration,
+      loop,
+      source: 'file',
+      fadingOut: false,
+      fadeOutElapsed: 0,
+      isIdle: false,
+    }
+    return true
+  } catch (e) {
+    console.error(`[VRM] 播放 clip 动画失败 ${motionName}:`, e)
+    return false
+  }
+}
+
+/** 停止当前所有动作并清空栈（立即回待机） */
+export function stopVrmMotion(handle: VrmSceneHandle): void {
+  handle.motionStack = []
+  handle.currentMotion = null
+  if (handle.currentClipAction) {
+    handle.currentClipAction.fadeOut(0.2)
+    handle.currentClipAction = null
+  }
+  if (handle.vrm?.humanoid) {
+    handle.vrm.humanoid.resetNormalizedPose()
+  }
+}
+
+/**
+ * 释放 VRM 模型资源（委托模型层）。
  * 切换模型时调用。
  */
 export function disposeVrm(vrm: VRM): void {
-  vrm.scene.traverse((obj) => {
-    if (obj.type === 'Mesh' || obj.type === 'SkinnedMesh') {
-      const mesh = obj as THREE.Mesh
-      mesh.geometry?.dispose()
-      const material = mesh.material
-      if (Array.isArray(material)) {
-        material.forEach((m) => disposeMaterial(m))
-      } else if (material) {
-        disposeMaterial(material)
-      }
-    }
-  })
-  // 清空 clip 缓存：clip 绑定到特定 VRM 骨骼，切换模型后需重新 retarget
+  disposeVrmModel(vrm)
   clearClipCache()
 }
 
-function disposeMaterial(mat: THREE.Material): void {
-  // 释放材质的纹理
-  const anyMat = mat as THREE.Material & {
-    map?: THREE.Texture | null
-    normalMap?: THREE.Texture | null
-    roughnessMap?: THREE.Texture | null
-    metalnessMap?: THREE.Texture | null
-    emissiveMap?: THREE.Texture | null
-  }
-  for (const tex of [
-    anyMat.map,
-    anyMat.normalMap,
-    anyMat.roughnessMap,
-    anyMat.metalnessMap,
-    anyMat.emissiveMap,
-  ]) {
-    tex?.dispose()
-  }
-  mat.dispose()
+// =====================================================================
+//  鼠标穿透：raycast 精确命中检测（替代旧 AABB 包围盒方案）
+// =====================================================================
+
+/** 复用的射线检测器（避免每次分配） */
+const hoverRaycaster = new THREE.Raycaster()
+/** 复用的 NDC 向量 */
+const hoverNdc = new THREE.Vector2()
+
+/** boundingSphere 上次刷新时间戳（同帧多次 hitTest 只刷新一次，见下） */
+let lastSphereInvalidateAt = 0
+
+/**
+ * 让 SkinnedMesh 的 boundingSphere 缓存失效（raycast 时按当前姿态重算）。
+ *
+ * 为什么需要：three.js 的 SkinnedMesh.raycast 先用 boundingSphere 快速剔除，
+ * 而 sphere 只在首次 raycast 时计算并缓存（null 才重算）。待机姿态算的 sphere
+ * 偏小（手臂下垂），动作中手臂举到 sphere 外时射线会被错误剔除 → hover 漏检。
+ * 置 null 后 raycast 内部 computeBoundingSphere() 会按当前骨骼姿态重算。
+ *
+ * 性能：全顶点 applyBoneTransform 约 0.5-1ms（3 万顶点模型）。同帧去重：
+ * Pet.vue 的多点采样在同一微任务内连续调用多次 hitTest，只刷新一次。
+ */
+function invalidateRaycastSpheres(vrm: VRM): void {
+  const now = performance.now()
+  if (now - lastSphereInvalidateAt < 15) return
+  lastSphereInvalidateAt = now
+  vrm.scene.traverse((obj) => {
+    const sm = obj as THREE.SkinnedMesh
+    if (sm.isSkinnedMesh) {
+      // three r185 类型声明 boundingSphere 非空，但运行时 raycast 以 null 触发重算
+      //（SkinnedMesh.raycast: if (boundingSphere === null) computeBoundingSphere()）
+      ;(sm as { boundingSphere: THREE.Sphere | null }).boundingSphere = null
+    }
+  })
+}
+
+/**
+ * 射线检测鼠标是否悬停在 VRM 模型 mesh 上（三角形级精确）。
+ *
+ * 替代旧 AABB 包围盒方案：旧方案上报模型矩形，矩形内空白区域（手臂两侧、
+ * 头与肩之间）也被判为"在模型上"→ 空白处不穿透。raycast 逐三角形精确命中，
+ * 空白处恢复穿透。
+ *
+ * 性能：SkinnedMesh.raycast 先测 boundingSphere 快速剔除，只有射线真正穿过
+ * mesh 时才逐三角形测试。~60Hz 调用对几万顶点模型开销可忽略。
+ *
+ * @param handle 场景句柄
+ * @param ndcX 鼠标 NDC 坐标 x（[-1, 1]，相对 canvas）
+ * @param ndcY 鼠标 NDC 坐标 y（[-1, 1]，相对 canvas）
+ * @returns true = 命中模型任意 mesh
+ */
+export function hitTestVrmModel(handle: VrmSceneHandle, ndcX: number, ndcY: number): boolean {
+  const vrm = handle.vrm
+  if (!vrm) return false
+  invalidateRaycastSpheres(vrm)
+  hoverNdc.set(ndcX, ndcY)
+  hoverRaycaster.setFromCamera(hoverNdc, handle.camera)
+  return hoverRaycaster.intersectObject(vrm.scene, true).length > 0
 }
 
 /**
  * 销毁 VRM 渲染场景。
- *
  * 停止渲染循环 + 释放模型资源 + 释放渲染器。
  */
 export function destroyVrmScene(handle: VrmSceneHandle): void {
@@ -651,7 +930,7 @@ export function destroyVrmScene(handle: VrmSceneHandle): void {
     handle.rafId = null
   }
   if (handle.vrm) {
-    disposeVrm(handle.vrm)
+    disposeVrmModel(handle.vrm)
     handle.scene.remove(handle.vrm.scene)
     handle.vrm = null
   }

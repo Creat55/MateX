@@ -112,6 +112,11 @@ impl<'a> RenderContext<'a> {
         if utf16.is_empty() {
             return;
         }
+        // 退化 rect（宽/高 <= 0）会让 D2D 裁剪矩形无效；此时不压栈也不绘制，
+        // 保证 Push/Pop 严格配对。
+        if rect.w <= 0 || rect.h <= 0 {
+            return;
+        }
 
         let clip_rect = D2D_RECT_F {
             left: rect.x as f32,

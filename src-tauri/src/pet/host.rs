@@ -18,8 +18,7 @@ use std::sync::OnceLock;
 
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::pet::motion_defs;
-use crate::pet::motion_store;
+use crate::pet::capabilities;
 use crate::pet::PetMotionRequest;
 use crate::PetUserVisible;
 
@@ -49,7 +48,7 @@ fn app_handle() -> Option<&'static AppHandle> {
 ///   1. 校验 motion_name 非空 + UTF-8 解码
 ///   2. 检查桌面伴侣可见性（PetUserVisible）：用户隐藏时返回 1
 ///   3. 检查 pet 窗口存在且可见
-///   4. 校验 motion_name 是已知动作（emotion 别名 / hiyori_* / promptsoul_ai_*）
+///   4. 校验 motion_name 是已知动作（程序化动作 / clip 文件 / 历史 AI 前缀）
 ///   5. emit `pet-motion-request` 事件到所有窗口（前端 Pet.vue 监听并播放）
 pub extern "C" fn request_pet_motion(
     motion_name: *const std::ffi::c_char,
@@ -92,8 +91,8 @@ pub extern "C" fn request_pet_motion(
         return 1;
     }
 
-    // 5. 校验动作名（emotion 别名 / hiyori_* / promptsoul_ai_*）
-    if !is_known_motion_name(&name) {
+    // 5. 校验动作名（程序化动作 / clip 文件 / 历史 AI 前缀）
+    if !capabilities::is_known_motion_name(app, &name) {
         return 2;
     }
 
@@ -110,62 +109,9 @@ pub extern "C" fn request_pet_motion(
     0
 }
 
-/// 判断 motion_name 是否是已知动作（emotion 别名 / builtin motionId / authored motionId）
-///
-/// 注意：authored motionId（promptsoul_ai_*）只在运行时落盘后存在，
-/// 此处仅做前缀校验，前端 Pet.vue 收到事件后会再校验模型是否真的有此动作。
-fn is_known_motion_name(name: &str) -> bool {
-    // emotion 别名或 hiyori_* builtin
-    if motion_defs::is_known_motion(name) {
-        return true;
-    }
-    // AI 生成动作：promptsoul_ai_<slug>_<4hex>（新格式）或 promptsoul_ai_<12hex>（旧格式）
-    // 此处仅做前缀 + 非空后缀校验，前端 Pet.vue 收到事件后会再校验模型是否真的有此动作
-    if let Some(suffix) = name.strip_prefix("promptsoul_ai_") {
-        if !suffix.is_empty() {
-            return true;
-        }
-    }
-    false
-}
-
-/// 通知前端动作列表变化（生成/删除 authored 动作后调用）
-///
-/// 前端 Pet.vue / PetCompanion.vue 监听此事件后刷新动作按钮列表。
-pub fn emit_motion_list_changed(app: &AppHandle) {
-    let _ = app.emit("pet-motion-list-changed", ());
-}
-
 /// 通知前端模型切换（切换模型后调用）
 ///
-/// 前端 Pet.vue 监听此事件后重新加载 Live2DModel。
+/// 前端 Pet.vue 监听此事件后重新加载 VRM 模型。
 pub fn emit_model_changed(app: &AppHandle, model_name: &str) {
     let _ = app.emit("pet-model-changed", model_name.to_string());
-}
-
-/// 通知前端刷新 capabilities（生成/删除动作后，前端可能需要重新读取 authored 列表）
-pub fn emit_capabilities_changed(app: &AppHandle) {
-    let _ = app.emit("pet-capabilities-changed", ());
-}
-
-/// 校验 motion_name 是否可用（给 host_api 用，避免运行时错误）
-///
-/// 与 is_known_motion_name 区别：此函数还会读取 authored 动作文件，
-/// 校验 promptsoul_ai_* 是否真的存在于当前模型的 motion/authored/ 目录。
-pub fn validate_motion_for_model(
-    app: &AppHandle,
-    model_name: &str,
-    motion_name: &str,
-) -> bool {
-    if motion_defs::is_known_motion(motion_name) {
-        return true;
-    }
-    if !motion_name.starts_with("promptsoul_ai_") {
-        return false;
-    }
-    // 读盘校验
-    match motion_store::list_authored_motions(app, model_name) {
-        Ok(list) => list.iter().any(|m| m.motion_id == motion_name),
-        Err(_) => false,
-    }
 }

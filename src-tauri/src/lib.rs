@@ -25,9 +25,9 @@ use crate::monitor::init_taskbar_monitor;
 use crate::monitor::plugin_manager::plugin_handle::SafePluginInfo;
 use crate::monitor::plugin_manager::PluginManager;
 use crate::monitor::taskbar::engine::Align;
+use crate::pet::capabilities;
 use crate::pet::chat::{self, HistoryMessage};
-use crate::pet::motion_api;
-use crate::pet::motion_store::{self, MotionCapabilities};
+use crate::pet::vrm_resources::{self, MotionCapabilities};
 
 // =====================================================================
 //  Tauri Commands
@@ -37,24 +37,29 @@ use crate::pet::motion_store::{self, MotionCapabilities};
 //  按功能分组：桌面伴侣穿透 → 插件 → metric 开关 → v2 配置 → 对齐 → DisplayState → 自启 → 关于
 // =====================================================================
 
-// ===== 桌面伴侣鼠标穿透：Rust 后台巡逻犬 + AABB 碰撞盒 =====
+// ===== 桌面伴侣鼠标穿透：前端 raycast 精确命中 + Rust 后台巡逻犬 =====
 //
 // 原理：前端 setIgnoreCursorEvents(true) 后会收不到事件，无法检测鼠标移回。
-// 改为 Rust 后端主动轮询全局鼠标坐标（Win32 GetCursorPos + ScreenToClient），
-// 与前端上报的桌面伴侣矩形做 AABB 碰撞：
-//   鼠标在桌面伴侣矩形内 → setIgnoreCursorEvents(false) 接收点击
-//   鼠标在桌面伴侣矩形外 → setIgnoreCursorEvents(true) 穿透到桌面
+// 旧方案是 Rust 轮询全局鼠标坐标与前端上报的 AABB 矩形做碰撞，但矩形内空白
+// 区域（手臂两侧、头与肩之间）也被判为"在模型上"→ 空白处不穿透。
 //
-// 坐标系对齐（关键）：
-//   - 前端上报：逻辑像素，相对窗口客户区左上角（Canvas 坐标）
-//   - Win32 GetCursorPos：物理像素，屏幕全局坐标
-//   - ScreenToClient：物理像素，相对窗口客户区左上角
-//   - 转换：逻辑 × scale_factor = 物理，两者对齐后做 AABB
+// 新方案：前端用 Tauri cursorPosition() 拿全局鼠标坐标，换算 NDC 后对模型做
+// raycast 逐三角形精确命中，只上报 hover 布尔值：
+//   hover=true（鼠标在模型上） → patrol setIgnoreCursorEvents(false) 接收点击
+//   hover=false（鼠标在空白处）→ patrol setIgnoreCursorEvents(true) 穿透到桌面
 
-/// 前端上报的桌面伴侣矩形（逻辑像素，相对 pet 窗口客户区）+ 拖拽标志。
-/// 拖拽中禁止穿透切换，否则窗口会从鼠标下"滑走"。
-/// 仅在 lib.rs 内使用（update_pet_bounds 命令写、巡逻犬线程读），不外暴露。
-struct PetBounds(Mutex<(f64, f64, f64, f64, bool)>); // x, y, w, h, dragging
+/// 前端上报的悬停状态（raycast 精确命中模型）+ 拖拽标志 + 模型矩形。
+/// hover/dragging 用于穿透控制和拖拽兜底；model_rect 用于巡逻线程 AABB 粗判
+/// （检测光标是否进入模型区域，触发 enter/leave 事件）。
+pub struct PetHover(pub Mutex<PetHoverState>);
+
+pub struct PetHoverState {
+    pub hover: bool,
+    pub dragging: bool,
+    /// 模型在窗口客户区的矩形（逻辑像素），用于巡逻线程 AABB 粗判。
+    /// None 表示模型未加载。
+    pub model_rect: Option<(f64, f64, f64, f64)>, // x, y, width, height
+}
 
 /// 桌面伴侣用户期望可见性（托盘开/关）。
 /// 全屏检测会在此基础上临时隐藏：实际可见 = user_visible && !fullscreen。
@@ -62,9 +67,23 @@ struct PetBounds(Mutex<(f64, f64, f64, f64, bool)>); // x, y, w, h, dragging
 pub struct PetUserVisible(pub std::sync::atomic::AtomicBool);
 
 #[tauri::command]
-fn update_pet_bounds(x: f64, y: f64, width: f64, height: f64, dragging: bool, state: State<PetBounds>) {
+fn update_pet_hover(
+    hover: bool,
+    dragging: bool,
+    model_rect: Option<(f64, f64, f64, f64)>,
+    state: State<PetHover>,
+) {
     let mut b = state.0.lock().unwrap();
-    *b = (x, y, width, height, dragging);
+    // model_rect 为 None 时保留原值：hover/dragging 是高频状态变更（每次鼠标进出/拖拽都调），
+    // model_rect 只在模型加载/窗口尺寸变化时更新，两者生命周期不同。
+    // 若整体覆盖，前端 mouseup 时调用 updatePetHover(false, false) 不传矩形 → model_rect 被清空
+    // → 巡逻线程跳过 AABB 检测 → 永远不再 emit pet-cursor-enter → 只能拖动一次的 bug。
+    let preserved_rect = model_rect.or(b.model_rect);
+    *b = PetHoverState {
+        hover,
+        dragging,
+        model_rect: preserved_rect,
+    };
 }
 
 // ===== 插件元信息 + metric 开关 =====
@@ -130,6 +149,10 @@ fn set_metric_enabled(
     // 根据新数据重算所有插件的 mask + 渲染顺序索引（采集线程下次 tick 即生效）
     plugin_manager.update_masks(&state.metrics);
     plugin_manager.update_order(&state.metrics);
+    // 同步刷新 v3 输入分发表：被关闭插件的键盘/剪贴板回调立即从表移除，
+    // 后台不再响应（不装/卸物理钩子，仅更新函数指针表，开销极小）。
+    crate::monitor::input::refresh_keyboard(plugin_manager.collect_keyboard_hooks());
+    crate::monitor::input::refresh_clipboard(plugin_manager.collect_clipboard_hooks());
     drop(state);
     save_settings_to_disk(&app)?;
     // metric 开关变化会改变 cells 数量 → 窗口宽度需调整，立即触发 reposition
@@ -351,12 +374,12 @@ fn set_pet_visible(app: tauri::AppHandle, visible: bool) -> Result<(), AppError>
 }
 
 // =====================================================================
-//  桌面伴侣伴侣相关命令（前端"桌面伴侣"页 + Pet.vue 渲染窗口共用）
+//  桌面伴侣相关命令（前端"桌面伴侣"页 + Pet.vue 渲染窗口共用）
 //  ---------------------------------------------------------------------
 //
 //  命令分组：
 //    - 配置读写：get_pet_config / set_pet_config / get_pet_models
-//    - 动作能力：get_pet_capabilities / pet_generate_motion / pet_delete_motion
+//    - 动作能力：get_pet_capabilities（builtin 程序化动作 + .fbx/.vrma 文件扫描）
 //    - 聊天：pet_chat
 //    - 内部动作触发：pet_play_motion（前端按钮测试用，等价于插件调用 host_api）
 //
@@ -388,11 +411,6 @@ fn set_pet_config(
 
     // 模型切换：通知前端 Pet.vue 重新加载 VRM 模型
     if model_changed {
-        // 仅 Live2D 模型需要工作目录初始化（VRM 是单文件，无需此步骤）
-        if !motion_store::is_vrm_model(&app, &new_config.model_name) {
-            let _ = motion_store::ensure_model_workdir(&app, &new_config.model_name);
-            let _ = motion_store::write_builtin_motions(&app, &new_config.model_name);
-        }
         crate::pet::host::emit_model_changed(&app, &new_config.model_name);
     }
     // 配置变化（scale / offset / persona）通知前端重新应用
@@ -403,7 +421,7 @@ fn set_pet_config(
 /// 列出所有可用的 VRM 模型（来自 resources/pet/models/）
 #[tauri::command]
 fn get_pet_models(app: tauri::AppHandle) -> Vec<String> {
-    motion_store::list_available_models(&app)
+    vrm_resources::list_available_models(&app)
 }
 
 /// 获取指定动画文件的绝对路径（供前端用 convertFileSrc 加载）。
@@ -415,7 +433,7 @@ fn get_animation_path(
     app: tauri::AppHandle,
     name: String,
 ) -> Result<String, AppError> {
-    let path = motion_store::find_animation_path(&app, &name)
+    let path = vrm_resources::find_animation_path(&app, &name)
         .map_err(|e| AppError::BusinessLogic(e.to_string()))?;
     Ok(path.to_string_lossy().to_string())
 }
@@ -423,57 +441,19 @@ fn get_animation_path(
 /// 列出所有可用的动画名（resources/pet/animations/ 下的 .fbx/.vrma 文件名，不含扩展名）
 #[tauri::command]
 fn list_available_animations(app: tauri::AppHandle) -> Vec<String> {
-    motion_store::list_available_animations(&app)
+    vrm_resources::list_available_animations(&app)
 }
 
-/// 读取当前模型的动作能力（builtin + authored 动作列表 + mode）
+/// 读取当前模型的动作能力（builtin 程序化动作 + .fbx/.vrma 文件扫描 + mode）
 #[tauri::command]
 fn get_pet_capabilities(
     app: tauri::AppHandle,
     state: State<'_, crate::pet::PetState>,
 ) -> Result<MotionCapabilities, AppError> {
     let config = state.config.lock().unwrap().clone();
-    let caps = motion_api::list_capabilities(&app, &config, &config.model_name)
+    let caps = capabilities::list_capabilities(&app, &config, &config.model_name)
         .map_err(|e| AppError::BusinessLogic(e.to_string()))?;
     Ok(caps)
-}
-
-/// AI 生成新动作：调用 provider 生成 → 编译 → 落盘 → 通知前端刷新
-#[tauri::command]
-async fn pet_generate_motion(
-    app: tauri::AppHandle,
-    state: State<'_, crate::pet::PetState>,
-    prompt: String,
-) -> Result<serde_json::Value, AppError> {
-    let config = state.config.lock().unwrap().clone();
-    let result = motion_api::generate_motion(&app, &config, &config.model_name, &prompt)
-        .await
-        .map_err(|e| {
-            log::error!("[pet] generate_motion failed: {:?}", e);
-            AppError::BusinessLogic(e.to_string())
-        })?;
-    // 通知前端动作列表已变化
-    crate::pet::host::emit_motion_list_changed(&app);
-    crate::pet::host::emit_capabilities_changed(&app);
-    Ok(serde_json::to_value(result).unwrap_or_default())
-}
-
-/// 删除 AI 生成的动作
-#[tauri::command]
-fn pet_delete_motion(
-    app: tauri::AppHandle,
-    state: State<'_, crate::pet::PetState>,
-    motion_id: String,
-) -> Result<(), AppError> {
-    let config = state.config.lock().unwrap().clone();
-    motion_store::delete_authored_motion(&app, &config.model_name, &motion_id)
-        .map_err(|e| {
-            log::error!("[pet] delete_motion failed: {:?}", e);
-            AppError::BusinessLogic(e.to_string())
-        })?;
-    crate::pet::host::emit_motion_list_changed(&app);
-    crate::pet::host::emit_capabilities_changed(&app);
-    Ok(())
 }
 
 /// 聊天：发送消息 → 返回回复 + emotion + 模式
@@ -558,7 +538,7 @@ fn get_pet_model_url(
 
     // VRM 3D 模式：直接返回 resources/pet/models/<model_name>.vrm 路径
     // VRM 是单文件（基于 glTF），无需 Live2D 的 model3.json 合并/moc3 同步/builtin 动作写入
-    let models_root = motion_store::find_models_root(&app)
+    let models_root = vrm_resources::find_models_root(&app)
         .map_err(|e| AppError::BusinessLogic(format!("find_models_root failed: {}", e)))?;
     let vrm_path = models_root.join(format!("{}.vrm", model_name));
     if !vrm_path.exists() {
@@ -676,147 +656,6 @@ pub fn run() {
             MacosLauncher::LaunchAgent,
             None, // 无额外启动参数
         ))
-        // =====================================================================
-        //  桌面伴侣自定义协议 petasset://
-        //  ---------------------------------------------------------------------
-        //  用途：让 webview 能通过 HTTP URL 加载 Live2D 模型文件，并正确解析相对路径。
-        //
-        //  注意：VRM 模型使用 convertFileSrc（标准 asset 协议）加载单个 .vrm 文件，
-        //        不需要此协议。此协议仅用于 Live2D 遗留模型（model3.json + moc3 + 纹理）。
-        //
-        //  为什么 Live2D 不用 convertFileSrc？
-        //    asset 协议 URL 格式 `http://asset.localhost/C%3A%5C...%5Cmodel3.json`
-        //    在 Windows 上路径反斜杠被编码为 %5C，浏览器解析相对路径时不会把
-        //    %5C 当作路径分隔符，导致 .moc3 / 纹理等相对路径 404。
-        //
-        //  petasset:// 协议设计：
-        //    URL 格式: petasset://localhost/<model_name>/<relative_path>
-        //    例:       petasset://localhost/<model>/model3.json
-        //    相对路径: model3.json 中的 "<model>.moc3" 会解析为
-        //              petasset://localhost/<model>/<model>.moc3 ✓
-        //
-        //  映射规则：
-        //    <model_name> → appConfigDir/pet/<model_name>/ 工作目录
-        //  （工作目录已由 motion_store::ensure_model_workdir 同步所有资源）
-        // =====================================================================
-        .register_uri_scheme_protocol("petasset", move |ctx, request| {
-            use std::io::Read as _;
-            use tauri::http::{Response, StatusCode};
-
-            let app = ctx.app_handle();
-
-            // 解析 URL：http://petasset.localhost/<model_name>/<relative_path>
-            // （Tauri 2 在 Windows/Android 上自定义协议用 http://<scheme>.localhost/ 格式）
-            let uri = request.uri().to_string();
-
-            // 去掉 scheme + authority，得到 path 部分
-            // 支持两种格式：http://petasset.localhost/... 和 petasset://localhost/...（兼容）
-            let path_part = uri
-                .strip_prefix("http://petasset.localhost/")
-                .or_else(|| uri.strip_prefix("https://petasset.localhost/"))
-                .or_else(|| uri.strip_prefix("petasset://localhost/"))
-                .or_else(|| uri.strip_prefix("petasset:///"))
-                .unwrap_or("");
-
-            // URL 解码
-            let decoded = urlencoding::decode(path_part)
-                .map(|s| s.into_owned())
-                .unwrap_or_else(|_| path_part.to_string());
-
-            // 分割 <model>/<relative_path>
-            let (model_name, rel_path) = match decoded.find('/') {
-                Some(idx) => (&decoded[..idx], &decoded[idx + 1..]),
-                None => (&decoded[..], ""),
-            };
-
-            if model_name.is_empty() {
-                let resp = Response::builder()
-                    .status(StatusCode::BAD_REQUEST)
-                    .body("missing model name".as_bytes().to_vec())
-                    .unwrap();
-                return resp;
-            }
-
-            // 映射到工作目录
-            let work_dir = crate::pet::motion_store::model_work_dir(app, model_name);
-            let file_path = if rel_path.is_empty() {
-                work_dir.clone()
-            } else {
-                work_dir.join(rel_path)
-            };
-
-            // 安全检查：确保解析后的路径在工作目录内（防止路径遍历攻击）
-            let canonical_work = match work_dir.canonicalize() {
-                Ok(p) => p,
-                Err(e) => {
-                    let resp = Response::builder()
-                        .status(StatusCode::NOT_FOUND)
-                        .body(format!("work dir not found: {}", e).into_bytes())
-                        .unwrap();
-                    return resp;
-                }
-            };
-            let canonical_file = match file_path.canonicalize() {
-                Ok(p) => p,
-                Err(e) => {
-                    let resp = Response::builder()
-                        .status(StatusCode::NOT_FOUND)
-                        .body(format!("file not found: {} ({})", file_path.display(), e).into_bytes())
-                        .unwrap();
-                    return resp;
-                }
-            };
-            if !canonical_file.starts_with(&canonical_work) {
-                let resp = Response::builder()
-                    .status(StatusCode::FORBIDDEN)
-                    .body("path traversal blocked".as_bytes().to_vec())
-                    .unwrap();
-                return resp;
-            }
-
-            // 读取文件内容
-            let mut file = match std::fs::File::open(&canonical_file) {
-                Ok(f) => f,
-                Err(e) => {
-                    let resp = Response::builder()
-                        .status(StatusCode::NOT_FOUND)
-                        .body(format!("open failed: {} ({})", canonical_file.display(), e).into_bytes())
-                        .unwrap();
-                    return resp;
-                }
-            };
-            let mut buffer = Vec::new();
-            if let Err(e) = file.read_to_end(&mut buffer) {
-                let resp = Response::builder()
-                    .status(StatusCode::INTERNAL_SERVER_ERROR)
-                    .body(format!("read failed: {}", e).into_bytes())
-                    .unwrap();
-                return resp;
-            }
-
-            // 根据扩展名设置 Content-Type
-            let content_type = match canonical_file
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_lowercase()
-                .as_str()
-            {
-                "json" => "application/json",
-                "moc3" => "application/octet-stream",
-                "png" => "image/png",
-                "jpg" | "jpeg" => "image/jpeg",
-                "txt" => "text/plain",
-                _ => "application/octet-stream",
-            };
-
-            Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", content_type)
-                .header("Access-Control-Allow-Origin", "*")
-                .body(buffer)
-                .unwrap()
-        })
         .setup(|app| {
             let app_handle = app.handle();
             let mut persistence_settings = load_settings(app_handle);
@@ -826,7 +665,7 @@ pub fn run() {
             // scale < 0.1 是 Live2D 旧值范围（0.03~0.1），VRM 应为 0.2~2.0 → 重置为 1.0
             let mut needs_save_migration = false;
             {
-                let vrm_exists = motion_store::find_models_root(app_handle)
+                let vrm_exists = vrm_resources::find_models_root(app_handle)
                     .map(|root| root.join(format!("{}.vrm", persistence_settings.pet.model_name)).exists())
                     .unwrap_or(false);
                 if !vrm_exists {
@@ -844,13 +683,15 @@ pub fn run() {
             if let Some(lang_dir) = i18n::find_lang_dir(app_handle) {
                 i18n::I18nManager::instance().load_all(&lang_dir);
             }
-            // 确定语言：settings 有值就用，否则首次启动用系统语言
-            let needs_save_language = persistence_settings.language.is_empty();
-            let locale = if needs_save_language {
+            // 确定语言：settings 有值就用，否则首次启动用系统语言（均经过标准化）
+            let raw_locale = if persistence_settings.language.is_empty() {
                 i18n::I18nManager::system_locale().to_string()
             } else {
                 persistence_settings.language.clone()
             };
+            let locale = i18n::normalize_locale(&raw_locale);
+            let needs_save_language = persistence_settings.language != locale;
+            persistence_settings.language = locale.clone();
             i18n::I18nManager::instance().set_locale(&locale);
 
             // 首次启动检测：position_mode
@@ -879,8 +720,12 @@ pub fn run() {
                 let _ = save_settings_to_disk(app_handle);
             }
 
-            // 桌面伴侣穿透：注册 PetBounds state
-            app.manage(PetBounds(Mutex::new((0.0, 0.0, 0.0, 0.0, false))));
+            // 桌面伴侣穿透：注册 PetHover state（hover, dragging, model_rect），初始空
+            app.manage(PetHover(Mutex::new(PetHoverState {
+                hover: false,
+                dragging: false,
+                model_rect: None,
+            })));
 
             // 注入 AppHandle 到 pet::host 全局，供插件 request_pet_motion 回调使用。
             // 必须在 PluginManager::new 之前调用，否则插件 init 时拿到的 request_pet_motion
@@ -891,29 +736,12 @@ pub fn run() {
             // 必须在 create_tray 之前注册，托盘菜单勾选项需要读此值同步初始状态。
             app.manage(PetUserVisible(std::sync::atomic::AtomicBool::new(persistence_settings.pet_visible)));
 
-            // 初始化当前桌面伴侣模型工作目录 + builtin 动作 + 合并 model3.json
-            // 仅对 Live2D 模型执行（VRM 是单文件，无需 model3.json 合并 / moc3 同步）
-            // 失败不阻塞启动（首次使用时 resources 可能未就绪，前端调用 get_pet_model_url 时会再初始化）
-            {
-                let model_name = persistence_settings.pet.model_name.clone();
-                let app_for_pet = app_handle.clone();
-                std::thread::spawn(move || {
-                    if motion_store::is_vrm_model(&app_for_pet, &model_name) {
-                        return; // VRM 模型跳过 Live2D 专属初始化
-                    }
-                    if motion_store::ensure_model_workdir(&app_for_pet, &model_name).is_ok() {
-                        let _ = motion_store::write_builtin_motions(&app_for_pet, &model_name);
-                    }
-                });
-            }
-
             // 创建托盘（含"桌面伴侣"勾选项，勾选状态从 PetUserVisible 同步）
             create_tray(app)?;
 
-            // 🐶 启动 Rust 后台巡逻犬：每 30ms 检测鼠标与桌面伴侣矩形碰撞，翻转穿透状态
+            // 🐶 启动 Rust 后台巡逻犬：每 30ms 读取前端上报的 hover 状态，翻转穿透状态
             // 用独立线程 + std::thread::sleep，避免依赖 tokio runtime 的 sleep API
-            // 坐标：Win32 GetCursorPos(屏幕物理) → ScreenToClient(窗口客户区物理)，
-            //       与前端上报的逻辑坐标 × scale_factor 对齐后做 AABB
+            // hover 由前端 raycast 精确计算（光标是否在模型 mesh 上）
             // 拖拽中：前端上报 dragging=true，巡逻犬强制不穿透，保证 startDragging 持续接收事件
             let patrol_handle = app_handle.clone();
             std::thread::spawn(move || {
@@ -1013,15 +841,13 @@ pub fn run() {
             get_animation_path,
             list_available_animations,
             get_pet_capabilities,
-            pet_generate_motion,
-            pet_delete_motion,
             pet_chat,
             pet_play_motion,
             pet_save_position,
             get_pet_model_url,
             get_app_info,
             open_config_dir,
-            update_pet_bounds,
+            update_pet_hover,
             get_language,
             set_language,
             get_i18n_translations,

@@ -179,18 +179,19 @@ export function openConfigDir(): Promise<void> {
   return invoke<void>('open_config_dir')
 }
 
-// ---- 桌面伴侣：鼠标穿透控制（Rust 后台巡逻犬 + AABB 碰撞）----
-// 前端上报伴侣矩形（逻辑像素，相对 pet 窗口）+ 拖拽标志
-// Rust 每 30ms 用 Win32 GetCursorPos+ScreenToClient 检测鼠标位置翻转穿透
-// 拖拽中 dragging=true，巡逻犬强制不穿透，保证 startDragging 持续接收事件
-export function updatePetBounds(
-  x: number,
-  y: number,
-  width: number,
-  height: number,
+// ---- 桌面伴侣：鼠标穿透控制（前端 raycast 精确命中 + Rust 后台巡逻犬）----
+// 前端 raycast 检测鼠标是否悬停在模型 mesh 上，上报 hover + dragging + 模型矩形。
+// Rust 巡逻犬用模型矩形做 AABB 粗判，检测光标进入/离开时 emit 事件驱动前端。
+export function updatePetHover(
+  hover: boolean,
   dragging: boolean,
+  modelRect?: { x: number; y: number; width: number; height: number },
 ): Promise<void> {
-  return invoke<void>('update_pet_bounds', { x, y, width, height, dragging })
+  return invoke<void>('update_pet_hover', {
+    hover,
+    dragging,
+    modelRect: modelRect ? [modelRect.x, modelRect.y, modelRect.width, modelRect.height] : null,
+  })
 }
 
 // ---- 多语言（前后端共用 lang/ 目录下的 JSON 翻译文件）----
@@ -226,7 +227,7 @@ export function getLocaleOptions(): Promise<LocaleOptions> {
 }
 
 // ====== 桌面伴侣（VRM 3D + AI）类型与 API ======
-// 与后端 config.rs PetConfig / pet/motion_store.rs MotionCapabilities 等结构对齐。
+// 与后端 config.rs PetConfig / pet/vrm_resources.rs MotionCapabilities 等结构对齐。
 // api_key 为空字符串表示走 demo 模式（仅本地动作，不调用 AI）。
 
 /** AI 服务提供商配置（OpenAI 兼容：DeepSeek / OpenAI / 其他） */
@@ -298,15 +299,6 @@ export interface ChatResult {
   mode: string
 }
 
-/** AI 动作生成结果 */
-export interface GenerateMotionResult {
-  motion_id: string
-  name: string
-  duration: number
-  message: string
-  unsupported: boolean
-}
-
 /** 桌面伴侣动作请求事件载荷（pet-motion-request 事件） */
 export interface PetMotionRequest {
   motion_name: string
@@ -341,15 +333,6 @@ export function getPetCapabilities(): Promise<MotionCapabilities> {
  */
 export function getPetModelUrl(): Promise<string> {
   return invoke<string>('get_pet_model_url')
-}
-
-// ---- AI 动作生成 ----
-export function petGenerateMotion(prompt: string): Promise<GenerateMotionResult> {
-  return invoke<GenerateMotionResult>('pet_generate_motion', { prompt })
-}
-
-export function petDeleteMotion(motionId: string): Promise<void> {
-  return invoke<void>('pet_delete_motion', { motionId })
 }
 
 // ---- 聊天 ----

@@ -194,7 +194,9 @@ impl Default for PetPersona {
             greeting: "你好呀！今天想聊点什么？".to_string(),
             system_prompt: "你是一个温柔、好奇、有点害羞的桌面伙伴，用简短的中文回复用户。\
                             每次回复都附带一个 emotion 字段表示当前情绪，\
-                            可选值：neutral / happy / wink / nod / thinking / surprised / shy / shakehead。"
+                            可选值：neutral / happy / wink / nod / thinking / surprised / shy / shakehead / \
+                            angry / sleepy / cheer / idea / clap / yawn / wipe_sweat / run / shelter / \
+                            shiver / stretch / jump / peek / dance / sit / bow。"
                 .to_string(),
         }
     }
@@ -210,7 +212,7 @@ pub struct PetConfig {
     pub persona: PetPersona,
     /// 当前使用的 VRM 模型名（对应 resources/pet/models/<model_name>.vrm）
     pub model_name: String,
-    /// 渲染缩放（直接乘到 vrm.scene.scale，1.0 = 原始尺寸，0.5 = 50%）
+    /// 渲染缩放（直接乘到 vrm.scene.scale，0.5 = 基准尺寸，1.0 = 两倍）
     pub scale: f32,
     /// 窗口位置（物理像素，屏幕坐标）。(0, 0) 表示未初始化，首次启动会自动定位到左下角。
     pub position_x: i32,
@@ -224,8 +226,8 @@ impl Default for PetConfig {
             persona: PetPersona::default(),
             // 默认模型：xiaoyu（VRoid Hub 免费模型，可商用）
             model_name: "xiaoyu".to_string(),
-            // VRM 模型原始尺寸约 1.5m，1.0 = 原始大小，过大时用户可调小
-            scale: 1.0,
+            // VRM 模型原始尺寸约 1.5m，0.5 = 基准（约 400px），用户可调大调小
+            scale: 0.5,
             // (0, 0) = 未初始化，setup 阶段会自动定位到左下角（站立在任务栏上）
             position_x: 0,
             position_y: 0,

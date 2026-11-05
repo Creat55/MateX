@@ -10,6 +10,7 @@
     "core:event:allow-emit",
     "core:event:allow-unlisten",
     "core:window:allow-set-ignore-cursor-events",
+    "core:window:allow-set-size",
     "core:window:allow-start-dragging",
     "opener:default",
     "autostart:default",

@@ -19,7 +19,7 @@
 // =====================================================================
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::{
@@ -42,14 +42,20 @@ const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
 
 // =====================================================================
-//  全局状态（仅 monitor 线程访问，但 C 回调无 self，必须用全局）
+//  全局状态（分发表与物理钩子解耦）
+//  ---------------------------------------------------------------------
+//  分发表（KEYBOARD_HOOKS / CLIPBOARD_HOOKS）：可运行时刷新。
+//  它只包含"当前启用的插件"（mask != 0，由 collect 过滤），插件被关闭后
+//  通过 refresh_* 从表中移出 → 后台不再响应事件，达到真正停用。
+//  物理钩子（WH_KEYBOARD_LL / AddClipboardFormatListener）：安装一次，
+//  只要仍存在声明对应输入的插件就保持安装；分发表为空时钩子空转无副作用。
 // =====================================================================
 
-/// v3 键盘钩子函数指针表（init 后只读）
-static KEYBOARD_HOOKS: OnceLock<Vec<PluginKeyboardHookFn>> = OnceLock::new();
+/// 键盘分发表：mask != 0 的插件的键盘钩子函数指针（可刷新）
+static KEYBOARD_HOOKS: Mutex<Vec<PluginKeyboardHookFn>> = Mutex::new(Vec::new());
 
-/// v3 剪贴板回调函数指针表（init 后只读）
-static CLIPBOARD_HOOKS: OnceLock<Vec<PluginClipboardEventFn>> = OnceLock::new();
+/// 剪贴板分发表：mask != 0 的插件的剪贴板回调函数指针（可刷新）
+static CLIPBOARD_HOOKS: Mutex<Vec<PluginClipboardEventFn>> = Mutex::new(Vec::new());
 
 /// 键盘钩子句柄（卸载用，0 = 未安装）
 static KEYBOARD_HHOOK: AtomicIsize = AtomicIsize::new(0);
@@ -59,26 +65,24 @@ static LAST_VK: AtomicU32 = AtomicU32::new(0);
 static LAST_DOWN: AtomicBool = AtomicBool::new(false);
 
 // =====================================================================
-//  安装 / 卸载
+//  安装 / 卸载 / 刷新
 // =====================================================================
 
-/// 初始化 v3 输入事件管道。
+/// 安装物理输入钩子/监听器。
 ///
-/// `keyboard_hooks` / `clipboard_hooks` 为空时跳过对应管道。
-/// 返回 (键盘钩子是否安装, 剪贴板监听是否注册) 供调用方记录状态。
+/// `declare_keyboard` / `declare_clipboard` 表示"是否存在声明对应输入的 v3 插件"
+/// （与当前是否启用无关）——有则安装物理钩子，保证之后被启用时能立即生效。
+/// 分发表由 install 之后的 `refresh_keyboard` / `refresh_clipboard` 填充。
 ///
 /// # Safety
 /// 调用方需保证：hwnd 有效；调用线程拥有消息循环（monitor 线程）；
-/// 传入的函数指针在 uninstall 调用前保持有效（DLL 不卸载）。
-pub unsafe fn install(
-    hwnd: HWND,
-    keyboard_hooks: Vec<PluginKeyboardHookFn>,
-    clipboard_hooks: Vec<PluginClipboardEventFn>,
-) -> (bool, bool) {
-    let kb_ok = if keyboard_hooks.is_empty() {
+/// 传入的信号与插件加载状态在 uninstall 调用前保持有效（DLL 不卸载）。
+pub unsafe fn install(hwnd: HWND, declare_keyboard: bool, declare_clipboard: bool) -> (bool, bool) {
+    let kb_ok = if !declare_keyboard {
         false
+    } else if KEYBOARD_HHOOK.load(Ordering::Relaxed) != 0 {
+        true // 已安装，幂等
     } else {
-        let _ = KEYBOARD_HOOKS.set(keyboard_hooks);
         match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), None, 0) } {
             Ok(hhook) => {
                 KEYBOARD_HHOOK.store(hhook.0 as isize, Ordering::Relaxed);
@@ -88,14 +92,25 @@ pub unsafe fn install(
         }
     };
 
-    let cb_ok = if clipboard_hooks.is_empty() {
+    let cb_ok = if !declare_clipboard {
         false
     } else {
-        let _ = CLIPBOARD_HOOKS.set(clipboard_hooks);
         unsafe { AddClipboardFormatListener(hwnd) }.is_ok()
     };
 
     (kb_ok, cb_ok)
+}
+
+/// 刷新键盘分发表（前端开关变化后调用）。mask!=0 的插件由调用方经 collect 过滤。
+pub fn refresh_keyboard(hooks: Vec<PluginKeyboardHookFn>) {
+    let mut guard = KEYBOARD_HOOKS.lock().unwrap();
+    *guard = hooks;
+}
+
+/// 刷新剪贴板分发表（前端开关变化后调用）。
+pub fn refresh_clipboard(hooks: Vec<PluginClipboardEventFn>) {
+    let mut guard = CLIPBOARD_HOOKS.lock().unwrap();
+    *guard = hooks;
 }
 
 /// 卸载键盘钩子和剪贴板监听。窗口销毁前调用。
@@ -146,12 +161,11 @@ unsafe extern "system" fn low_level_keyboard_proc(code: i32, wparam: WPARAM, lpa
         repeat,
     };
 
-    if let Some(hooks) = KEYBOARD_HOOKS.get() {
-        for hook in hooks {
-            if unsafe { hook(&event as *const KeyEvent) } {
-                // 插件要求拦截：返回非零，不调 CallNextHookEx
-                return LRESULT(1);
-            }
+    let hooks = KEYBOARD_HOOKS.lock().unwrap().clone();
+    for hook in &hooks {
+        if unsafe { hook(&event as *const KeyEvent) } {
+            // 插件要求拦截：返回非零，不调 CallNextHookEx
+            return LRESULT(1);
         }
     }
 
@@ -186,12 +200,13 @@ fn current_modifiers() -> u32 {
 /// 优先级：CF_HDROP（文件）> CF_BITMAP（图片）> CF_UNICODETEXT/CF_TEXT（文本）。
 /// 只传递第一个匹配的格式，插件自行决定是否取数据。
 pub fn dispatch_clipboard_event() {
-    let Some(hooks) = CLIPBOARD_HOOKS.get() else {
+    let hooks = CLIPBOARD_HOOKS.lock().unwrap().clone();
+    if hooks.is_empty() {
         return;
-    };
+    }
     let format = detect_clipboard_format();
     let event = ClipboardEvent { format };
-    for hook in hooks {
+    for hook in &hooks {
         unsafe { hook(&event as *const ClipboardEvent) };
     }
 }

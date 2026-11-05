@@ -536,21 +536,3 @@ fn is_explorer_process(hwnd: HWND) -> bool {
         path.to_ascii_lowercase().ends_with("explorer.exe")
     }
 }
-
-/// 获取指定窗口所在显示器的屏幕 rect（多显示器支持）。
-#[allow(dead_code)]
-fn get_display_rect_for_window(hwnd: HWND) -> Option<RECT> {
-    unsafe {
-        let hdisplay = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        if hdisplay.0 == 0 {
-            return None;
-        }
-        let mut info = MONITORINFO::default();
-        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(hdisplay, &mut info).as_bool() {
-            Some(info.rcMonitor)
-        } else {
-            None
-        }
-    }
-}

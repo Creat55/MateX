@@ -45,7 +45,8 @@ impl TilePainter for V1Painter {
         let val_rect = PixelRect {
             x: rect.x + p.label_w + p.label_gap,
             y: rect.y,
-            w: rect.w - p.label_w - p.label_gap,
+            // label + gap 超出 cell 宽度时值区宽度会为负，clamp 到 0 避免无效裁剪矩形
+            w: (rect.w - p.label_w - p.label_gap).max(0),
             h: rect.h,
         };
         ctx.draw_text(&val_str, &val_rect, val_color, Align::Left);
@@ -78,6 +79,12 @@ impl TilePainter for V3Painter {
 
         use monitor_plugin_abi::v3::HostTarget;
         use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        // 退化 rect（宽/高 <= 0）会让 D2D 裁剪矩形无效；此时不压栈也不绘制，
+        // 保证 Push/Pop 严格配对。
+        if rect.w <= 0 || rect.h <= 0 {
+            return;
+        }
 
         let clip_rect = D2D_RECT_F {
             left: rect.x as f32,

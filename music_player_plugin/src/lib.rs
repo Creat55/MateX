@@ -426,7 +426,7 @@ pub unsafe extern "C" fn plugin_init(host: *const monitor_plugin_abi::HostApi) -
     let _ = REQUEST_REDRAW.set(host_v3.request_redraw);
     let _ = REQUEST_LAYOUT_CHANGE.set(host_v3.request_layout_change);
     init_translate(host_v3);
-    let _ = PLUGIN_ID_CSTR.set(CString::new(PLUGIN_ID.to_str().unwrap()).unwrap());
+    let _ = PLUGIN_ID_CSTR.set(PLUGIN_ID.to_owned());
 
     // 创建音频引擎（可能失败：无音频设备）
     if let Some(engine) = AudioEngine::new() {
@@ -851,25 +851,22 @@ fn spawn_loader(retry: usize) {
     thread::Builder::new()
         .name("music-player-loader".into())
         .spawn(move || {
-            let sample_rate = PLAYBACK_STATE
+            // 取当前 stream 的采样率作为解码目标。
+            // 注意解码耗时期间设备可能切换（RDP 接入/断开），使这个速率过时；
+            // commit_decoded_pcm 会在提交时比对并补偿重采样，故此处无需加锁等待。
+            let decode_rate = PLAYBACK_STATE
                 .get()
                 .map(|arc| arc.lock().unwrap().sample_rate)
                 .unwrap_or(44100);
 
-            match player::decode_file(&path, sample_rate) {
-                Some((pcm, channels, title, duration)) => {
+            match player::decode_file(&path, decode_rate) {
+                Some((pcm, channels, title, _duration)) => {
                     if let Some(ps_arc) = PLAYBACK_STATE.get() {
-                        let mut ps = ps_arc.lock().unwrap();
-                        ps.pcm_data = Arc::new(pcm);
-                        ps.source_channels = channels;
-                        ps.cursor = 0;
-                        ps.current_title = title;
-                        ps.duration_sec = duration;
-                        ps.is_playing = true;
-                        ps.is_loading = false;
-                        ps.track_ended = false;
-                        // 重置斜坡音量为 0：新曲目从静音渐入，避免切歌 click
-                        ps.ramp_volume = 0.0;
+                        // 统一经 commit_decoded_pcm 提交：
+                        // decode_file 已把 PCM 重采样到 decode_rate，而 stream 此刻要求
+                        // state.sample_rate（期间可能已被设备切换改掉），两者不一致时
+                        // 由 commit 内部补偿一次重采样，避免音调/速度异常。
+                        player::commit_decoded_pcm(ps_arc, pcm, channels, decode_rate, title);
                     }
                     STATE.lock().unwrap().all_failed = false;
                     NEED_REDRAW.store(true, Ordering::Relaxed);
@@ -998,6 +995,10 @@ fn reset_playback_state() {
         ps.ramp_volume = 0.0;
         ps.current_title.clear();
         ps.duration_sec = 0.0;
+        // pcm_data 已清空，PCM 速率随之失效；但保留 sample_rate
+        // （那是 stream 的输出速率，与是否有数据无关）。
+        // 置 0 表示"当前无 PCM"，apply_stream_sample_rate 会按此走快速路径。
+        ps.pcm_sample_rate = 0;
     }
 }
 

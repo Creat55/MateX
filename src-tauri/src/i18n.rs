@@ -48,9 +48,9 @@ impl I18nManager {
         })
     }
 
-    /// 设置当前语言（小写存储）
+    /// 设置当前语言（标准化并小写存储）
     pub fn set_locale(&self, locale: &str) {
-        *self.current_locale.write().unwrap() = locale.to_lowercase();
+        *self.current_locale.write().unwrap() = normalize_locale(locale);
     }
 
     /// 获取当前语言
@@ -172,7 +172,7 @@ impl I18nManager {
     pub fn get_translations(locale: &str) -> HashMap<String, HashMap<String, String>> {
         let mgr = Self::instance();
         let bundles = mgr.bundles.read().unwrap();
-        let target = locale.to_lowercase();
+        let target = normalize_locale(locale);
         let fallback_chain = [target.as_str(), mgr.system_locale.as_str(), FALLBACK_LOCALE];
 
         let mut result = HashMap::new();
@@ -300,42 +300,119 @@ fn flatten_json(value: &Value, prefix: &str, out: &mut HashMap<String, String>) 
     }
 }
 
+/// 将操作系统或配置返回的各平台语言代码（如 Windows 的 zh-Hans-CN、zh-Hans、zh_CN）标准化为
+/// 本软件所使用的规范 locale 键名（如 zh-cn, zh-tw, en-us 等）。
+pub fn normalize_locale(raw: &str) -> String {
+    let lower = raw.to_lowercase().replace('_', "-");
+    let trimmed = lower.trim();
+    if trimmed.is_empty() {
+        return "zh-cn".to_string();
+    }
+    // 1. 中文常见变体
+    if trimmed.starts_with("zh-hans")
+        || trimmed == "zh-cn"
+        || trimmed == "zh-sg"
+        || trimmed == "zh"
+    {
+        return "zh-cn".to_string();
+    }
+    if trimmed.starts_with("zh-hant")
+        || trimmed == "zh-tw"
+        || trimmed == "zh-hk"
+        || trimmed == "zh-mo"
+    {
+        return "zh-tw".to_string();
+    }
+    // 2. 常见西方及其他语系
+    if trimmed.starts_with("en") {
+        return "en-us".to_string();
+    }
+    if trimmed.starts_with("ja") {
+        return "ja-jp".to_string();
+    }
+    if trimmed.starts_with("ko") {
+        return "ko-kr".to_string();
+    }
+    if trimmed.starts_with("es") {
+        return "es-es".to_string();
+    }
+    if trimmed.starts_with("fr") {
+        return "fr-fr".to_string();
+    }
+    if trimmed.starts_with("de") {
+        return "de-de".to_string();
+    }
+    if trimmed.starts_with("ru") {
+        return "ru-ru".to_string();
+    }
+    if trimmed.starts_with("pt") {
+        return "pt-br".to_string();
+    }
+
+    // 3. 通用 lang-region 形式（保留首尾段，如 it-it）
+    let parts: Vec<&str> = trimmed.split('-').collect();
+    if parts.len() >= 2 {
+        format!("{}-{}", parts[0], parts[parts.len() - 1])
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// 检测系统语言。
 ///
-/// 返回小写的 locale 名称，如 "zh-cn"、"en-us"。
-/// 检测失败时回退到 "en-us"。
+/// 返回小写且标准化后的 locale 名称，如 "zh-cn"、"en-us"。
+/// 检测失败时回退到 "zh-cn"。
 fn detect_system_locale() -> String {
-    sys_locale::get_locale()
-        .map(|l| l.to_lowercase())
-        .unwrap_or_else(|| "en-us".to_string())
+    let raw = sys_locale::get_locale().unwrap_or_else(|| "zh-cn".to_string());
+    normalize_locale(&raw)
 }
 
 /// 查找 lang 目录路径。
 ///
-/// 尝试顺序：
-/// 1. resource_dir/lang/ — 生产环境（Tauri 打包后）
-/// 2. 可执行文件同级 lang/ — 开发环境备选
-/// 3. src-tauri 同级 lang/ — 开发环境（cargo run 从 src-tauri 启动）
+/// 适配开机自启动时 CWD 为 C:\Windows\system32 以及便携运行、安装包多种场景：
+/// 1. resource_dir/lang/ 或 resource_dir/resources/lang/
+/// 2. exe_dir/lang/ 或 exe_dir/resources/lang/
+/// 3. 可执行文件向上回溯（target/debug/ 或 release/）到项目根目录
+/// 4. 当前工作目录备选
 pub fn find_lang_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
     use tauri::Manager;
 
-    // 1. Tauri resource 目录
+    // 1. Tauri resource 目录及其 resources/ 子目录
     if let Ok(resource_dir) = app.path().resource_dir() {
-        let lang_dir = resource_dir.join("lang");
-        if lang_dir.is_dir() {
-            return Some(lang_dir);
+        let candidates = [
+            resource_dir.join("lang"),
+            resource_dir.join("resources").join("lang"),
+        ];
+        for dir in candidates {
+            if dir.is_dir() {
+                return Some(dir);
+            }
         }
     }
 
-    // 2. 可执行文件向上回溯（开发环境 exe 在 src-tauri/target/debug 或 release 下）
+    // 2. 可执行文件同级、resources 子目录及向上回溯
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
-            // exe 在 target/debug/ 下，向上三级到项目根（debug → target → src-tauri → 项目根）
+            let candidates = [
+                exe_dir.join("lang"),
+                exe_dir.join("resources").join("lang"),
+            ];
+            for dir in candidates {
+                if dir.is_dir() {
+                    return Some(dir);
+                }
+            }
+
+            // exe 在 target/debug/ 或 target/release/ 下，向上回溯至项目根
             let mut current = exe_dir;
-            for _ in 0..4 {
+            for _ in 0..5 {
                 let lang_dir = current.join("lang");
                 if lang_dir.is_dir() {
                     return Some(lang_dir);
+                }
+                let res_lang = current.join("resources").join("lang");
+                if res_lang.is_dir() {
+                    return Some(res_lang);
                 }
                 match current.parent() {
                     Some(p) => current = p,
@@ -345,7 +422,7 @@ pub fn find_lang_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
         }
     }
 
-    // 3. 当前工作目录
+    // 3. 当前工作目录备用
     let lang_dir = PathBuf::from("lang");
     if lang_dir.is_dir() {
         return Some(lang_dir);

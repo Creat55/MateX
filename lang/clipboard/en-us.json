@@ -1,19 +1,25 @@
 {
   "plugin": { "name": "Clipboard+", "description": "Clipboard history, Ctrl+V to cycle" },
   "config": {
-    "stack_size": { "label": "Capacity", "description": "Max history entries (5-50)" }
+    "stack_size": { "label": "Capacity", "description": "Max history entries (5-100)" },
+    "dedup_window_ms": { "label": "Dedup window(ms)", "description": "Keep only the latest within this window" },
+    "auto_delete_cut_src": { "label": "Auto-delete cut source", "description": "Delete source file after pasting cut content (to recycle bin)" }
   },
   "status": {
     "empty": "Empty",
     "clipboard": "Clip",
     "empty_paren": "(empty)",
-    "unknown_file": "Unknown"
+    "unknown_file": "Unknown",
+    "rich_text": "Rich"
   },
   "kind": {
     "rich_text": "Rich",
     "text": "Text",
     "files": "Files",
-    "image": "Image"
+    "image": "Image",
+    "table": "Table",
+    "private": "Priv.",
+    "cut": "Cut"
   },
   "unit": {
     "items": "items",

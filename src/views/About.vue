@@ -123,10 +123,10 @@ const mplComponents = [
 const permissiveComponents = [
   'Tauri 2', 'Vue 3', 'Naive UI', 'Pinia', 'Vue Router', 'Vue I18n',
   'serde', 'serde_json', 'indexmap', 'thiserror', 'windows-rs',
-  'libloading', 'png', 'sys-locale', 'sysinfo', 'wmi', 'cpal',
+  'libloading', 'sys-locale', 'sysinfo', 'wmi', 'cpal',
   'rustfft', 'rand', 'base64', 'charset', 'quoted_printable',
   'chrono', 'urlencoding', 'native-tls', 'HidSharp',
-  '@vicons/ionicons5', '@iconify-json/ion', 'Vite', 'TypeScript',
+  '@iconify-json/ion', 'Vite', 'TypeScript',
   'UnoCSS', 'vue-tsc',
 ]
 </script>

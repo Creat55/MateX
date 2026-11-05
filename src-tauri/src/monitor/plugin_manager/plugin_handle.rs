@@ -161,27 +161,36 @@ impl PluginHandle for PluginHandleV1 {
         if mask == 0 {
             return Vec::new();
         }
-        let mut count: u32 = 0;
-        let v_ptr = unsafe { (self.fetch_fn)(mask, &mut count) };
-        if v_ptr.is_null() || count == 0 {
-            return Vec::new();
-        }
         let pid = &self.info.id;
-        unsafe { std::slice::from_raw_parts(v_ptr, count as usize) }
-            .iter()
-            .map(|mv| {
-                let label_key = unsafe { ffi_str(mv.label) };
-                let unit_key = unsafe { ffi_str(mv.unit) };
-                Metric::V1(SafeMetricValue {
-                    metric_id: unsafe { ffi_str(mv.metric_id) },
-                    label: translate_with_pipe(pid, &label_key),
-                    value: mv.value,
-                    decimals: mv.decimals,
-                    unit: translate_with_pipe(pid, &unit_key),
-                    level: mv.level,
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut count: u32 = 0;
+            let v_ptr = unsafe { (self.fetch_fn)(mask, &mut count) };
+            if v_ptr.is_null() || count == 0 {
+                return Vec::new();
+            }
+            unsafe { std::slice::from_raw_parts(v_ptr, count as usize) }
+                .iter()
+                .map(|mv| {
+                    let label_key = unsafe { ffi_str(mv.label) };
+                    let unit_key = unsafe { ffi_str(mv.unit) };
+                    Metric::V1(SafeMetricValue {
+                        metric_id: unsafe { ffi_str(mv.metric_id) },
+                        label: translate_with_pipe(pid, &label_key),
+                        value: mv.value,
+                        decimals: mv.decimals,
+                        unit: translate_with_pipe(pid, &unit_key),
+                        level: mv.level,
+                    })
                 })
-            })
-            .collect()
+                .collect()
+        }));
+        match res {
+            Ok(v) => v,
+            Err(_) => {
+                eprintln!("[plugin-manager] plugin {} v1 fetch panicked", pid);
+                Vec::new()
+            }
+        }
     }
 
     fn push_config(&self, _key: &str, _value: &str) -> bool {
@@ -252,12 +261,22 @@ impl PluginHandle for PluginHandleV2 {
         if mask == 0 {
             return Vec::new();
         }
-        let v_ptr = unsafe { (self.fetch_fn)(mask) };
-        if v_ptr.is_null() {
-            return Vec::new();
+        let pid = &self.info.id;
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let v_ptr = unsafe { (self.fetch_fn)(mask) };
+            if v_ptr.is_null() {
+                return Vec::new();
+            }
+            let mv = unsafe { &*v_ptr };
+            vec![Metric::V2(SafeMetricValueV2 { cells: unsafe { read_cstring_array(mv.cells) }, level: mv.level })]
+        }));
+        match res {
+            Ok(v) => v,
+            Err(_) => {
+                eprintln!("[plugin-manager] plugin {} v2 fetch panicked", pid);
+                Vec::new()
+            }
         }
-        let mv = unsafe { &*v_ptr };
-        vec![Metric::V2(SafeMetricValueV2 { cells: unsafe { read_cstring_array(mv.cells) }, level: mv.level })]
     }
     fn push_config(&self, key: &str, value: &str) -> bool {
         let fn_ptr = match self.config_update_fn {
@@ -280,6 +299,10 @@ impl PluginHandle for PluginHandleV2 {
     }
 
     fn keyboard_hook_fn_ptr(&self) -> Option<PluginKeyboardHookFn> {
+        // mask==0 = 插件整体被关闭：不提供钩子指针，杜绝后台仍生效（接受输入）。
+        if self.mask.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
         self.keyboard_hook_fn
     }
 }
@@ -354,18 +377,21 @@ impl PluginHandle for PluginHandleV3 {
         if mask == 0 {
             return Vec::new();
         }
-        // fetch_fn 返回值 = 是否产生 tile（插件可动态撤出）。
-        // 插件基于内部稳定状态决定可见性，不会 per-frame 抖动：
-        //   - 音乐播放器：有音乐 → true，无音乐/无设备 → false
-        //   - 剪贴板：Browsing 模式 → true，其他 → false
-        // 状态变化时插件必须调 request_layout_change 触发 LayoutChanged 命令，
-        // 宿主重新 fetch + layout + reposition，窗口宽度自动适应。
-        // 注意：request_redraw 只触发轻量重绘（不 reposition），不能用于可见性变化。
-        let visible = unsafe { (self.fetch_fn)(mask) };
-        if visible {
-            vec![Metric::V3(V3Marker { plugin_id: self.info.id.clone() })]
-        } else {
-            Vec::new()
+        let pid = &self.info.id;
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let visible = unsafe { (self.fetch_fn)(mask) };
+            if visible {
+                vec![Metric::V3(V3Marker { plugin_id: self.info.id.clone() })]
+            } else {
+                Vec::new()
+            }
+        }));
+        match res {
+            Ok(v) => v,
+            Err(_) => {
+                eprintln!("[plugin-manager] plugin {} v3 fetch panicked", pid);
+                Vec::new()
+            }
         }
     }
 
@@ -394,6 +420,10 @@ impl PluginHandle for PluginHandleV3 {
     }
 
     fn keyboard_hook(&self, event: &KeyEvent) -> bool {
+        // mask==0 = 插件被关闭：不再消费输入事件，后台一律不生效。
+        if self.mask.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
         let fn_ptr = match self.keyboard_hook_fn {
             Some(f) => f,
             None => return false,
@@ -402,16 +432,26 @@ impl PluginHandle for PluginHandleV3 {
     }
 
     fn clipboard_event(&self, event: &ClipboardEvent) {
+        // mask==0 = 插件被关闭：忽略剪贴板变更，后台不采集。
+        if self.mask.load(Ordering::Relaxed) == 0 {
+            return;
+        }
         if let Some(fn_ptr) = self.clipboard_event_fn {
             unsafe { fn_ptr(event as *const ClipboardEvent) };
         }
     }
 
     fn keyboard_hook_fn_ptr(&self) -> Option<PluginKeyboardHookFn> {
+        if self.mask.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
         self.keyboard_hook_fn
     }
 
     fn clipboard_event_fn_ptr(&self) -> Option<PluginClipboardEventFn> {
+        if self.mask.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
         self.clipboard_event_fn
     }
 }
@@ -935,9 +975,11 @@ unsafe fn convert_config_item(raw: &ConfigItem) -> SafeConfigItem {
     let mut options: Vec<String> = Vec::new();
     if !raw.options.is_null() {
         let mut p = raw.options;
-        while !(*p).is_null() {
+        let mut count = 0;
+        while !(*p).is_null() && count < 256 {
             options.push(unsafe { ffi_str(*p) });
             p = unsafe { p.add(1) };
+            count += 1;
         }
     }
     SafeConfigItem {
@@ -958,10 +1000,12 @@ unsafe fn read_cstring_array(ptr: *const *const c_char) -> Vec<String> {
         return out;
     }
     let mut p = ptr;
+    let mut count = 0;
     unsafe {
-        while !(*p).is_null() {
+        while !(*p).is_null() && count < 256 {
             out.push(ffi_str(*p));
             p = p.add(1);
+            count += 1;
         }
     }
     out

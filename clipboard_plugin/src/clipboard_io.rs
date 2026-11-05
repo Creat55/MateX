@@ -1,16 +1,22 @@
 // =====================================================================
 //  clipboard_plugin/src/clipboard_io.rs
 //  ---------------------------------------------------------------------
-//  剪贴板读写模块：从 lib.rs 拆分，集中管理所有 Win32 剪贴板 I/O。
+//  剪贴板 I/O 模块：管理所有 Win32 剪贴板读写与原生系统对齐。
 //
-//  功能：
-//    - 主动枚举所有可用格式（EnumClipboardFormats），按优先级取最佳
-//    - 读取：CF_UNICODETEXT / CF_HDROP / CF_DIB / CF_DIBV5 / HTML / RTF
-//    - 写回：支持多格式同时写入（如 Text + HTML + RTF）
-//    - 构造：DROPFILES（HDROP）/ BITMAPINFOHEADER（DIB）
+//  设计核心：
+//    1. RDP（远程桌面 mstsc）完全兼容：
+//       - 严禁对未知流/OLE 格式无差别 GetClipboardData，保护 rdpclip 虚拟通道。
+//       - 仅安全读取标准白名单格式（文本/文件/DIB图像/PreferredDropEffect）。
+//       - 粘贴当前活跃项时不重建剪贴板，保留原生上下文与 RDP 句柄。
+//    2. 剪切与复制判定：
+//       - 读取 Preferred DropEffect 判断 DROPEFFECT_MOVE (0x02)。
+//       - 粘贴剪切文件后通过 SHFileOperationW 安全移入回收站。
+//    3. 高质量任务栏预览：
+//       - DIB/DIBV5 解码为 32 位 BGRA 像素，供任务栏实时渲染缩略图。
+//       - 提取纯文本与文件名列表，避免显示空洞的占位符。
 // =====================================================================
 
-use crate::ClipContent;
+use windows::Win32::Foundation::HANDLE;
 
 // Win32 标准剪贴板格式
 pub const CF_UNICODETEXT: u32 = 13;
@@ -18,74 +24,129 @@ pub const CF_HDROP: u32 = 15;
 pub const CF_DIB: u32 = 8;
 pub const CF_DIBV5: u32 = 17;
 
+// 剪切标记：DROPEFFECT_MOVE = 0x02，含此位即剪切
+pub const DROPEFFECT_MOVE: u32 = 0x02;
+
+/// 剪贴板条目承载的具体内容
+#[derive(Debug, Clone)]
+pub enum ClipContent {
+    Text {
+        plain: String,
+        html: Option<String>,
+        rtf: Option<String>,
+    },
+    Files(Vec<String>),
+    Image {
+        width: u32,
+        height: u32,
+        bgra: Vec<u8>,
+    },
+}
+
+/// 剪贴板历史条目
+#[derive(Debug, Clone)]
+pub struct ClipEntry {
+    pub content: ClipContent,
+    pub timestamp: u64,
+    /// 是否为剪切项（PreferredDropEffect 含 MOVE）
+    pub is_cut: bool,
+}
+
+// =====================================================================
+//  读取系统剪贴板（安全白名单 + 重试，保护 RDP 远程桌面）
+// =====================================================================
+
 /// 读取系统剪贴板的最佳内容。
 ///
-/// 不依赖宿主传入的单一 format，而是主动打开剪贴板枚举所有可用格式，
-/// 按优先级选取：文本（含 HTML/RTF）> 文件 > 图片。
-///
-/// 为什么文本优先于图片？
-///   Excel / Word / 浏览器等富文本应用复制时，会同时放入「文本 + HTML/RTF + DIB 截图」，
-///   其中 DIB 只是内容的视觉快照（供不支持富文本的目标使用），真正承载信息的是文本。
-///   若优先读 DIB，Excel 单元格会被误识别为图片。
-///   纯截屏工具（Win+Shift+S）只放 DIB 不放文本，仍能正确识别为图片。
-pub fn read_clipboard_best() -> Option<ClipContent> {
+/// 遵循白名单策略，仅在格式存在时读取相应标准格式，绝对不枚举读取未知私有格式，
+/// 从而保证与远程桌面连接（rdpclip.exe）和 OLE 延迟渲染完全兼容。
+pub fn read_clipboard_best() -> Option<ClipEntry> {
     #[cfg(windows)]
     {
-        use windows::Win32::System::DataExchange::{CloseClipboard, EnumClipboardFormats, OpenClipboard};
+        use windows::Win32::System::DataExchange::{CloseClipboard, EnumClipboardFormats};
 
         unsafe {
-            if OpenClipboard(None).is_err() {
+            if !open_clipboard_with_retry() {
                 return None;
             }
 
-            // 第一遍：枚举所有格式，判断有哪些可用
-            let mut has_dib = false;
-            let mut has_dibv5 = false;
-            let mut has_hdrop = false;
-            let mut has_text = false;
-            let mut html_format_id: Option<u32> = None;
-            let mut rtf_format_id: Option<u32> = None;
-
-            // 预注册 HTML / RTF 格式 ID（用于匹配枚举结果）
+            // 注册需检查的元数据格式 ID
+            let preferred_id = register_format("Preferred DropEffect");
+            let exclude_id = register_format("ExcludeClipboardContentFromMonitorProcessing");
+            let secret_id = register_format("x-kde-passwordManagerHint");
+            let include_id = register_format("CanIncludeInClipboardHistory");
             let html_id = register_format("HTML Format");
             let rtf_id = register_format("Rich Text Format");
 
+            let mut has_hdrop = false;
+            let mut has_dib = false;
+            let mut has_dibv5 = false;
+            let mut has_text = false;
+            let mut has_html = false;
+            let mut has_rtf = false;
+            let mut excluded = false;
+            let mut pde_is_cut = false;
+
+            // 仅枚举格式 ID，绝不在此阶段调用 GetClipboardData 读取未知数据
             let mut fmt = EnumClipboardFormats(0);
             while fmt != 0 {
-                match fmt {
-                    CF_DIB => has_dib = true,
-                    CF_DIBV5 => has_dibv5 = true,
-                    CF_HDROP => has_hdrop = true,
-                    CF_UNICODETEXT => has_text = true,
-                    _ => {
-                        if Some(fmt) == html_id {
-                            html_format_id = html_id;
-                        }
-                        if Some(fmt) == rtf_id {
-                            rtf_format_id = rtf_id;
+                if Some(fmt) == exclude_id || Some(fmt) == secret_id {
+                    excluded = true;
+                } else if Some(fmt) == include_id {
+                    if let Some(val) = read_dword_format(fmt) {
+                        if val == 0 {
+                            excluded = true;
                         }
                     }
+                } else if Some(fmt) == preferred_id {
+                    if let Some(val) = read_dword_format(fmt) {
+                        if val & DROPEFFECT_MOVE != 0 {
+                            pde_is_cut = true;
+                        }
+                    }
+                } else if fmt == CF_HDROP {
+                    has_hdrop = true;
+                } else if fmt == CF_DIBV5 {
+                    has_dibv5 = true;
+                } else if fmt == CF_DIB {
+                    has_dib = true;
+                } else if fmt == CF_UNICODETEXT {
+                    has_text = true;
+                } else if Some(fmt) == html_id {
+                    has_html = true;
+                } else if Some(fmt) == rtf_id {
+                    has_rtf = true;
                 }
                 fmt = EnumClipboardFormats(fmt);
             }
 
-            // 按优先级读取（文本 > 文件 > 图片）
-            let result = if has_text {
-                let html = html_format_id.and_then(|id| read_registered_format(id));
-                let rtf = rtf_format_id.and_then(|id| read_registered_format(id));
-                read_text(html, rtf)
-            } else if has_hdrop {
+            if excluded {
+                let _ = CloseClipboard();
+                return None;
+            }
+
+            // 按优先级提取内容：文件 > 图像 > 文本
+            let content = if has_hdrop {
                 read_files()
             } else if has_dibv5 {
-                read_dib(CF_DIBV5)
+                read_dib(CF_DIBV5).or_else(|| if has_dib { read_dib(CF_DIB) } else { None })
             } else if has_dib {
                 read_dib(CF_DIB)
+            } else if has_text {
+                let html = if has_html { html_id.and_then(|id| read_registered_format(id)) } else { None };
+                let rtf = if has_rtf { rtf_id.and_then(|id| read_registered_format(id)) } else { None };
+                read_text(html, rtf)
             } else {
                 None
             };
 
             let _ = CloseClipboard();
-            result
+
+            content.map(|c| ClipEntry {
+                content: c,
+                timestamp: now_ms(),
+                is_cut: pde_is_cut,
+            })
         }
     }
     #[cfg(not(windows))]
@@ -94,23 +155,33 @@ pub fn read_clipboard_best() -> Option<ClipContent> {
     }
 }
 
-/// 写入内容到系统剪贴板（用于遍历模式选中后写回）。
-/// 对于文本，同时写入纯文本和 HTML/RTF（如果有的话），让目标应用选择最佳格式。
-pub fn write_clipboard(entry: &crate::ClipEntry) {
+// =====================================================================
+//  写入系统剪贴板（写回历史选中项）
+// =====================================================================
+
+/// 写回条目到系统剪贴板（供用户在历史栈中回退选择历史项后粘贴）。
+///
+/// 返回值表示是否【真正打开并成功设置了剪贴板】。
+/// 调用方据此决定是否保留自写回声抑制标记：写失败时若仍保留标记，
+/// 会误吞下一次真实复制的回调。
+pub fn write_clipboard(entry: &ClipEntry) -> bool {
     #[cfg(windows)]
     {
-        use windows::Win32::Foundation::HANDLE;
-        use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+        use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, SetClipboardData};
         use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 
         unsafe {
-            if OpenClipboard(None).is_err() {
-                return;
+            if !open_clipboard_with_retry() {
+                return false;
             }
             let _ = EmptyClipboard();
+
+            // 记录是否至少成功写入一种标准格式；全部失败时上层需要撤回抑制标记
+            let mut wrote = false;
+
             match &entry.content {
                 ClipContent::Text { plain, html, rtf } => {
-                    // 纯文本
+                    // 1. CF_UNICODETEXT
                     let wide: Vec<u16> = plain.encode_utf16().chain(std::iter::once(0)).collect();
                     let bytes = wide.len() * 2;
                     if let Ok(hg) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
@@ -118,19 +189,21 @@ pub fn write_clipboard(entry: &crate::ClipEntry) {
                         if !p.is_null() {
                             std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, p as *mut u8, bytes);
                             let _ = GlobalUnlock(hg);
+                            if SetClipboardData(CF_UNICODETEXT, HANDLE(hg.0 as isize)).is_ok() {
+                                wrote = true;
+                            }
                         }
-                        let _ = SetClipboardData(CF_UNICODETEXT, HANDLE(hg.0 as isize));
                     }
-                    // HTML（如果有）
-                    if let Some(html_str) = html {
+                    // 2. HTML Format
+                    if let Some(h) = html {
                         if let Some(fmt_id) = register_format("HTML Format") {
-                            write_registered_format(fmt_id, html_str.as_bytes());
+                            write_bytes_format(fmt_id, h.as_bytes());
                         }
                     }
-                    // RTF（如果有）
-                    if let Some(rtf_str) = rtf {
+                    // 3. Rich Text Format
+                    if let Some(r) = rtf {
                         if let Some(fmt_id) = register_format("Rich Text Format") {
-                            write_registered_format(fmt_id, rtf_str.as_bytes());
+                            write_bytes_format(fmt_id, r.as_bytes());
                         }
                     }
                 }
@@ -141,34 +214,115 @@ pub fn write_clipboard(entry: &crate::ClipEntry) {
                             if !p.is_null() {
                                 std::ptr::copy_nonoverlapping(data.as_ptr(), p as *mut u8, data.len());
                                 let _ = GlobalUnlock(hg);
+                                if SetClipboardData(CF_HDROP, HANDLE(hg.0 as isize)).is_ok() {
+                                    wrote = true;
+                                }
                             }
-                            let _ = SetClipboardData(CF_HDROP, HANDLE(hg.0 as isize));
                         }
                     }
                 }
                 ClipContent::Image { width, height, bgra } => {
-                    if let Some(dib_data) = build_dib(*width, *height, bgra) {
-                        if let Ok(hg) = GlobalAlloc(GMEM_MOVEABLE, dib_data.len()) {
+                    if let Some(data) = build_dib(*width, *height, bgra) {
+                        if let Ok(hg) = GlobalAlloc(GMEM_MOVEABLE, data.len()) {
                             let p = GlobalLock(hg);
                             if !p.is_null() {
-                                std::ptr::copy_nonoverlapping(dib_data.as_ptr(), p as *mut u8, dib_data.len());
+                                std::ptr::copy_nonoverlapping(data.as_ptr(), p as *mut u8, data.len());
                                 let _ = GlobalUnlock(hg);
+                                if SetClipboardData(CF_DIB, HANDLE(hg.0 as isize)).is_ok() {
+                                    wrote = true;
+                                }
                             }
-                            let _ = SetClipboardData(CF_DIB, HANDLE(hg.0 as isize));
                         }
                     }
                 }
             }
+
+            // 若为剪切条目，写回 Preferred DropEffect = MOVE (0x02)
+            if entry.is_cut {
+                if let Some(id) = register_format("Preferred DropEffect") {
+                    write_dword(id, DROPEFFECT_MOVE);
+                }
+            }
+
             let _ = CloseClipboard();
+            wrote
         }
+    }
+    #[cfg(not(windows))]
+    {
+        false
     }
 }
 
 // =====================================================================
-//  内部读取函数
+//  剪切源文件清理（移入系统回收站）
 // =====================================================================
 
-/// 注册自定义剪贴板格式，返回格式 ID。
+/// 粘贴剪切文件完成后，安全删除源文件（走系统回收站，可撤销，禁止误删）。
+#[cfg(windows)]
+pub fn delete_cut_files_to_recycle_bin(paths: &[String]) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::{
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW,
+    };
+    use windows::core::PCWSTR;
+
+    if paths.is_empty() {
+        return;
+    }
+
+    // 仅针对仍然存在的源文件执行移动至回收站（同分区 Explorer 移动后源文件已不存在，无需重复操作）
+    let existing_paths: Vec<&String> = paths
+        .iter()
+        .filter(|p| std::path::Path::new(p).exists())
+        .collect();
+
+    if existing_paths.is_empty() {
+        return;
+    }
+
+    let mut wide_from: Vec<u16> = Vec::new();
+    for p in existing_paths {
+        wide_from.extend(p.encode_utf16());
+        wide_from.push(0);
+    }
+    wide_from.push(0); // SHFileOperation 要求以双 NULL 结尾
+
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: HWND(0),
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(wide_from.as_ptr()),
+        pTo: PCWSTR::null(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT).0 as u16,
+        fAnyOperationsAborted: windows::Win32::Foundation::BOOL(0),
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: PCWSTR::null(),
+    };
+
+    unsafe {
+        let _ = SHFileOperationW(&mut op);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn delete_cut_files_to_recycle_bin(_paths: &[String]) {}
+
+// =====================================================================
+//  内部读取辅助
+// =====================================================================
+
+#[cfg(windows)]
+fn open_clipboard_with_retry() -> bool {
+    use windows::Win32::System::DataExchange::OpenClipboard;
+    for _ in 0..5 {
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    false
+}
+
 #[cfg(windows)]
 fn register_format(name: &str) -> Option<u32> {
     use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
@@ -176,87 +330,93 @@ fn register_format(name: &str) -> Option<u32> {
 
     let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     let id = unsafe { RegisterClipboardFormatW(PCWSTR(wide.as_ptr())) };
-    if id == 0 {
-        None
-    } else {
-        Some(id)
+    if id == 0 { None } else { Some(id) }
+}
+
+#[cfg(windows)]
+fn read_dword_format(format_id: u32) -> Option<u32> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::GetClipboardData;
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+    unsafe {
+        let h = GetClipboardData(format_id).ok()?;
+        if h.is_invalid() || h.0 == 0 { return None; }
+        let hg = HGLOBAL(h.0 as *mut std::ffi::c_void);
+        let p = GlobalLock(hg);
+        if p.is_null() { return None; }
+        let size = GlobalSize(hg) as usize;
+        let val = if size >= 4 {
+            let slice = std::slice::from_raw_parts(p as *const u8, 4);
+            Some(u32::from_ne_bytes([slice[0], slice[1], slice[2], slice[3]]))
+        } else {
+            None
+        };
+        let _ = GlobalUnlock(hg);
+        val
     }
 }
 
-/// 读取注册的自定义格式（HTML/RTF），返回 UTF-8 字符串。
+#[cfg(windows)]
+fn read_text(html: Option<String>, rtf: Option<String>) -> Option<ClipContent> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::GetClipboardData;
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+    unsafe {
+        let h = GetClipboardData(CF_UNICODETEXT).ok()?;
+        if h.is_invalid() || h.0 == 0 { return None; }
+        let hg = HGLOBAL(h.0 as *mut std::ffi::c_void);
+        let p = GlobalLock(hg);
+        if p.is_null() { return None; }
+
+        // 以 GlobalSize 声明的块大小为扫描边界，不依赖内容是否带 NUL 结尾。
+        let size = GlobalSize(hg) as usize;
+        if size < std::mem::size_of::<u16>() {
+            let _ = GlobalUnlock(hg);
+            return None;
+        }
+        // 扫描上限 = 块内可容纳的 u16 个数 - 1，读末位也不越过块边界。
+        let max_units = (size / std::mem::size_of::<u16>()).saturating_sub(1);
+
+        let mut len = 0usize;
+        let base = p as *const u16;
+        // 先校验 len 仍在块内，再解引用。
+        while len < max_units && *base.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(base, len);
+        let plain = String::from_utf16_lossy(slice);
+        let _ = GlobalUnlock(hg);
+
+        Some(ClipContent::Text { plain, html, rtf })
+    }
+}
+
 #[cfg(windows)]
 fn read_registered_format(format_id: u32) -> Option<String> {
     use windows::Win32::Foundation::HGLOBAL;
     use windows::Win32::System::DataExchange::GetClipboardData;
-    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
     unsafe {
         let h = GetClipboardData(format_id).ok()?;
+        if h.is_invalid() || h.0 == 0 { return None; }
         let hg = HGLOBAL(h.0 as *mut std::ffi::c_void);
         let p = GlobalLock(hg);
-        if p.is_null() {
+        if p.is_null() { return None; }
+        let size = GlobalSize(hg) as usize;
+        if size == 0 || size > 20 * 1024 * 1024 {
+            let _ = GlobalUnlock(hg);
             return None;
         }
-        // 大部分注册格式是 ASCII/UTF-8（HTML、RTF）
-        let mut len = 0usize;
-        let base = p as *const u8;
-        while *base.add(len) != 0 {
-            len += 1;
-        }
-        let slice = std::slice::from_raw_parts(base, len);
+        let slice = std::slice::from_raw_parts(p as *const u8, size);
         let s = String::from_utf8_lossy(slice).into_owned();
         let _ = GlobalUnlock(hg);
         Some(s)
     }
 }
 
-/// 写入注册的自定义格式（字节数据）。
-#[cfg(windows)]
-fn write_registered_format(format_id: u32, data: &[u8]) {
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::System::DataExchange::SetClipboardData;
-    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-
-    unsafe {
-        let data_with_null: Vec<u8> = data.iter().chain(std::iter::once(&0u8)).copied().collect();
-        if let Ok(hg) = GlobalAlloc(GMEM_MOVEABLE, data_with_null.len()) {
-            let p = GlobalLock(hg);
-            if !p.is_null() {
-                std::ptr::copy_nonoverlapping(data_with_null.as_ptr(), p as *mut u8, data_with_null.len());
-                let _ = GlobalUnlock(hg);
-            }
-            let _ = SetClipboardData(format_id, HANDLE(hg.0 as isize));
-        }
-    }
-}
-
-/// 读取 CF_UNICODETEXT，可选附带 HTML / RTF。
-#[cfg(windows)]
-fn read_text(html: Option<String>, rtf: Option<String>) -> Option<ClipContent> {
-    use windows::Win32::Foundation::HGLOBAL;
-    use windows::Win32::System::DataExchange::GetClipboardData;
-    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
-
-    unsafe {
-        let h = GetClipboardData(CF_UNICODETEXT).ok()?;
-        let hg = HGLOBAL(h.0 as *mut std::ffi::c_void);
-        let p = GlobalLock(hg);
-        if p.is_null() {
-            return None;
-        }
-        let mut len = 0usize;
-        let base = p as *const u16;
-        while *base.add(len) != 0 {
-            len += 1;
-        }
-        let slice = std::slice::from_raw_parts(base, len);
-        let plain = String::from_utf16_lossy(slice);
-        let _ = GlobalUnlock(hg);
-        Some(ClipContent::Text { plain, html, rtf })
-    }
-}
-
-/// 读取 CF_HDROP 文件列表。
 #[cfg(windows)]
 fn read_files() -> Option<ClipContent> {
     use windows::Win32::System::DataExchange::GetClipboardData;
@@ -264,8 +424,11 @@ fn read_files() -> Option<ClipContent> {
 
     unsafe {
         let h = GetClipboardData(CF_HDROP).ok()?;
+        if h.is_invalid() || h.0 == 0 { return None; }
         let hdrop = HDROP(h.0);
         let count = DragQueryFileW(hdrop, 0xFFFFFFFF, None);
+        if count == 0 { return None; }
+
         let mut paths = Vec::with_capacity(count as usize);
         for i in 0..count {
             let len = DragQueryFileW(hdrop, i, None);
@@ -277,8 +440,6 @@ fn read_files() -> Option<ClipContent> {
     }
 }
 
-/// 读取 CF_DIB 或 CF_DIBV5，解析为 BGRA 像素 + 宽高。
-/// `format` 决定从剪贴板获取哪种 DIB 格式。
 #[cfg(windows)]
 fn read_dib(format: u32) -> Option<ClipContent> {
     use windows::Win32::Foundation::HGLOBAL;
@@ -288,11 +449,11 @@ fn read_dib(format: u32) -> Option<ClipContent> {
 
     unsafe {
         let h = GetClipboardData(format).ok()?;
+        if h.is_invalid() || h.0 == 0 { return None; }
         let hg = HGLOBAL(h.0 as *mut std::ffi::c_void);
         let p = GlobalLock(hg);
-        if p.is_null() {
-            return None;
-        }
+        if p.is_null() { return None; }
+
         let total_size = GlobalSize(hg) as usize;
         if total_size < std::mem::size_of::<BITMAPINFOHEADER>() {
             let _ = GlobalUnlock(hg);
@@ -301,7 +462,6 @@ fn read_dib(format: u32) -> Option<ClipContent> {
 
         let header = &*(p as *const BITMAPINFOHEADER);
         let header_size = header.biSize as usize;
-        // header_size: 40（V1）~ 124（V5），V5 的额外字段不影响像素解析
         if header_size < 40 || header_size > 124 {
             let _ = GlobalUnlock(hg);
             return None;
@@ -309,7 +469,7 @@ fn read_dib(format: u32) -> Option<ClipContent> {
 
         let width = header.biWidth as u32;
         let height_raw = header.biHeight;
-        let height = height_raw.unsigned_abs() as u32;
+        let height = height_raw.unsigned_abs();
         let bit_count = header.biBitCount;
 
         if bit_count != 24 && bit_count != 32 {
@@ -362,14 +522,51 @@ fn read_dib(format: u32) -> Option<ClipContent> {
 }
 
 // =====================================================================
-//  数据构造
+//  内部写入辅助
 // =====================================================================
 
-/// 构造 CF_HDROP 格式的文件列表数据。
+#[cfg(windows)]
+fn write_bytes_format(format_id: u32, data: &[u8]) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::SetClipboardData;
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+
+    unsafe {
+        if let Ok(hg) = GlobalAlloc(GMEM_MOVEABLE, data.len() + 1) {
+            let p = GlobalLock(hg);
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), p as *mut u8, data.len());
+                *(p as *mut u8).add(data.len()) = 0;
+                let _ = GlobalUnlock(hg);
+                let _ = SetClipboardData(format_id, HANDLE(hg.0 as isize));
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn write_dword(format_id: u32, value: u32) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::SetClipboardData;
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+
+    unsafe {
+        let bytes = value.to_ne_bytes();
+        if let Ok(hg) = GlobalAlloc(GMEM_MOVEABLE, 4) {
+            let p = GlobalLock(hg);
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, 4);
+                let _ = GlobalUnlock(hg);
+                let _ = SetClipboardData(format_id, HANDLE(hg.0 as isize));
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 fn build_hdrop(paths: &[String]) -> Option<Vec<u8>> {
-    use windows::Win32::UI::Shell::DROPFILES;
     use windows::Win32::Foundation::{POINT, FALSE, TRUE};
+    use windows::Win32::UI::Shell::DROPFILES;
 
     let header_size = std::mem::size_of::<DROPFILES>();
     let mut wide: Vec<u16> = Vec::new();
@@ -394,7 +591,6 @@ fn build_hdrop(paths: &[String]) -> Option<Vec<u8>> {
     Some(data)
 }
 
-/// 构造 CF_DIB 格式数据（BITMAPINFOHEADER + 32-bit BGRA 像素）。
 #[cfg(windows)]
 fn build_dib(width: u32, height: u32, bgra: &[u8]) -> Option<Vec<u8>> {
     use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB};
@@ -405,7 +601,6 @@ fn build_dib(width: u32, height: u32, bgra: &[u8]) -> Option<Vec<u8>> {
     let total = header_size + pixel_size;
 
     let mut data = Vec::with_capacity(total);
-
     let header = BITMAPINFOHEADER {
         biSize: header_size as u32,
         biWidth: width as i32,
@@ -422,7 +617,7 @@ fn build_dib(width: u32, height: u32, bgra: &[u8]) -> Option<Vec<u8>> {
     let header_bytes = unsafe { std::slice::from_raw_parts(&header as *const _ as *const u8, header_size) };
     data.extend_from_slice(header_bytes);
 
-    // 像素数据：bgra 是自上而下，DIB 需要自下而上，逐行翻转
+    // 像素数据逐行翻转（DIB 自底向上）
     for y in (0..height as usize).rev() {
         let src_start = y * width as usize * 4;
         let src_end = src_start + width as usize * 4;
@@ -430,4 +625,12 @@ fn build_dib(width: u32, height: u32, bgra: &[u8]) -> Option<Vec<u8>> {
     }
 
     Some(data)
+}
+
+fn now_ms() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }

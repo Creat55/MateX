@@ -8,16 +8,15 @@
  *   3. 渲染：scale 缩放
  *   4. 人设：name / greeting / system_prompt
  *   5. AI 服务：api_base / api_key / model + 预设按钮
- *   6. 动作管理：builtin + authored 列表，测试/删除/AI 生成
+ *   6. 动作管理：builtin + authored 列表，测试
  *   7. 聊天：与桌面伴侣对话（emotion 驱动动作）
  *
  * 保存策略：底部统一保存按钮（与 DisplaySettings 一致），
- *           但可见性 / 模型切换 / 动作测试/生成/删除 立即生效（不走 dirty）。
+ *           但可见性 / 模型切换 / 动作测试 立即生效（不走 dirty）。
  */
 
-import { onMounted, onBeforeUnmount, computed, ref } from 'vue'
+import { onMounted, computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { listen } from '@tauri-apps/api/event'
 import {
   NCard,
   NSwitch,
@@ -65,18 +64,11 @@ function applyPreset(preset: Preset) {
 const testDuration = ref(3)
 const testRestore = ref(0) // 0=恢复先前，1=回 idle
 
-// ---- AI 生成 ----
-const generatePrompt = ref('')
-const generating = ref(false)
-
 // ---- 聊天 ----
 const chatInput = ref('')
 const chatSending = ref(false)
 const chatHistory = ref<HistoryMessage[]>([])
 const chatReply = ref('')
-
-// 事件取消监听器收集（onBeforeUnmount 时统一调用）
-const unlistenCbs: Array<() => void> = []
 
 onMounted(async () => {
   try {
@@ -88,19 +80,6 @@ onMounted(async () => {
   } catch (e) {
     message.error(t('toast.pet_config_load_failed', [e]))
   }
-
-  // 监听动作列表变化（生成/删除后后端 emit）
-  // 注意：onUnmounted 必须同步调用，不能放在 .then 回调里
-  listen('pet-capabilities-changed', () => {
-    store.loadCapabilities().catch((e) => {
-      message.error(t('toast.pet_capabilities_load_failed', [e]))
-    })
-  }).then((un) => unlistenCbs.push(un))
-})
-
-onBeforeUnmount(() => {
-  // 取消所有事件监听
-  unlistenCbs.splice(0).forEach((cb) => cb())
 })
 
 // =====================================================================
@@ -147,38 +126,6 @@ async function handlePlayMotion(motion: AuthoredMotionInfo) {
     }
   } catch (e) {
     message.error(t('toast.pet_motion_failed', [e]))
-  }
-}
-
-async function handleDeleteMotion(motion: AuthoredMotionInfo) {
-  try {
-    await store.deleteMotion(motion.motion_id)
-    message.success(t('toast.pet_motion_deleted', [motion.name]))
-  } catch (e) {
-    message.error(t('toast.save_failed', [e]))
-  }
-}
-
-async function handleGenerate() {
-  const prompt = generatePrompt.value.trim()
-  if (!prompt) return
-  if (!store.aiConfigured) {
-    message.warning(t('pet_companion.ai_status_demo'))
-    return
-  }
-  generating.value = true
-  try {
-    const r = await store.generateMotion(prompt)
-    if (r.unsupported) {
-      message.warning(t('pet_companion.motions_unsupported'))
-    } else {
-      message.success(t('toast.pet_motion_played', [r.name]))
-    }
-    generatePrompt.value = ''
-  } catch (e) {
-    message.error(t('toast.pet_motion_generate_failed', [e]))
-  } finally {
-    generating.value = false
   }
 }
 
@@ -494,58 +441,6 @@ function pctToScale(pct: number): number {
               </div>
             </div>
             <NEmpty v-else size="small" :description="t('pet_companion.motions_empty')" />
-
-            <!-- AI 生成动作 -->
-            <div class="motion-section-title">{{ t('pet_companion.motions_authored') }}</div>
-            <div v-if="caps && caps.authored_motions.length > 0" class="motion-list">
-              <div
-                v-for="m in caps.authored_motions"
-                :key="m.motion_id"
-                class="motion-item"
-              >
-                <span class="motion-name">{{ m.name }}</span>
-                <NTag size="tiny" :bordered="false" round>{{ m.duration.toFixed(1) }}s</NTag>
-                <NButton
-                  size="tiny"
-                  quaternary
-                  @click="handlePlayMotion(m)"
-                >
-                  {{ t('pet_companion.motions_play') }}
-                </NButton>
-                <NButton
-                  size="tiny"
-                  quaternary
-                  type="error"
-                  @click="handleDeleteMotion(m)"
-                >
-                  {{ t('pet_companion.motions_delete') }}
-                </NButton>
-              </div>
-            </div>
-            <NEmpty v-else size="small" :description="t('pet_companion.motions_empty')" />
-
-            <!-- AI 生成新动作 -->
-            <div class="motion-section-title">{{ t('pet_companion.motions_generate_title') }}</div>
-            <div class="generate-row">
-              <NInput
-                v-model:value="generatePrompt"
-                type="textarea"
-                :autosize="{ minRows: 2, maxRows: 4 }"
-                :placeholder="t('pet_companion.motions_generate_placeholder')"
-                :disabled="!store.aiConfigured || generating"
-              />
-              <NButton
-                type="primary"
-                :loading="generating"
-                :disabled="!store.aiConfigured || !generatePrompt.trim()"
-                @click="handleGenerate"
-              >
-                {{ generating ? t('pet_companion.motions_generating') : t('pet_companion.motions_generate_btn') }}
-              </NButton>
-            </div>
-            <div v-if="!store.aiConfigured" class="setting-desc" style="margin-top: 8px">
-              {{ t('pet_companion.ai_status_demo') }}
-            </div>
           </NCard>
 
           <!-- ==================== 聊天 ==================== -->
@@ -674,17 +569,6 @@ function pctToScale(pct: number): number {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.generate-row {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  align-items: flex-end;
-}
-
-.generate-row > :first-child {
-  width: 100%;
 }
 
 .chat-reply {

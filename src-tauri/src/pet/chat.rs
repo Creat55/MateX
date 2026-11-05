@@ -8,7 +8,7 @@
 //    2. provider 模式（有 API key）：调 OpenAI 兼容 API
 //
 //  AI 返回格式（system prompt 强制）：
-//    {"reply": "string", "emotion": "neutral|happy|wink|nod|thinking|surprised|shy|shakehead"}
+//    {"reply": "string", "emotion": "neutral|happy|wink|nod|thinking|surprised|shy|shakehead|..."}
 //
 //  emotion 直接映射到桌面伴侣动作（前端 playEmotion）
 // =====================================================================
@@ -28,6 +28,22 @@ pub const ALLOWED_EMOTIONS: &[&str] = &[
     "surprised",
     "shy",
     "shakehead",
+    "angry",
+    "sleepy",
+    "cheer",
+    "idea",
+    "clap",
+    "yawn",
+    "wipe_sweat",
+    "run",
+    "shelter",
+    "shiver",
+    "stretch",
+    "jump",
+    "peek",
+    "dance",
+    "sit",
+    "bow",
 ];
 
 const MAX_HISTORY_MESSAGES: usize = 12;
@@ -275,7 +291,7 @@ fn demo_reply(persona_name: &str, greeting: &str, message: &str) -> (String, Str
     let rules: &[(&[&str], &[&str], &str, &str)] = &[
         (&["你好", "嗨", "こんにちは"], &["hi", "hello", "hey"], greeting, "happy"),
         (&["你是谁", "叫什么", "名字"], &["who", "name"], &format!("我是 {}，很高兴认识你。", persona_name), "happy"),
-        (&["哪些动作", "会什么", "能做什么"], &["motions", "actions"], "我会开心、眨眼、点头、思考、惊讶、害羞和摇头。每个反应都来自模型已有的参数。", "happy"),
+        (&["哪些动作", "会什么", "能做什么"], &["motions", "actions"], "我会挥手、点头、摇头、跳舞、坐下、鞠躬，还会擦汗、打哈欠、跑步、躲雨、想点子、生气、欢呼、鼓掌、发抖、伸懒腰、偷看、跳跃和打瞌睡。", "happy"),
         (&["惊讶", "惊喜", "意外", "吓", "びっくり"], &["surprise", "surprised"], "哇，你真的触发了隐藏反应。", "surprised"),
         (&["想想", "思考", "怎么看"], &["think", "thinking"], "让我认真想一下……我觉得可以先从最小的一步开始。", "thinking"),
         (&["害羞", "不好意思", "照れる"], &["shy"], "你这样说，我都有点不好意思了。", "shy"),
@@ -283,6 +299,22 @@ fn demo_reply(persona_name: &str, greeting: &str, message: &str) -> (String, Str
         (&["好的", "可以", "没错", "对的"], &["yes", "okay", "ok"], "嗯嗯，就这么办。", "nod"),
         (&["不要", "不行", "拒绝"], &["no", "nope"], "这个我不太赞成，我们换个办法吧。", "shakehead"),
         (&["开心", "高兴", "快乐"], &["happy", "glad"], "听到这个我也跟着开心起来了。", "happy"),
+        (&["擦汗", "热", "流汗", "出汗"], &["sweat", "hot"], "天气好热，擦把汗。", "wipe_sweat"),
+        (&["打哈欠", "哈欠", "好困"], &["yawn"], "好困啊，打个哈欠提提神。", "yawn"),
+        (&["困", "想睡", "瞌睡", "打盹"], &["sleepy", "drowsy"], "眼皮开始打架了……", "sleepy"),
+        (&["跑步", "跑一圈", "运动一下"], &["run", "running"], "看我的，跑起来！", "run"),
+        (&["下雨", "躲雨", "淋雨"], &["rain", "raining"], "下雨了，快躲一躲！", "shelter"),
+        (&["新点子", "主意", "想到了", "灵感", "办法"], &["idea"], "等等，我想到一个好点子！", "idea"),
+        (&["生气", "讨厌", "哼"], &["angry", "mad"], "哼，这个我可不高兴。", "angry"),
+        (&["欢呼", "万岁", "耶"], &["cheer", "yay", "hurray"], "耶！太好了！", "cheer"),
+        (&["鼓掌", "拍手", "厉害", "真棒"], &["clap", "applause"], "太棒了，给你鼓掌！", "clap"),
+        (&["冷", "发抖", "哆嗦"], &["cold", "shiver"], "好冷啊，抖一抖暖和一下。", "shiver"),
+        (&["伸懒腰", "伸展", "拉伸"], &["stretch"], "坐久了，伸个懒腰。", "stretch"),
+        (&["偷看", "躲猫猫", "捂眼"], &["peek"], "偷偷看一眼……", "peek"),
+        (&["跳一下", "蹦", "跳跳"], &["jump"], "看我跳一下！", "jump"),
+        (&["跳舞", "舞一段"], &["dance"], "那就来一段舞吧！", "dance"),
+        (&["坐下", "坐坐"], &["sit"], "那我坐一会儿。", "sit"),
+        (&["鞠躬", "谢谢", "感谢"], &["bow", "thanks"], "谢谢你！", "bow"),
     ];
 
     for (fragments, words, reply, emotion) in rules {

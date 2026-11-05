@@ -2317,10 +2317,7 @@ version = "0.1.0"
 dependencies = [
  "indexmap 2.14.0",
  "libloading 0.8.9",
- "log",
  "monitor_plugin_abi",
- "png 0.17.16",
- "rand 0.8.7",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -2332,7 +2329,6 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
  "thiserror 2.0.18",
- "urlencoding",
  "windows 0.57.0",
 ]
 
