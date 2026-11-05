@@ -104,7 +104,12 @@ impl TilePainter for V3Painter {
         // PushAxisAlignedClip 裁剪：插件画的内容不会越出 tile 外框
         unsafe { ctx.target.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_ALIASED); }
 
-        // catch_unwind：插件 panic 不能跨 FFI 边界（UB），拦截后继续渲染其他 tile
+        // ⚠️ 这里的 catch_unwind 包住的是一次穿过 `extern "C"` 函数指针（render_fn）的调用。
+        // Rust ≥1.81 起 panic 不允许跨越 `extern "C"` 边界：插件内部 panic 会在边界处
+        // 直接 abort 整个进程，catch_unwind 根本拦不住，只能捕获宿主闭包自身的 panic。
+        // 因此它并不提供真正的插件隔离，反而带来 Twice-Unwind 的认知/编码成本。
+        // 真正的隔离需要插件侧自行兜住 panic + 宿主在失败后卸载插件，另行排期；
+        // 本次仅澄清注释语义，不改变运行时行为。
         let pid_log = plugin_id.clone();
         let panicked = catch_unwind(AssertUnwindSafe(|| {
             unsafe { (render_fn)(target_handle, rect_arr.as_ptr(), ctx.dpi_scale); }
