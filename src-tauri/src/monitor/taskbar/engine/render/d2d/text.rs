@@ -11,7 +11,8 @@
 //  TextCache：
 //    - label（CPU/GPU/RAM 等不变文本）首次 encode 后缓存，后续直接取 &[u16]。
 //    - value（变化的数字）每次不同会 miss，但 encode_utf16 本身很快。
-//    - set_display 时清空，防止 value 旧条目无限增长。
+//    - 条目数达到上限时整体清空重建：value 条目每秒都在变化，
+//      只靠 set_display 清理会让缓存随运行时长线性增长（内存只涨不降）。
 // =====================================================================
 
 use std::collections::HashMap;
@@ -105,11 +106,14 @@ impl TextRenderer {
 
 // ---- P1-1/2: TextCache ----
 
+/// 缓存条目上限：一屏用到的文本远小于该值，超过只会是历史 value 残留。
+const MAX_TEXT_CACHE_ENTRIES: usize = 256;
+
 /// 文本 UTF-16 编码缓存。
 ///
 /// render 开始时调 prime() 预编码所有文本，draw_text 时直接查缓存取 &[u16]。
 /// label（不变文本）永远命中缓存；value（变化数字）偶尔 miss 会临时 encode。
-/// set_display 时清空（防止旧 value 条目无限积累）。
+/// 条目数有上限，达到后整体清空重建，保证内存占用有界。
 pub struct TextCache {
     map: HashMap<String, Vec<u16>>,
 }
@@ -125,7 +129,11 @@ impl TextCache {
     }
 
     /// 预编码：把文本插入缓存（已存在则跳过）。
+    /// 达到上限时先整体清空：下一次 prime 只会重新插入当前屏的文本。
     pub fn prime(&mut self, text: &str) {
+        if self.map.len() >= MAX_TEXT_CACHE_ENTRIES {
+            self.map.clear();
+        }
         self.map.entry(text.to_string()).or_insert_with(|| text.encode_utf16().collect());
     }
 
