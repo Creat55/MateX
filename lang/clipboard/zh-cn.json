@@ -3,7 +3,8 @@
   "config": {
     "stack_size": { "label": "剪贴板容量", "description": "最多保留多少条历史记录（5-100）" },
     "dedup_window_ms": { "label": "去重窗口(ms)", "description": "此时间内相同内容只保留最新一条" },
-    "auto_delete_cut_src": { "label": "自动删除剪切源", "description": "粘贴剪切内容后自动删除源文件（走回收站）" }
+    "auto_delete_cut_src": { "label": "自动删除剪切源", "description": "粘贴剪切内容后自动删除源文件（走回收站）" },
+    "history_budget_mb": { "label": "历史内存预算(MB)", "description": "历史记录占用的内存上限，超出后淘汰最旧项（16-256）" }
   },
   "status": {
     "empty": "暂无记录",
