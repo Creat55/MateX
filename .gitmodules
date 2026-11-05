@@ -16,3 +16,6 @@
 [submodule "amdgpu_plugin"]
 	path = amdgpu_plugin
 	url = https://github.com/Creat55/matex-plugin-amdgpu.git
+[submodule "email_monitor_plugin"]
+	path = email_monitor_plugin
+	url = https://github.com/Creat55/matex-plugin-email-monitor.git
