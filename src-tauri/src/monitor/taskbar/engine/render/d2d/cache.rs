@@ -8,10 +8,20 @@
 // =====================================================================
 
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 
 use crate::config::DisplayState;
 
 // ---- P1-4: 颜色缓存 ----
+
+/// 默认文字颜色（深色任务栏语义，见 config::DisplayState::default）。
+const DEFAULT_TEXT_COLOR: &str = "#FFFFFF";
+/// 默认标签颜色。
+const DEFAULT_LABEL_COLOR: &str = "#CCCCCC";
+/// 浅色任务栏下的文字替代色（近黑，白底对比度约 21:1）。
+const LIGHT_TEXT_COLOR: &str = "#000000";
+/// 浅色任务栏下的标签替代色（中深灰，白底对比度约 7.5:1）。
+const LIGHT_LABEL_COLOR: &str = "#555555";
 
 /// 所有绘制所需的颜色，由 DisplayState 一次性解析。
 /// set_display 时重建，绘制循环直接读字段，避免每帧 parse hex。
@@ -25,10 +35,25 @@ pub struct CachedColors {
 }
 
 impl CachedColors {
-    pub fn from_display(display: &DisplayState) -> Self {
+    /// 按当前任务栏明暗主题构建颜色。
+    ///
+    /// `light_taskbar = false`（深色/读不到注册表）时，输出与旧版本逐像素一致。
+    /// `light_taskbar = true` 时只替换「默认白/浅灰」两色，避免浅色任务栏上看不见；
+    /// 用户自定义过的颜色保持原样，不猜测其意图。
+    pub fn from_display(display: &DisplayState, light_taskbar: bool) -> Self {
+        let text_hex = if light_taskbar && display.text_color.eq_ignore_ascii_case(DEFAULT_TEXT_COLOR) {
+            LIGHT_TEXT_COLOR
+        } else {
+            display.text_color.as_str()
+        };
+        let label_hex = if light_taskbar && display.label_color.eq_ignore_ascii_case(DEFAULT_LABEL_COLOR) {
+            LIGHT_LABEL_COLOR
+        } else {
+            display.label_color.as_str()
+        };
         Self {
-            label: color_f(&display.label_color),
-            text: color_f(&display.text_color),
+            label: color_f(label_hex),
+            text: color_f(text_hex),
             warn: color_f(&display.warn_color),
             danger: color_f(&display.danger_color),
             warn_level: display.warn_level,
@@ -44,6 +69,42 @@ impl CachedColors {
             self.warn
         } else {
             self.text
+        }
+    }
+}
+
+/// 读取任务栏当前是否使用浅色主题。
+///
+/// 任务栏属于系统 UI，优先 `SystemUsesLightTheme`；缺失时退回
+/// `AppsUseLightTheme`（旧版系统/精简系统可能缺其中一项）。
+/// 两项都读不到 → false（维持现有深色配色，避免首次启动突然变样）。
+pub fn taskbar_uses_light_theme() -> bool {
+    read_personalize_dword("SystemUsesLightTheme")
+        .or_else(|| read_personalize_dword("AppsUseLightTheme"))
+        .map(|v| v == 1)
+        .unwrap_or(false)
+}
+
+fn read_personalize_dword(name: &str) -> Option<u32> {
+    use windows::core::{HSTRING, PCWSTR};
+
+    unsafe {
+        let name = HSTRING::from(name);
+        let mut value: u32 = 0;
+        let mut size: u32 = std::mem::size_of::<u32>() as u32;
+        let result = RegGetValueW(
+            HKEY_CURRENT_USER,
+            windows::core::w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            PCWSTR(name.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut value as *mut u32 as *mut core::ffi::c_void),
+            Some(&mut size),
+        );
+        if result.0 == 0 {
+            Some(value)
+        } else {
+            None
         }
     }
 }

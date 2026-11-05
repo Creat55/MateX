@@ -849,8 +849,11 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
         // Shell 也用它通知任务栏自动隐藏，我们同步跟随。
         WM_WININICHANGE => {
             let _ = DefWindowProcW(hwnd, msg, wparam, lparam);
-            // 设置变化可能影响任务栏布局/可用区，清几何 + UIA 缓存后重新探测
+            // 设置变化可能影响任务栏布局/可用区，清几何 + UIA 缓存后重新探测；
+            // 其中 ImmersiveColorSet（系统明暗主题切换）还会改变任务栏底色，
+            // 这里同时刷新调色板（深色主题下颜色不变，浅色主题换用深色文字）。
             let state = get_state(hwnd);
+            state.renderer.refresh_theme();
             state.geometry.invalidate_cache();
             state.last_paging = None;
             taskbar::invalidate_uia_cache();

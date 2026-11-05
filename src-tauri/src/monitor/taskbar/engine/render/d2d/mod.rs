@@ -92,7 +92,7 @@ impl D2dRenderer {
         let factory: ID2D1Factory = unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }?;
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }?;
         let compositor = Compositor::new()?;
-        let cached_colors = CachedColors::from_display(&display);
+        let cached_colors = CachedColors::from_display(&display, cache::taskbar_uses_light_theme());
 
         Ok(Self {
             hwnd,
@@ -113,6 +113,13 @@ impl D2dRenderer {
     fn dpi(&self) -> u32 {
         let dpi = unsafe { GetDpiForWindow(self.hwnd) };
         if dpi == 0 { 96 } else { dpi }
+    }
+
+    /// 系统明暗主题变化（WM_SETTINGCHANGE / ImmersiveColorSet）时重建调色板。
+    ///
+    /// 只重算颜色缓存，不重建 target/DIB/文本格式；深色主题下颜色值与原实现相同。
+    pub fn refresh_theme(&mut self) {
+        self.cached_colors = CachedColors::from_display(&self.display, cache::taskbar_uses_light_theme());
     }
 
     // ---- 资源懒构建 ----
@@ -314,8 +321,8 @@ impl Renderer for D2dRenderer {
             display.font_size != self.display.font_size || display.font_family != self.display.font_family;
         self.display = display;
 
-        // P1-4: 重建颜色缓存
-        self.cached_colors = CachedColors::from_display(&self.display);
+        // P1-4: 重建颜色缓存（同时跟随系统明暗主题）
+        self.cached_colors = CachedColors::from_display(&self.display, cache::taskbar_uses_light_theme());
         // P1-3: 失效排版参数缓存
         self.cached_params.invalidate();
         // P1-1/2: 清空文本缓存（防止旧 value 条目无限积累）
