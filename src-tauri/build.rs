@@ -17,6 +17,8 @@ fn main() {
     for name in &[
         "nvml_plugin.dll",
         "sysinfo_plugin.dll",
+        "amdgpu_plugin.dll",
+        "email_monitor_plugin.dll",
         "music_player_plugin.dll",
         "weather_plugin.dll",
         "clipboard_plugin.dll",
@@ -24,6 +26,8 @@ fn main() {
         "smzdm_plugin.dll",
     ] {
         let src = target.join(name);
+        // 插件 DLL 重编译后必须重跑 build.rs，否则 resources/ 里可能残留旧 ABI 的 DLL。
+        println!("cargo:rerun-if-changed={}", src.display());
         if src.exists() {
             let _ = fs::copy(&src, out.join(name));
         }
