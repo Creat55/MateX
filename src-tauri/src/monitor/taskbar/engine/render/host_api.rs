@@ -310,6 +310,15 @@ pub extern "C" fn request_layout_change(_plugin_id: *const std::ffi::c_char) {
     }
 }
 
+/// 渲染目标世代号查询（`HostApiV3.target_epoch` 的实现）。
+///
+/// 宿主每次重建 render target 都会递增该值。插件缓存的位图属于旧 target，
+/// 检测到变化必须销毁并重建，否则 `draw_bitmap` 会返回
+/// `D2DERR_WRONG_RESOURCE_DOMAIN`。
+pub extern "C" fn target_epoch() -> u32 {
+    crate::monitor::taskbar::engine::render::d2d::target_epoch()
+}
+
 // =====================================================================
 //  create_bitmap / destroy_bitmap：插件用 BGRA 像素数据创建 D2D 位图
 //  ---------------------------------------------------------------------

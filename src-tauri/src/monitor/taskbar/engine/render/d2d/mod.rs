@@ -21,6 +21,8 @@
 //    7. EndDraw → Compositor.present
 // =====================================================================
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -35,6 +37,18 @@ use crate::monitor::taskbar::engine::scheduler::RenderReason;
 use crate::monitor::taskbar::engine::{Align, Tile, TileContent};
 
 use super::Renderer;
+
+/// render target 世代号：每创建一个新 target 自增一次。
+///
+/// v3 插件缓存了位图句柄（位图属于创建时的 target），target 重建后继续绘制会得到
+/// `D2DERR_WRONG_RESOURCE_DOMAIN`。插件通过 `HostApiV3.target_epoch` 查询该值，
+/// 发现变化就销毁全部位图缓存并重建。0 = 尚未创建 target。
+static TARGET_EPOCH: AtomicU32 = AtomicU32::new(0);
+
+/// 当前 render target 世代号（供 host_api 暴露给插件）。
+pub fn target_epoch() -> u32 {
+    TARGET_EPOCH.load(Ordering::Acquire)
+}
 
 pub mod cache;
 pub mod compositor;
@@ -132,6 +146,8 @@ impl D2dRenderer {
 
         self.target = Some(target);
         self.brush = Some(brush);
+        // 新 target 已就绪：递增世代号，通知插件丢弃上一代 target 的位图缓存。
+        TARGET_EPOCH.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
