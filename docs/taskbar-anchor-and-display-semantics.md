@@ -2,6 +2,8 @@
 
 日期：2026-11-05　分支：`main`　仓库：`h:\work\MateX`
 
+> 归档说明：本文描述的是 `90ffd98b`（2026-11-05）时期的状态。第 2 节的 Z 序方案已被 `4d87a2ba` 取代（改为事件驱动 + `HWND_TOPMOST`，见 [taskbar-monitor-bar-topmost-fix.md](taskbar-monitor-bar-topmost-fix.md)）；第 1 节「无空间即隐藏」在 `b8753ba6` 后补充了无箭头退化分页（见 [taskbar-monitor-bar-disappearing-fix.md](taskbar-monitor-bar-disappearing-fix.md)）。全屏判定、主题适配、子窗口事件驱动定位三节结论仍然有效。
+
 ---
 
 ## 0. 结论先行
