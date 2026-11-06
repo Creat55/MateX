@@ -10,15 +10,7 @@
     "frontendDist": "../dist"
   },
   "app": {
-    "windows": [
-      {
-        "title": "Mate∞配置",
-        "width": 800,
-        "height": 600,
-        "label": "main",
-        "center": true
-      }
-    ],
+    "windows": [],
     "security": {
       "csp": "default-src 'self' http://localhost:1420; img-src 'self' data: blob:; connect-src 'self' http://ipc.localhost ipc: http://localhost:1420; script-src 'self' 'unsafe-eval' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self' data:"
     }

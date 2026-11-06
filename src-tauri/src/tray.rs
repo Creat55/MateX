@@ -1,15 +1,30 @@
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, TrayIconBuilder, TrayIconEvent},
-    App, Manager, Result,
+    App, Manager, Result, WebviewUrl, WebviewWindowBuilder,
 };
 
-/// 显示主窗口（从托盘 / 监控条右键菜单复用）。
+/// 显示主窗口（从托盘 / 监控条右键菜单 / 单实例唤醒复用）。
+///
+/// 懒创建：启动时不再创建设置窗口（避免常驻进程无谓初始化 WebView2），
+/// 首次需要时才按原窗口参数（label=main、800x600、居中）创建。
 pub fn show_main_window(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+        return;
+    }
+    match WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
+        .title("Mate∞配置")
+        .inner_size(800.0, 600.0)
+        .center()
+        .build()
+    {
+        Ok(win) => {
+            let _ = win.set_focus();
+        }
+        Err(e) => eprintln!("[tray] 创建设置窗口失败: {e}"),
     }
 }
 
