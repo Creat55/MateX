@@ -48,9 +48,9 @@ fn get_plugins(
     let metric_enable_state = &*metric_state.lock().unwrap();
 
     let mut plugin_vec = Vec::new();
-    for plugin in plugin_manager.all_plugins() {
-        // 克隆元信息，把每个 metric 的 enabled 用 settings 中的实际值覆盖
-        let mut info: SafePluginInfo = plugin.info().clone();
+    for mut info in plugin_manager.plugin_infos() {
+        // 元信息来自常驻快照：插件被热卸载后仍然完整可读（名称/指标/配置项都在）。
+        // 把每个 metric 的 enabled 用 settings 中的实际值覆盖
         // 翻译 i18n key（插件返回的是 key，不是显示文本）
         let pid = info.id.clone();
         info.name = crate::i18n::translate_with_pipe(&pid, &info.name);
@@ -96,13 +96,10 @@ fn set_metric_enabled(
 ) -> Result<(), AppError> {
     let mut state = metric_state.lock().unwrap();
     state.metrics = metrics;
-    // 根据新数据重算所有插件的 mask + 渲染顺序索引（采集线程下次 tick 即生效）
-    plugin_manager.update_masks(&state.metrics);
+    // 重算掩码并按状态机触发加载/卸载（全关 → 后台卸载释放 DLL；重新开启 → 后台加载），
+    // 同时刷新渲染顺序索引与 v3 输入分发表。
+    plugin_manager.apply_metric_state(&state.metrics);
     plugin_manager.update_order(&state.metrics);
-    // 同步刷新 v3 输入分发表：被关闭插件的键盘/剪贴板回调立即从表移除，
-    // 后台不再响应（不装/卸物理钩子，仅更新函数指针表，开销极小）。
-    crate::monitor::input::refresh_keyboard(plugin_manager.collect_keyboard_hooks());
-    crate::monitor::input::refresh_clipboard(plugin_manager.collect_clipboard_hooks());
     drop(state);
     save_settings_to_disk(&app)?;
     // metric 开关变化会改变 cells 数量 → 窗口宽度需调整，立即触发 reposition
@@ -138,14 +135,9 @@ fn set_plugin_config(
         let mut cfg = plugin_configs.lock().unwrap();
         cfg.plugins.entry(plugin_id.clone()).or_default().insert(key.clone(), value.clone());
     }
-    // 2. 推送给插件（找不到插件或插件不支持 config_update 时静默忽略，
-    //    配置仍已落盘，下次启动时 init 阶段会重新推送）
-    for plugin in plugin_manager.all_plugins() {
-        if plugin.info().id == plugin_id {
-            plugin.push_config(&key, &value);
-            break;
-        }
-    }
+    // 2. 推送给插件（插件未加载时不推送——配置已落盘，热插拔重新加载后会补推；
+    //    找不到插件或不支持 config_update 时同样静默忽略）
+    plugin_manager.push_config(&plugin_id, &key, &value);
     // 3. 落盘（锁已释放）
     save_settings_to_disk(&app)?;
     Ok(())
@@ -165,11 +157,11 @@ fn get_plugin_alignments(
 ) -> Result<IndexMap<String, String>, AppError> {
     let cfg = plugin_configs.lock().unwrap();
     let mut map = IndexMap::new();
-    for plugin in plugin_manager.all_plugins() {
+    // 快照里带 ABI 版本，插件被卸载后这里依然能正确列出 v2 插件。
+    for pid in plugin_manager.plugin_ids() {
         // 只返回 v2 插件（v1 无对齐概念）
-        if plugin.abi_version() == ABI_VERSION_V2 {
-            let pid = plugin.info().id.as_str();
-            let align_str = match cfg.alignment_of(pid) {
+        if plugin_manager.abi_version_of(&pid) == Some(ABI_VERSION_V2) {
+            let align_str = match cfg.alignment_of(&pid) {
                 Align::Left => "left",
                 Align::Center => "center",
                 Align::Right => "right",
@@ -545,33 +537,12 @@ pub fn run() {
 
             // 启动时把已保存的 v2 插件配置推送给插件（插件 init 阶段没拿到配置，
             // 这里补推一次，让插件 collect 时能用上用户上次设置的值）。
-            // 注意：plugin_alignments 是宿主维护的特殊 key，不推给插件。
+            // plugin_alignments 是宿主维护的特殊 key，push_all_configs 内部会跳过。
+            // 先快照再推送，避免在配置锁内调用插件。
             {
                 let cfg_state = app_handle.state::<Mutex<PluginConfigs>>();
-                let cfg_guard = cfg_state.lock().unwrap();
-                // 收集需要推送的 (plugin_id, key, value) 三元组，避免在锁内调用 push_config
-                let mut to_push: Vec<(String, String, String)> = Vec::new();
-                for plugin in plugin_manager.all_plugins() {
-                    if let Some(kv) = cfg_guard.plugins.get(&plugin.info().id) {
-                        for (key, value) in kv.iter() {
-                            // 跳过宿主内部 key，不推给插件
-                            if key == PluginConfigs::ALIGNMENT_KEY {
-                                continue;
-                            }
-                            to_push.push((plugin.info().id.clone(), key.clone(), value.clone()));
-                        }
-                    }
-                }
-                drop(cfg_guard);
-                // 锁释放后再调用插件的 push_config（避免与可能的 DLL 内部回调用配置产生死锁）
-                for (pid, key, value) in to_push {
-                    for plugin in plugin_manager.all_plugins() {
-                        if plugin.info().id == pid {
-                            plugin.push_config(&key, &value);
-                            break;
-                        }
-                    }
-                }
+                let cfg_snapshot = cfg_state.lock().unwrap().clone();
+                plugin_manager.push_all_configs(&cfg_snapshot);
             }
 
             // 启动monitor线程

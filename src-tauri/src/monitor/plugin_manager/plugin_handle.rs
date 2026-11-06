@@ -158,6 +158,27 @@ pub trait PluginHandle: Send + Sync {
         None
     }
 
+    // ---- 原始导出函数指针（不受开关掩码影响，供热插拔的调用表注册）----
+    //
+    //  上面的 *_fn_ptr 会按掩码过滤（mask==0 视为停用）。热插拔注册 LIVE 调用表时
+    //  插件刚加载、掩码还没同步，必须拿到"确实导出"的指针本身；是否允许调用由
+    //  LIVE 表（加载/卸载）+ 掩码分发表共同决定。
+
+    /// v3 自绘函数指针（v1/v2 返回 None）。
+    fn raw_render_fn(&self) -> Option<PluginRenderFn> {
+        None
+    }
+
+    /// 键盘钩子函数指针（仅声明 INPUT_KEYBOARD 的 v2/v3 返回 Some）。
+    fn raw_keyboard_hook_fn(&self) -> Option<PluginKeyboardHookFn> {
+        None
+    }
+
+    /// 剪贴板回调函数指针（仅声明 INPUT_CLIPBOARD 的 v3 返回 Some）。
+    fn raw_clipboard_event_fn(&self) -> Option<PluginClipboardEventFn> {
+        None
+    }
+
     // ---- 失败隔离状态（宿主侧）----
 
     /// 插件是否已被宿主判定失败。失败后宿主不再调用其任何导出函数。
@@ -189,6 +210,8 @@ fn spawn_shutdown(library: Library, shutdown: Option<PluginShutdownFn>) {
     // 可能仍在运行时卸载 DLL。
     let payload = std::sync::Arc::new(Mutex::new(Some((library, shutdown))));
     let owned = payload.clone();
+    // 计入"正在卸载"计数，供退出路径在有限时间内等待 shutdown 完成。
+    shutdown_started();
     let spawn_result = std::thread::Builder::new().name("plugin-shutdown".to_string()).spawn(move || {
         let taken = owned.lock().ok().and_then(|mut slot| slot.take());
         if let Some((library, shutdown)) = taken {
@@ -198,12 +221,63 @@ fn spawn_shutdown(library: Library, shutdown: Option<PluginShutdownFn>) {
             // shutdown 已完成，插件自己的线程都已结束，此时才可以卸载 DLL。
             drop(library);
         }
+        shutdown_finished();
     });
     if spawn_result.is_err() {
         // 极端情况下无法创建线程：让 DLL 常驻到进程退出（由 OS 回收）。
         // 宁可泄漏，也不能在插件线程仍可能执行其代码时 FreeLibrary。
         std::mem::forget(payload);
+        shutdown_finished();
     }
+}
+
+// =====================================================================
+//  卸载完工计数（退出路径用有限时间等待）
+//  ---------------------------------------------------------------------
+//  Drop 只是投递任务，调用方无法知道 plugin_shutdown 何时结束。退出时如果立刻
+//  结束进程，插件可能来不及清理自己的线程/资源。这里用一个计数 + 条件变量
+//  提供"等待全部卸载完成，但有超时上限"的能力。
+// =====================================================================
+
+static SHUTDOWN_IN_FLIGHT: Mutex<usize> = Mutex::new(0);
+static SHUTDOWN_DONE: std::sync::Condvar = std::sync::Condvar::new();
+
+fn shutdown_started() {
+    if let Ok(mut n) = SHUTDOWN_IN_FLIGHT.lock() {
+        *n += 1;
+    }
+}
+
+fn shutdown_finished() {
+    if let Ok(mut n) = SHUTDOWN_IN_FLIGHT.lock() {
+        *n = n.saturating_sub(1);
+        SHUTDOWN_DONE.notify_all();
+    }
+}
+
+/// 等待所有已投递的 `plugin_shutdown` 结束，最多等待 `timeout`。
+/// 返回是否在超时前全部完成。
+pub fn wait_for_shutdowns(timeout: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut guard = match SHUTDOWN_IN_FLIGHT.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    while *guard > 0 {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let (g, _) = match SHUTDOWN_DONE.wait_timeout(guard, deadline - now) {
+            Ok(pair) => pair,
+            Err(_) => {
+                // 锁被投毒：无法确认剩余卸载进度，按超时处理。
+                return false;
+            }
+        };
+        guard = g;
+    }
+    true
 }
 
 // =====================================================================
@@ -416,6 +490,10 @@ impl PluginHandle for PluginHandleV2 {
         self.keyboard_hook_fn
     }
 
+    fn raw_keyboard_hook_fn(&self) -> Option<PluginKeyboardHookFn> {
+        self.keyboard_hook_fn
+    }
+
     fn is_failed(&self) -> bool {
         self.fault.is_failed()
     }
@@ -586,6 +664,18 @@ impl PluginHandle for PluginHandleV3 {
         self.clipboard_event_fn
     }
 
+    fn raw_render_fn(&self) -> Option<PluginRenderFn> {
+        Some(self.render_fn)
+    }
+
+    fn raw_keyboard_hook_fn(&self) -> Option<PluginKeyboardHookFn> {
+        self.keyboard_hook_fn
+    }
+
+    fn raw_clipboard_event_fn(&self) -> Option<PluginClipboardEventFn> {
+        self.clipboard_event_fn
+    }
+
     fn is_failed(&self) -> bool {
         self.fault.is_failed()
     }
@@ -634,9 +724,23 @@ fn read_plugin_manifest(path: &std::path::Path) -> Result<PluginManifest, String
     serde_json::from_str(&text).map_err(|e| format!("格式错误：{e}"))
 }
 
+/// 插件的重载来源：资源目录 + 文件名。
+/// 热插拔重新加载时据此重新 `Library::new`，不依赖发现阶段的扫描顺序。
+#[derive(Debug, Clone)]
+pub struct PluginSource {
+    pub dir: std::path::PathBuf,
+    pub file: String,
+}
+
+/// 发现阶段成功加载的插件 + 它的来源。
+pub struct LoadedPlugin {
+    pub source: PluginSource,
+    pub handle: Box<dyn PluginHandle>,
+}
+
 impl dyn PluginHandle {
     /// 自动发现插件：优先按清单加载 resources 目录里的 DLL。
-    pub fn discover_all(app: &AppHandle) -> Result<(Vec<Box<dyn PluginHandle>>, Vec<AppError>), AppError> {
+    pub fn discover_all(app: &AppHandle) -> Result<(Vec<LoadedPlugin>, Vec<AppError>), AppError> {
         // Tauri 2 的 resource_dir() 行为因平台/版本而异：
         //   dev 模式 → src-tauri/
         //   release 模式 → exe 所在目录 或 exe所在目录/resources/（取决于 Tauri 版本）
@@ -675,7 +779,7 @@ impl dyn PluginHandle {
                 AppError::StartupFailed(crate::t!("error.resource_dir", tried))
             })?;
 
-        let mut plugins: Vec<Box<dyn PluginHandle>> = Vec::new();
+        let mut plugins: Vec<LoadedPlugin> = Vec::new();
         let mut errors: Vec<AppError> = Vec::new();
 
         match read_plugin_manifest(&scan_dir.join(PLUGIN_MANIFEST_FILE)) {
@@ -696,7 +800,7 @@ impl dyn PluginHandle {
                         continue;
                     }
                     match load_plugin(&scan_dir, &entry.file) {
-                        Ok(Some(p)) => plugins.push(p),
+                        Ok(Some(p)) => plugins.push(LoadedPlugin { source: PluginSource { dir: scan_dir.clone(), file: entry.file.clone() }, handle: p }),
                         Ok(None) => continue,
                         Err(e) => errors.push(e),
                     }
@@ -731,7 +835,10 @@ impl dyn PluginHandle {
                         continue;
                     }
                     match load_plugin(&scan_dir, file_name) {
-                        Ok(Some(p)) => plugins.push(p),
+                        Ok(Some(p)) => plugins.push(LoadedPlugin {
+                            source: PluginSource { dir: scan_dir.clone(), file: file_name.to_string() },
+                            handle: p,
+                        }),
                         Ok(None) => continue,
                         Err(e) => errors.push(e),
                     }
@@ -755,7 +862,10 @@ fn matches_plugin_naming(stem: &str) -> bool {
 
 /// 加载单个 DLL：先查 abi_version，再按版本走不同分支。
 /// 返回 Box<dyn PluginHandle>，调用方无需关心具体版本。
-fn load_plugin(resource_dir: &std::path::Path, plugin_name: &str) -> Result<Option<Box<dyn PluginHandle>>, AppError> {
+///
+/// 发现阶段与热插拔重新加载共用此入口：重新加载只是换一个线程再调一次，
+/// 老 DLL（无 plugin_info_size / 无 plugin_shutdown）走与首次加载完全相同的降级分支。
+pub(crate) fn load_plugin(resource_dir: &std::path::Path, plugin_name: &str) -> Result<Option<Box<dyn PluginHandle>>, AppError> {
     let path = resource_dir.join(plugin_name);
     let library = match unsafe { Library::new(&path) } {
         Ok(lib) => lib,

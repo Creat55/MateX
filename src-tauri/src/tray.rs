@@ -38,6 +38,8 @@ pub fn create_tray(app: &App) -> Result<()> {
             "show" => show_main_window(app),
             "show_monitor" => crate::monitor::request_show_monitor(),
             "quit" => {
+                // 退出前统一卸载插件（有超时上限，不会拖慢退出）。
+                crate::monitor::plugin_manager::shutdown_before_exit(app);
                 app.exit(0);
             }
             _ => {}

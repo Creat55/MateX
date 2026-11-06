@@ -6,8 +6,12 @@
 //  主程序不预设任何指标（不区分 CPU/GPU/内存/网络）。
 //  插件提供什么，就显示什么。
 //
-//  架构：PluginManager 持有 Vec<Box<dyn PluginCollector>>，
-//  fetch_cells 直接调 trait 方法的 fetch 拿 Cell，不再有中间 enum。
+//  架构：PluginManager 持有常驻的 PluginEntry 列表。
+//  每个条目 = 元信息快照 + 可空的插件实例槽位 + 生命周期状态：
+//   - 指标全关 → 后台线程卸载插件，释放 DLL 内存与插件线程；
+//   - 重新开启 → 后台线程重新 init，无需重启程序；
+//   - 卸载后设置界面仍读快照，插件照常列出。
+//  热插拔的状态机、调用门与加载/卸载线程见 `hotplug`。
 //
 //  显示开关：
 //   - JSON 配置 metric_enabled 有值时以 JSON 为准
@@ -15,24 +19,34 @@
 // =====================================================================
 
 pub mod plugin_handle;
+mod hotplug;
+
+pub use hotplug::{
+    clipboard_event_of, clipboard_if_live, is_plugin_live, keyboard_hook_of, keyboard_if_live, paint_v3_if_live,
+    PluginLoadState,
+};
 
 use indexmap::IndexMap;
 use std::collections::HashSet;
-use std::sync::{Mutex, OnceLock};
-use tauri::{AppHandle, Emitter};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager};
 
-use plugin_handle::PluginHandle;
+use plugin_handle::{PluginHandle, SafePluginInfo};
 use monitor_plugin_abi::v3::{INPUT_CLIPBOARD, INPUT_KEYBOARD};
 
 use crate::config::{MetricEnabledState, PluginConfigs};
 use crate::error::AppError;
 use crate::monitor::taskbar::engine::{Align, RenderCtx, Renderable, Tile};
 
+use hotplug::PluginEntry;
+
 // =====================================================================
 //  PluginManager：插件数据的聚合器。
 // =====================================================================
 pub struct PluginManager {
-    plugins: Vec<Box<dyn PluginHandle>>,
+    /// 常驻条目列表（与发现顺序一致，卸载不删除条目）。
+    entries: Vec<Arc<PluginEntry>>,
     /// 加载阶段 + 运行阶段收集到的错误（DLL 加载失败、全局钩子安装失败等）。
     /// 用 Mutex 是为了让运行期错误（如输入钩子安装失败）也能追加进同一队列，
     /// 复用既有的 get_plugin_load_errors / plugin-load-error 上报路径。
@@ -45,6 +59,8 @@ pub struct PluginManager {
     alignments: Mutex<IndexMap<String, Align>>,
     /// 保证 fetch_tiles 互斥执行，防止采集线程与 Monitor 重排线程并发调用插件 fetch 造成 Use-After-Free
     fetch_mutex: Mutex<()>,
+    /// 串行化插件的 init / shutdown。DLL 内部可能有全局状态，同一时刻只允许一个插件在加载/卸载。
+    load_mutex: Mutex<()>,
     /// 运行期失败上报用（PluginFault 的原因经既有 plugin-load-error 路径送达前端）
     app: AppHandle,
 }
@@ -52,10 +68,10 @@ pub struct PluginManager {
 /// 已被宿主判定失败的插件 id 集合。
 ///
 /// 渲染线程（painter）逐帧查询，避免对已隔离插件继续调用其自绘函数。
-/// 只增不减：插件一旦失败即隔离到进程结束（不重启插件，避免反复踩坏状态）。
+/// 卸载时移除（DLL 已释放，重新加载成功后是一个全新的实例，不应继续隔离）。
 static FAILED_PLUGINS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
-fn failed_plugins() -> &'static Mutex<HashSet<String>> {
+pub(crate) fn failed_plugins() -> &'static Mutex<HashSet<String>> {
     FAILED_PLUGINS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
@@ -64,21 +80,43 @@ pub fn is_plugin_failed(plugin_id: &str) -> bool {
     failed_plugins().lock().map(|guard| guard.contains(plugin_id)).unwrap_or(false)
 }
 
+/// 退出前统一卸载所有插件（托盘退出与监控条右键退出共用）。
+///
+/// 有超时上限：拿不到句柄锁（采集线程仍在插件内做网络请求）时跳过，
+/// 由操作系统在进程结束时回收，绝不为了等卸载而把退出拖慢到数秒。
+pub fn shutdown_before_exit(app: &AppHandle) {
+    if let Some(pm) = app.try_state::<Arc<PluginManager>>() {
+        pm.shutdown_all(Duration::from_millis(1500));
+    }
+}
+
 impl PluginManager {
     /// 自动扫描 resource 目录，加载所有合法插件 DLL。
     pub fn new(app_handle: &AppHandle) -> Result<Self, AppError> {
-        let (plugins, errors) = <dyn PluginHandle>::discover_all(app_handle)?;
+        let (loaded, errors) = <dyn PluginHandle>::discover_all(app_handle)?;
         let error_strings: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
         for e in &error_strings {
             eprintln!("[plugin-manager] {}", e);
         }
         let _ = app_handle.emit("plugin-load-error", &error_strings);
+
+        let mut entries = Vec::with_capacity(loaded.len());
+        for item in loaded {
+            let info = item.handle.info().clone();
+            let input_mask = item.handle.input_mask();
+            let id = info.id.clone();
+            // 首次加载即登记 LIVE 调用表（掩码稍后由 apply_metric_state 计算）。
+            hotplug::live_install(&id, item.handle.as_ref());
+            entries.push(Arc::new(PluginEntry::new(id, item.source, info, input_mask, item.handle)));
+        }
+
         Ok(Self {
-            plugins,
+            entries,
             load_errors: Mutex::new(error_strings),
             order_index: Mutex::new(IndexMap::new()),
             alignments: Mutex::new(IndexMap::new()),
             fetch_mutex: Mutex::new(()),
+            load_mutex: Mutex::new(()),
             app: app_handle.clone(),
         })
     }
@@ -97,12 +135,29 @@ impl PluginManager {
         let _ = app.emit("plugin-load-error", vec![msg]);
     }
 
-    /// 返回所有插件列表
-    pub fn all_plugins(&self) -> &Vec<Box<dyn PluginHandle>> {
-        &self.plugins
+    /// 返回所有插件的元信息快照（含已卸载插件）。
+    ///
+    /// 设置界面只依赖快照，因此插件被卸载后仍然能正常列出名称、指标与开关。
+    pub fn plugin_infos(&self) -> Vec<SafePluginInfo> {
+        self.entries.iter().map(|e| e.snapshot()).collect()
     }
 
-    /// 从所有插件各 fetch 一次原始数据，通过 Renderable::render 转成 Tile，
+    /// 返回所有插件 id（含已卸载插件），用于配置遍历。
+    pub fn plugin_ids(&self) -> Vec<String> {
+        self.entries.iter().map(|e| e.id.clone()).collect()
+    }
+
+    /// 查某个插件的 ABI 版本（快照，卸载后仍可读）。
+    pub fn abi_version_of(&self, plugin_id: &str) -> Option<u32> {
+        self.entries.iter().find(|e| e.id == plugin_id).map(|e| e.snapshot().abi_version)
+    }
+
+    /// 查某个插件的网格声明（加载时记录，卸载后仍可读；首帧占位用）。
+    pub fn plugin_grid(&self, plugin_id: &str) -> Option<monitor_plugin_abi::v2::GridRequest> {
+        self.entries.iter().find(|e| e.id == plugin_id).map(|e| e.grid())
+    }
+
+    /// 从所有已加载插件各 fetch 一次原始数据，通过 Renderable::render 转成 Tile，
     /// 按渲染顺序排序后返回。采集线程使用（可等待锁）。
     pub fn fetch_tiles(&self) -> Vec<Tile> {
         // 保证全局 fetch_tiles 互斥，防止多线程并发调用插件导致内存竞争
@@ -116,6 +171,9 @@ impl PluginManager {
     /// 由渲染线程降级为"用缓存 cells 重排 + 重绘"，绝不排队等采集线程
     /// （插件 fetch 可能做网络请求，会让任务栏渲染卡住数秒）。
     /// 采集线程结束后若发现结构变化会再次 mark_layout_dirty，布局自然补齐。
+    ///
+    /// 热插拔只增加"按条目跳过未加载插件"，不改变这条降级路径：
+    /// 卸载线程即使正等待某次慢 fetch 结束，也不会持 fetch_mutex。
     pub fn try_fetch_tiles(&self) -> Option<Vec<Tile>> {
         let _fetch_guard = self.fetch_mutex.try_lock().ok()?;
         Some(self.collect_tiles())
@@ -124,11 +182,22 @@ impl PluginManager {
     /// 实际采集 + 排序（调用方必须已持有 fetch_mutex）。
     fn collect_tiles(&self) -> Vec<Tile> {
         // 0. 预取对齐配置（短锁）
-        let align_map = self.alignments.lock().unwrap().clone();
+        let align_map = self.alignments.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
-        // 1. 采集所有插件的 Metric，渲染成 Tile，同时记录 key 用于排序
+        // 1. 采集所有"已加载"插件的 Metric，渲染成 Tile，同时记录 key 用于排序。
+        //    未加载 / 加载中 / 卸载中 / 故障的插件不会进入布局。
         let mut keyed: Vec<(String, Tile)> = Vec::new();
-        for plugin in &self.plugins {
+        for entry in &self.entries {
+            // 槽位锁在整段采集期间持有：卸载线程必须等这次 fetch 结束才能取走句柄，
+            // 因此插件实例与它所属的 DLL 在调用期间一定存活。
+            let guard = entry.handle_guard();
+            let Some(plugin) = guard.as_ref() else { continue };
+            if entry.state() != PluginLoadState::Loaded {
+                continue;
+            }
+            // 掩码在采集前统一应用，避免配置变更时同步拿槽位锁阻塞 UI。
+            plugin.set_mask(entry.desired_mask());
+
             let pid = plugin.id();
             let align = align_map.get(pid).copied().unwrap_or(Align::Right);
             let ctx = RenderCtx { plugin_id: pid, grid: plugin.grid(), align, render_fn: plugin.render_fn(), is_overlay: plugin.is_overlay() };
@@ -139,7 +208,7 @@ impl PluginManager {
         }
 
         // 2. 按 order_index 排序：order 中有的按索引排，没有的追加到末尾（保持采集顺序）
-        let order = self.order_index.lock().unwrap();
+        let order = self.order_index.lock().unwrap_or_else(|e| e.into_inner());
         keyed.sort_by_key(|(k, _)| order.get(k).copied().unwrap_or(usize::MAX));
         drop(order);
 
@@ -158,11 +227,13 @@ impl PluginManager {
         let mut messages = Vec::new();
         let mut any_new = false;
         let mut guard = failed_plugins().lock().unwrap_or_else(|e| e.into_inner());
-        for plugin in &self.plugins {
+        for entry in &self.entries {
+            let slot = entry.handle_guard();
+            let Some(plugin) = slot.as_ref() else { continue };
             if let Some(reason) = plugin.take_failure_report() {
                 any_new = true;
-                guard.insert(plugin.id().to_string());
-                messages.push(format!("插件 {} 运行失败，已停止调用：{}", plugin.id(), reason));
+                guard.insert(entry.id.clone());
+                messages.push(format!("插件 {} 运行失败，已停止调用：{}", entry.id, reason));
             }
         }
         drop(guard);
@@ -175,22 +246,13 @@ impl PluginManager {
         self.load_errors.lock().unwrap_or_else(|e| e.into_inner()).extend(messages.clone());
         let _ = self.app.emit("plugin-load-error", &messages);
         // 失败插件的键盘/剪贴板回调从分发表摘除，后台不再响应输入。
-        crate::monitor::input::refresh_keyboard(self.collect_keyboard_hooks());
-        crate::monitor::input::refresh_clipboard(self.collect_clipboard_hooks());
-    }
-
-    /// 根据用户的开关配置重算所有插件的 mask 并写入缓存。
-    /// 启动时和前端 set_metric_enabled 后调用。
-    pub fn update_masks(&self, metric_enabled: &IndexMap<String, bool>) {
-        for plugin in &self.plugins {
-            plugin.set_mask(build_mask(plugin.as_ref(), metric_enabled));
-        }
+        self.refresh_input_dispatch();
     }
 
     /// 根据 metrics IndexMap 的 key 顺序重建渲染顺序索引并写入缓存。
     /// 启动时和前端 set_metric_enabled 后调用——顺序直接来自 IndexMap，不再需要单独的 metric_order。
     pub fn update_order(&self, metrics: &IndexMap<String, bool>) {
-        let mut idx = self.order_index.lock().unwrap();
+        let mut idx = self.order_index.lock().unwrap_or_else(|e| e.into_inner());
         idx.clear();
         for (i, (key, _)) in metrics.iter().enumerate() {
             idx.insert(key.clone(), i);
@@ -201,36 +263,73 @@ impl PluginManager {
     /// 转为 Align 枚举缓存，fetch 时短锁读取传给 fetch_cells。
     /// 由启动时 init_taskbar_monitor 和前端 set_plugin_alignment 命令调用。
     pub fn update_alignments(&self, configs: &PluginConfigs) {
-        let mut guard = self.alignments.lock().unwrap();
+        let mut guard = self.alignments.lock().unwrap_or_else(|e| e.into_inner());
         guard.clear();
-        for plugin in &self.plugins {
-            let pid = plugin.id();
-            guard.insert(pid.to_string(), configs.alignment_of(pid));
+        for entry in &self.entries {
+            guard.insert(entry.id.clone(), configs.alignment_of(&entry.id));
         }
     }
 
     /// 是否存在声明 INPUT_KEYBOARD 的插件（决定是否安装物理键盘钩子）。
-    /// 只看声明、不看开关——插件被关闭时钩子空转即可，重新启用无需重装。
+    /// 只看声明、不看开关——插件被关闭/卸载时钩子空转即可，重新启用无需重装。
     pub fn declares_keyboard(&self) -> bool {
-        self.plugins.iter().any(|p| p.input_mask() & INPUT_KEYBOARD != 0)
+        self.entries.iter().any(|e| e.input_mask() & INPUT_KEYBOARD != 0)
     }
 
     /// 是否存在声明 INPUT_CLIPBOARD 的插件（决定是否注册剪贴板格式监听）。
     pub fn declares_clipboard(&self) -> bool {
-        self.plugins.iter().any(|p| p.input_mask() & INPUT_CLIPBOARD != 0)
+        self.entries.iter().any(|e| e.input_mask() & INPUT_CLIPBOARD != 0)
     }
 
-    /// 收集所有"已启用"(mask != 0) 且声明了 INPUT_KEYBOARD 的 v3 插件的键盘钩子函数指针。
-    /// 返回的指针供宿主 WH_KEYBOARD_LL 回调直接调用（跳过 vtable）。
-    /// 生命周期与 PluginManager 一致——DLL 在 PluginManager drop 前不会卸载。
-    /// 插件被关闭时其 hook 指针为 None，自动从分发表移除 → 后台不再响应。
-    pub fn collect_keyboard_hooks(&self) -> Vec<monitor_plugin_abi::v3::PluginKeyboardHookFn> {
-        self.plugins.iter().filter_map(|p| p.keyboard_hook_fn_ptr()).collect()
+    /// 收集所有"已启用"(掩码 != 0) 且当前已加载的键盘钩子。
+    ///
+    /// 返回 (plugin_id, 函数指针) 供宿主 WH_KEYBOARD_LL 回调直接调用；
+    /// 分发表带 plugin_id 是为了在调用前经 LIVE 调用门校验指针仍有效，
+    /// 避免插件卸载后调用悬空指针。
+    pub fn collect_keyboard_hooks(&self) -> Vec<(String, monitor_plugin_abi::v3::PluginKeyboardHookFn)> {
+        self.entries
+            .iter()
+            .filter(|e| e.desired_mask() != 0 && !is_plugin_failed(&e.id))
+            .filter_map(|e| hotplug::keyboard_hook_of(&e.id).map(|f| (e.id.clone(), f)))
+            .collect()
     }
 
-    /// 收集所有"已启用"(mask != 0) 且声明了 INPUT_CLIPBOARD 的 v3 插件的剪贴板回调函数指针。
-    pub fn collect_clipboard_hooks(&self) -> Vec<monitor_plugin_abi::v3::PluginClipboardEventFn> {
-        self.plugins.iter().filter_map(|p| p.clipboard_event_fn_ptr()).collect()
+    /// 收集所有"已启用"(掩码 != 0) 且当前已加载的剪贴板回调。
+    pub fn collect_clipboard_hooks(&self) -> Vec<(String, monitor_plugin_abi::v3::PluginClipboardEventFn)> {
+        self.entries
+            .iter()
+            .filter(|e| e.desired_mask() != 0 && !is_plugin_failed(&e.id))
+            .filter_map(|e| hotplug::clipboard_event_of(&e.id).map(|f| (e.id.clone(), f)))
+            .collect()
+    }
+
+    /// 同步刷新宿主的键盘 / 剪贴板分发表。
+    /// 掩码变化、加载完成、卸载开始、失败隔离后都会调用。
+    pub fn refresh_input_dispatch(&self) {
+        crate::monitor::input::refresh_keyboard(self.collect_keyboard_hooks());
+        crate::monitor::input::refresh_clipboard(self.collect_clipboard_hooks());
+    }
+
+    /// 把配置推给指定插件。插件未加载时返回 false（配置已落盘，加载后会补推）。
+    pub fn push_config(&self, plugin_id: &str, key: &str, value: &str) -> bool {
+        let Some(entry) = self.entries.iter().find(|e| e.id == plugin_id) else { return false };
+        let guard = entry.handle_guard();
+        match guard.as_ref() {
+            Some(plugin) => plugin.push_config(key, value),
+            None => false,
+        }
+    }
+
+    /// 把已保存的全部插件配置推给当前已加载的插件（启动阶段与重新加载共用同一逻辑）。
+    pub fn push_all_configs(&self, configs: &PluginConfigs) {
+        for entry in &self.entries {
+            let guard = entry.handle_guard();
+            let Some(plugin) = guard.as_ref() else { continue };
+            let Some(kv) = configs.plugins.get(&entry.id) else { continue };
+            for (key, value) in kv.iter().filter(|(k, _)| k.as_str() != PluginConfigs::ALIGNMENT_KEY) {
+                plugin.push_config(key, value);
+            }
+        }
     }
 }
 
@@ -277,15 +376,17 @@ pub fn merge_metric_default(
 }
 
 /// 根据用户的开关配置构建位掩码。
-/// bit i 对应 plugin.metrics_info()[i]，1=启用，0=禁用。
+/// bit i 对应 info.metrics[i]，1=启用，0=禁用。
 /// 顺序以插件 METRIC_SETTINGS 传过来时的顺序为准。
-fn build_mask(plugin: &dyn PluginHandle, metric_enabled: &IndexMap<String, bool>) -> u32 {
+///
+/// 用快照而不是插件实例：卸载后仍然能算出掩码，从而正确判定"重新开启 → 加载"。
+fn build_mask(info: &SafePluginInfo, metric_enabled: &IndexMap<String, bool>) -> u32 {
     let mut mask: u32 = 0;
-    for (i, m) in plugin.metrics_info().iter().enumerate() {
+    for (i, m) in info.metrics.iter().enumerate() {
         if i >= u32::BITS as usize {
             break; // u32 最多 32 位，超出忽略
         }
-        let key = MetricEnabledState::to_metric_key(plugin.id(), m.id.as_str());
+        let key = MetricEnabledState::to_metric_key(&info.id, m.id.as_str());
         let enabled = metric_enabled.get(&key).unwrap_or(&false);
         if *enabled {
             mask |= 1 << i;
@@ -297,6 +398,25 @@ fn build_mask(plugin: &dyn PluginHandle, metric_enabled: &IndexMap<String, bool>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use plugin_handle::{SafeMetricInfo, SafeConfigItem};
+
+    fn sample_info(id: &str, metrics: &[&str]) -> SafePluginInfo {
+        SafePluginInfo {
+            id: id.to_string(),
+            name: id.to_string(),
+            version: "1.0.0".to_string(),
+            author: String::new(),
+            description: String::new(),
+            abi_version: 3,
+            metrics: metrics
+                .iter()
+                .map(|m| SafeMetricInfo { id: m.to_string(), name: m.to_string(), description: String::new(), enabled: true })
+                .collect(),
+            config_items: Vec::<SafeConfigItem>::new(),
+            input_mask: 0,
+            display_mode: 0,
+        }
+    }
 
     #[test]
     fn default_disabled_plugins_are_off_without_record() {
@@ -329,5 +449,31 @@ mod tests {
         metrics.insert("weather$weather".to_string(), false);
         assert!(!merge_metric_default(&mut metrics, "weather", "weather", true));
         assert_eq!(metrics.get("weather$weather"), Some(&false));
+    }
+
+    #[test]
+    fn mask_is_zero_when_all_metrics_off() {
+        let info = sample_info("gpu", &["gpu0", "gpu1"]);
+        let mut metrics = IndexMap::new();
+        metrics.insert("gpu$gpu0".to_string(), false);
+        metrics.insert("gpu$gpu1".to_string(), false);
+        assert_eq!(build_mask(&info, &metrics), 0);
+    }
+
+    #[test]
+    fn mask_sets_bit_per_enabled_metric() {
+        let info = sample_info("gpu", &["gpu0", "gpu1", "gpu2"]);
+        let mut metrics = IndexMap::new();
+        metrics.insert("gpu$gpu0".to_string(), true);
+        metrics.insert("gpu$gpu1".to_string(), false);
+        metrics.insert("gpu$gpu2".to_string(), true);
+        // bit0 + bit2
+        assert_eq!(build_mask(&info, &metrics), 0b101);
+    }
+
+    #[test]
+    fn missing_metric_key_counts_as_off() {
+        let info = sample_info("nvml", &["nvml0"]);
+        assert_eq!(build_mask(&info, &IndexMap::new()), 0);
     }
 }

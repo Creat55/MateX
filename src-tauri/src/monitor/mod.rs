@@ -215,7 +215,11 @@ unsafe fn show_context_menu(hwnd: HWND, state: &mut AppState) {
             state.monitor_visible = false;
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
-        MENU_QUIT => state.app.exit(0),
+        MENU_QUIT => {
+            // 退出前统一卸载插件（有超时上限，不会拖慢退出）。
+            plugin_manager::shutdown_before_exit(&state.app);
+            state.app.exit(0);
+        }
         _ => {}
     }
 }
@@ -453,9 +457,9 @@ pub fn init_taskbar_monitor(app: &AppHandle, pm: Arc<plugin_manager::PluginManag
     {
         let metric_state = app.state::<Mutex<MetricEnabledState>>();
         let mut metric_state = metric_state.lock().unwrap();
-        for plugin in pm.all_plugins() {
-            let plugin_id = &plugin.info().id;
-            for metric in plugin.metrics_info() {
+        for info in pm.plugin_infos() {
+            let plugin_id = &info.id;
+            for metric in &info.metrics {
                 // 无配置记录时按宿主默认开关初始化（默认关闭名单见
                 // DEFAULT_DISABLED_PLUGIN_IDS）；已有记录原样保留，
                 // 用户显式开启 / 关闭的选择不会被默认值改写。
@@ -472,11 +476,13 @@ pub fn init_taskbar_monitor(app: &AppHandle, pm: Arc<plugin_manager::PluginManag
     }
 
     // 3. 根据当前 metric_state 初始化每个插件的 mask 缓存 + 渲染顺序索引
-    //    采集线程直接读 mask / order_index，不再每秒查 HashMap
+    //    采集线程直接读 mask / order_index，不再每秒查 HashMap。
+    //    这一步同时执行热插拔的首次判定：指标全关的插件会在后台卸载 DLL，
+    //    但快照保留，设置界面照常列出；重新开启时由同一状态机自动加载。
     {
         let metric_state = app.state::<Mutex<MetricEnabledState>>();
         let guard = metric_state.lock().unwrap();
-        pm.update_masks(&guard.metrics);
+        pm.apply_metric_state(&guard.metrics);
         pm.update_order(&guard.metrics);
     }
 
@@ -524,16 +530,18 @@ pub fn init_taskbar_monitor(app: &AppHandle, pm: Arc<plugin_manager::PluginManag
             let metric_state = app.state::<Mutex<MetricEnabledState>>();
             let guard = metric_state.lock().unwrap();
             let mut cells: Vec<Tile> = Vec::new();
-            for plugin in pm.all_plugins() {
-                if plugin.info().abi_version >= 3 {
+            // 用快照构造：即便插件已在第 3 步被热卸载，初始布局仍按用户开启的指标占位。
+            for info in pm.plugin_infos() {
+                if info.abi_version >= 3 {
                     continue;
                 }
-                let pid = plugin.info().id.as_str();
-                for m in plugin.metrics_info() {
+                let pid = info.id.as_str();
+                let grid = pm.plugin_grid(pid).unwrap_or(monitor_plugin_abi::v2::GridRequest::CELL_2X2);
+                for m in &info.metrics {
                     let key = MetricEnabledState::to_metric_key(pid, m.id.as_str());
                     if guard.metrics.get(&key).copied().unwrap_or(false) {
-                        if plugin.info().abi_version >= 2 {
-                            cells.push(Tile::v2(Vec::new(), plugin.grid(), Align::default(), 0));
+                        if info.abi_version >= 2 {
+                            cells.push(Tile::v2(Vec::new(), grid, Align::default(), 0));
                         } else {
                             cells.push(Tile::v1("", 0.0, 0, "", 0));
                         }

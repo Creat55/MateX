@@ -103,20 +103,25 @@ impl TilePainter for V3Painter {
         // host_api 函数从 thread-local 取真正的 target，此参数只用于非空校验）
         let target_handle = ctx.target.as_raw() as *const HostTarget;
 
-        // 设置 thread-local 渲染上下文（_guard drop 时自动清理）
-        let _guard = super::super::host_api::set_context(ctx.target.clone(), ctx.dwrite.clone());
+        // 经 LIVE 调用门执行：插件可能已被热卸载（tile 还是上一轮布局的缓存），
+        // 门内校验"该插件仍以同一函数指针登记"，并在整个绘制期间持有读锁，
+        // 阻止卸载方在 render_fn 执行中 FreeLibrary。
+        crate::monitor::plugin_manager::paint_v3_if_live(plugin_id, *render_fn, || {
+            // 设置 thread-local 渲染上下文（_guard drop 时自动清理）
+            let _guard = super::super::host_api::set_context(ctx.target.clone(), ctx.dwrite.clone());
 
-        // PushAxisAlignedClip 裁剪：插件画的内容不会越出 tile 外框
-        unsafe { ctx.target.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_ALIASED); }
+            // PushAxisAlignedClip 裁剪：插件画的内容不会越出 tile 外框
+            unsafe { ctx.target.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_ALIASED); }
 
-        // 直接调用，不做 catch_unwind：Rust ≥1.81 起 panic 不允许跨越 `extern "C"` 边界，
-        // 插件内部 panic 会在边界处直接 abort 整个进程，宿主侧的 catch_unwind 无法拦截。
-        // 真正的 panic 兜底必须由插件在自己的最外层 `extern "C"` 函数内完成；
-        // 宿主侧只负责失败隔离：观测到失败后停止调用该插件（见 PluginHandle::is_failed
-        // 与上面的 is_plugin_failed 检查），并把它从 tile 布局中移除。
-        unsafe { (render_fn)(target_handle, rect_arr.as_ptr(), ctx.dpi_scale); }
+            // 直接调用，不做 catch_unwind：Rust ≥1.81 起 panic 不允许跨越 `extern "C"` 边界，
+            // 插件内部 panic 会在边界处直接 abort 整个进程，宿主侧的 catch_unwind 无法拦截。
+            // 真正的 panic 兜底必须由插件在自己的最外层 `extern "C"` 函数内完成；
+            // 宿主侧只负责失败隔离：观测到失败后停止调用该插件（见 PluginHandle::is_failed
+            // 与上面的 is_plugin_failed 检查），并把它从 tile 布局中移除。
+            unsafe { (render_fn)(target_handle, rect_arr.as_ptr(), ctx.dpi_scale); }
 
-        unsafe { ctx.target.PopAxisAlignedClip(); }
+            unsafe { ctx.target.PopAxisAlignedClip(); }
+        });
     }
 }
 

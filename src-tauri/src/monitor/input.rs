@@ -53,11 +53,12 @@ const CF_HDROP: u32 = 15;
 //  只要仍存在声明对应输入的插件就保持安装；分发表为空时钩子空转无副作用。
 // =====================================================================
 
-/// 键盘分发表：mask != 0 的插件的键盘钩子函数指针（可刷新）
-static KEYBOARD_HOOKS: Mutex<Vec<PluginKeyboardHookFn>> = Mutex::new(Vec::new());
+/// 键盘分发表：mask != 0 的插件的键盘钩子函数指针（可刷新）。
+/// 一并记录 plugin_id：调用前经 LIVE 调用门校验指针仍有效（插件可能已被热卸载）。
+static KEYBOARD_HOOKS: Mutex<Vec<(String, PluginKeyboardHookFn)>> = Mutex::new(Vec::new());
 
 /// 剪贴板分发表：mask != 0 的插件的剪贴板回调函数指针（可刷新）
-static CLIPBOARD_HOOKS: Mutex<Vec<PluginClipboardEventFn>> = Mutex::new(Vec::new());
+static CLIPBOARD_HOOKS: Mutex<Vec<(String, PluginClipboardEventFn)>> = Mutex::new(Vec::new());
 
 /// 键盘钩子句柄（卸载用，0 = 未安装）
 static KEYBOARD_HHOOK: AtomicIsize = AtomicIsize::new(0);
@@ -118,14 +119,14 @@ pub unsafe fn install(hwnd: HWND, declare_keyboard: bool, declare_clipboard: boo
 }
 
 /// 刷新键盘分发表（前端开关变化后调用）。mask!=0 的插件由调用方经 collect 过滤。
-pub fn refresh_keyboard(hooks: Vec<PluginKeyboardHookFn>) {
-    let mut guard = KEYBOARD_HOOKS.lock().unwrap();
+pub fn refresh_keyboard(hooks: Vec<(String, PluginKeyboardHookFn)>) {
+    let mut guard = KEYBOARD_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
     *guard = hooks;
 }
 
 /// 刷新剪贴板分发表（前端开关变化后调用）。
-pub fn refresh_clipboard(hooks: Vec<PluginClipboardEventFn>) {
-    let mut guard = CLIPBOARD_HOOKS.lock().unwrap();
+pub fn refresh_clipboard(hooks: Vec<(String, PluginClipboardEventFn)>) {
+    let mut guard = CLIPBOARD_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
     *guard = hooks;
 }
 
@@ -177,9 +178,11 @@ unsafe extern "system" fn low_level_keyboard_proc(code: i32, wparam: WPARAM, lpa
         repeat,
     };
 
-    let hooks = KEYBOARD_HOOKS.lock().unwrap().clone();
-    for hook in &hooks {
-        if unsafe { hook(&event as *const KeyEvent) } {
+    let hooks = KEYBOARD_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for (plugin_id, hook) in &hooks {
+        // LIVE 调用门：插件若已热卸载，这里直接跳过，绝不调用悬空函数指针。
+        let dispatched = crate::monitor::plugin_manager::keyboard_if_live(plugin_id, *hook, || unsafe { hook(&event as *const KeyEvent) });
+        if dispatched == Some(true) {
             // 插件要求拦截：返回非零，不调 CallNextHookEx
             return LRESULT(1);
         }
@@ -216,14 +219,15 @@ fn current_modifiers() -> u32 {
 /// 优先级：CF_HDROP（文件）> CF_BITMAP（图片）> CF_UNICODETEXT/CF_TEXT（文本）。
 /// 只传递第一个匹配的格式，插件自行决定是否取数据。
 pub fn dispatch_clipboard_event() {
-    let hooks = CLIPBOARD_HOOKS.lock().unwrap().clone();
+    let hooks = CLIPBOARD_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if hooks.is_empty() {
         return;
     }
     let format = detect_clipboard_format();
     let event = ClipboardEvent { format };
-    for hook in &hooks {
-        unsafe { hook(&event as *const ClipboardEvent) };
+    for (plugin_id, hook) in &hooks {
+        // 同键盘：调用前经 LIVE 调用门校验，插件已卸载则跳过。
+        crate::monitor::plugin_manager::clipboard_if_live(plugin_id, *hook, || unsafe { hook(&event as *const ClipboardEvent) });
     }
 }
 
