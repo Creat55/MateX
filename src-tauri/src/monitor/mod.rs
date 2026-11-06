@@ -456,12 +456,12 @@ pub fn init_taskbar_monitor(app: &AppHandle, pm: Arc<plugin_manager::PluginManag
         for plugin in pm.all_plugins() {
             let plugin_id = &plugin.info().id;
             for metric in plugin.metrics_info() {
-                let metric_id = &metric.id;
-                let key = MetricEnabledState::to_metric_key(plugin_id, metric_id);
-                metric_state.metrics.entry(key).or_insert_with(|| {
+                // 无配置记录时按宿主默认开关初始化（默认关闭名单见
+                // DEFAULT_DISABLED_PLUGIN_IDS）；已有记录原样保留，
+                // 用户显式开启 / 关闭的选择不会被默认值改写。
+                if plugin_manager::merge_metric_default(&mut metric_state.metrics, plugin_id, &metric.id, metric.enabled) {
                     modified = true;
-                    metric.enabled
-                });
+                }
             }
         }
     }

@@ -234,6 +234,48 @@ impl PluginManager {
     }
 }
 
+// =====================================================================
+//  默认开关（首次启动 / 无配置记录时的初始状态）
+//  ---------------------------------------------------------------------
+//  唯一事实源：settings.json 里的 metric 开关表（MetricEnabledState）。
+//  下面的函数只在"配置里没有该 key"时被调用，用于生成缺省值；
+//  用户显式开启或关闭过的项永远以配置为准。
+// =====================================================================
+
+/// 默认关闭的插件 id 列表（新装 / 无配置记录时以关闭状态启动）。
+///
+/// 只影响缺省值，不会覆盖已有配置记录——老用户升级后此前开启过的插件保持开启。
+/// 这里的 id 是插件 `plugin_get_info` 返回的 id，而不是仓库/子模块目录名：
+/// `smzdm_plugin` → `smzdm`，`email_monitor_plugin` → `email_monitor`，
+/// `mic_camera_monitor` → `mic_camera_monitor`。
+pub const DEFAULT_DISABLED_PLUGIN_IDS: &[&str] = &["smzdm", "email_monitor", "mic_camera_monitor"];
+
+/// 计算某个 metric 在"无配置记录"时的默认开关。
+///
+/// `declared_enabled` 是插件自报的默认值；v2/v3 插件的伪 metric 由宿主构造，
+/// 该值恒为 true，因此宿主默认关闭名单在这里拥有更高优先级。
+pub fn default_enabled(plugin_id: &str, declared_enabled: bool) -> bool {
+    declared_enabled && !DEFAULT_DISABLED_PLUGIN_IDS.contains(&plugin_id)
+}
+
+/// 把插件声明的 metric 合并进持久化的开关表。
+///
+/// 只补充"配置里没有记录"的 key，返回是否新增；已有记录（显式开启 / 显式关闭）
+/// 一律原样保留，这是升级安全的底线。
+pub fn merge_metric_default(
+    metrics: &mut IndexMap<String, bool>,
+    plugin_id: &str,
+    metric_id: &str,
+    declared_enabled: bool,
+) -> bool {
+    let key = MetricEnabledState::to_metric_key(plugin_id, metric_id);
+    if metrics.contains_key(&key) {
+        return false;
+    }
+    metrics.insert(key, default_enabled(plugin_id, declared_enabled));
+    true
+}
+
 /// 根据用户的开关配置构建位掩码。
 /// bit i 对应 plugin.metrics_info()[i]，1=启用，0=禁用。
 /// 顺序以插件 METRIC_SETTINGS 传过来时的顺序为准。
@@ -250,4 +292,42 @@ fn build_mask(plugin: &dyn PluginHandle, metric_enabled: &IndexMap<String, bool>
         }
     }
     mask
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_disabled_plugins_are_off_without_record() {
+        let mut metrics = IndexMap::new();
+        // 三个插件：无配置记录 → 默认关闭
+        for id in DEFAULT_DISABLED_PLUGIN_IDS {
+            assert!(merge_metric_default(&mut metrics, id, id, true));
+            assert_eq!(metrics.get(&format!("{id}${id}")), Some(&false));
+        }
+        // 其余插件：保持插件自报的默认值
+        assert!(merge_metric_default(&mut metrics, "sysinfo", "sysinfo", true));
+        assert_eq!(metrics.get("sysinfo$sysinfo"), Some(&true));
+    }
+
+    #[test]
+    fn explicit_user_choice_is_preserved() {
+        let mut metrics = IndexMap::new();
+
+        // 用户已显式开启：默认关闭名单不得覆盖
+        metrics.insert("smzdm$smzdm".to_string(), true);
+        assert!(!merge_metric_default(&mut metrics, "smzdm", "smzdm", true));
+        assert_eq!(metrics.get("smzdm$smzdm"), Some(&true));
+
+        // 用户已显式关闭：保持关闭
+        metrics.insert("email_monitor$email_monitor".to_string(), false);
+        assert!(!merge_metric_default(&mut metrics, "email_monitor", "email_monitor", true));
+        assert_eq!(metrics.get("email_monitor$email_monitor"), Some(&false));
+
+        // 与默认关闭无关的插件：显式开启同样保留
+        metrics.insert("weather$weather".to_string(), false);
+        assert!(!merge_metric_default(&mut metrics, "weather", "weather", true));
+        assert_eq!(metrics.get("weather$weather"), Some(&false));
+    }
 }
