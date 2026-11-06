@@ -5,6 +5,12 @@ description = "Mate-∞"
 authors = ["Creat.wu"]
 edition = "2021"
 
+[features]
+# 生产构建开关：启用后前端资源会被内嵌进可执行文件，窗口不再导航到 devUrl。
+# `pnpm tauri build`（Tauri CLI）会自动启用；手工构建发布版必须显式加
+# `--features custom-protocol`，否则 tauri 会判定为 dev 模式并加载 http://localhost:1420。
+custom-protocol = ["tauri/custom-protocol"]
+
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [lib]
