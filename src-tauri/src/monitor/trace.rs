@@ -232,8 +232,10 @@ pub fn below_taskbar(hwnd: HWND, taskbar: HWND) -> bool {
     unsafe {
         let mut cur = GetWindow(hwnd, GW_HWNDPREV);
         let mut guard = 0;
-        // 6 层足够：正常情况下任务栏要么紧贴我们之下，要么根本不在链上。
-        while cur.0 != 0 && guard < 64 {
+        // 遍历到链顶为止。上限给大一些：开始菜单 / 输入法 / 缩略图宿主会在
+        // 任务栏之上叠若干辅助窗口（实测本机正常态链深 13、被压时任务栏在 6 层之后），
+        // 链深随第三方组件变化，64 层不够稳妥时会漏判「已被压住」。
+        while cur.0 != 0 && guard < 1024 {
             if cur == taskbar {
                 return true;
             }
