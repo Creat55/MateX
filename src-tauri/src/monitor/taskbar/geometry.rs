@@ -785,6 +785,9 @@ pub unsafe fn create_window_class(hinstance: HINSTANCE) -> u16 {
         style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
         lpfnWndProc: Some(monitor::window_proc),
         hInstance: hinstance,
+        // 必须显式注册光标：hCursor 为 NULL 时，系统不会在鼠标进入窗口时重置光标，
+        // 会沿用其它程序最后一次设置的光标（例如资源管理器启动程序时的"后台加载"转圈光标）。
+        hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
         lpszClassName: w!("TaskbarMonitorClass"),
         hbrBackground: HBRUSH::default(),
         ..Default::default()

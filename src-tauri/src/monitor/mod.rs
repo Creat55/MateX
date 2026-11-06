@@ -812,6 +812,17 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                 LRESULT(HTTRANSPARENT as isize)
             }
         }
+        // ---- 光标 ----
+        // 命中客户端区域时显式设置箭头光标；否则沿用调用方（任务栏）的光标。
+        // 窗口类虽已注册 IDC_ARROW，这里仍显式设置，避免分层窗口下光标残留。
+        WM_SETCURSOR => {
+            if (lparam.0 as u32 & 0xFFFF) == HTCLIENT as u32 {
+                let _ = SetCursor(LoadCursorW(None, IDC_ARROW).unwrap_or_default());
+                LRESULT(1)
+            } else {
+                LRESULT(0)
+            }
+        }
         // ---- 左键 ----
         // 普通区域只接收不动作（client 坐标复核一次）；仅箭头槽触发翻页。
         WM_LBUTTONUP => {
