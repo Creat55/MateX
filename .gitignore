@@ -18,6 +18,8 @@ dist-ssr/
 
 # Rust 构建产物
 /target/
+# A/B、探针等实验构建目录（如 target-verify/），避免被误提交
+/target-*/
 **/*.rs.bk
 *.pdb
 *.dSYM
