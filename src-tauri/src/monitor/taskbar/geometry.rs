@@ -730,10 +730,18 @@ impl GeometryManager {
             }
             Some((window_width as u32, h as u32))
         } else {
+            // ★ rect 没变但窗口实际处于隐藏状态：用户在监控条右键菜单选「隐藏监控条」
+            //   后从托盘「显示监控条」恢复时，几何缓存里的 rect 仍然有效，
+            //   need_update=false 会完全跳过 ShowWindow，窗口再也显示不出来
+            //   （实测：托盘消息后 visible=false、rect 不变）。只要几何与可用区
+            //   都有效（能走到这里），就应该补一次显示并重新置顶。
+            let was_hidden = !IsWindowVisible(hwnd).as_bool();
+            if was_hidden {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
             // rect 没变：兜底看门狗也重新确认置顶（限频防抖），确保没有「藏起来不再出来」的窗口期。
-            let need_z_fix = self
-                .last_z_fix
-                .map_or(true, |t| t.elapsed() >= Duration::from_millis(Z_FIX_MIN_INTERVAL_MS));
+            let need_z_fix = was_hidden
+                || self.last_z_fix.map_or(true, |t| t.elapsed() >= Duration::from_millis(Z_FIX_MIN_INTERVAL_MS));
             if need_z_fix {
                 let _ = SetWindowPos(
                     hwnd,
