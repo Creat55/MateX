@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use windows::core::w;
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Shell::*;
@@ -45,6 +46,12 @@ const ABE_RIGHT: u32 = 2;
 const ABE_BOTTOM: u32 = 3;
 
 const FALLBACK_TASKBAR_HEIGHT: i32 = 48;
+
+/// 全屏几何比对的边缘容差（物理像素）。
+///
+/// 只用于吸收 DPI 缩放下的取整误差；任务栏高度（数十像素）远大于它，
+/// 普通最大化窗口的底边不会被误判成「盖满整屏」。
+const FULLSCREEN_EDGE_TOLERANCE: i32 = 2;
 
 /// Z 序修复的最小间隔（毫秒）。
 ///
@@ -906,10 +913,12 @@ fn taskbar_monitor_rect(hwnd: HWND) -> Option<RECT> {
 ///   1. 排除桌面/任务栏类名与 explorer.exe 进程（Win+D 过渡窗口）。
 ///   2. 主判据 SHQueryUserNotificationState：QUNS_BUSY / QUNS_RUNNING_D3D_FULL_SCREEN /
 ///      QUNS_PRESENTATION_MODE 才算系统认为的「全屏/演示」状态。
-///   3. IsZoomed 排除普通最大化窗口：
-///      Win10/11 最大化窗口的 GetWindowRect 含 8px 不可见边框，在无任务栏的副屏
-///      或自动隐藏任务栏（rcWork == rcMonitor）时，旧几何判定会把它误判为全屏。
-///   4. 几何二次校验：前台与 monitor 在同一显示器，且前台 rect 盖满该屏 rcMonitor。
+///   3. 几何二次校验：前台与 monitor 在同一显示器，且前台**可见边界**
+///      （DWM 扩展边框）盖满该屏 rcMonitor。
+///
+/// 关于最大化窗口：不再用 IsZoomed 直接排除。无边框最大化全屏（浏览器 F11、
+/// 部分播放器）同样是 IsZoomed=true，但可见边界恰好等于 rcMonitor；普通最大化
+/// 窗口的可见边界只到 rcWork（不含任务栏）。两者靠几何即可区分。
 ///
 /// 多显示器场景：副屏全屏游戏不应导致主屏的 monitor 窗口被隐藏。
 pub fn is_fullscreen_active(monitor_hwnd: HWND) -> bool {
@@ -945,16 +954,27 @@ pub fn is_fullscreen_active(monitor_hwnd: HWND) -> bool {
             return false;
         }
 
-        // 4. 普通最大化窗口不是全屏：IsZoomed 为真直接排除。
-        //    这一步专门修正「无任务栏副屏/自动隐藏任务栏时，不可见边框让
-        //    GetWindowRect 覆盖 rcMonitor」的旧几何误判。
-        if IsZoomed(fg).as_bool() {
-            return false;
-        }
-
+        // 4. 取前台窗口的**可见边界**：优先 DWM 扩展边框，失败回退 GetWindowRect。
+        //
+        //    GetWindowRect 含 Win10/11 最大化窗口那圈 8px 不可见缩放边框，
+        //    在 rcWork == rcMonitor 的显示器（无任务栏副屏 / 自动隐藏任务栏）上
+        //    会让普通最大化窗口看起来盖满整屏；DWM 扩展边框只含可见部分，
+        //    既能让无边框最大化全屏（IsZoomed=true 且盖满整屏）被正确识别，
+        //    又不会把普通最大化窗口误判为全屏。
         let mut fg_rect = RECT::default();
-        if GetWindowRect(fg, &mut fg_rect).is_err() {
-            return false;
+        let dwm_rect_ok = DwmGetWindowAttribute(
+            fg,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut fg_rect as *mut RECT as *mut core::ffi::c_void,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_ok();
+        if !dwm_rect_ok {
+            // DWM 不可用（合成关闭等）时退回 GetWindowRect，此时保留旧的
+            // IsZoomed 排除，避免不可见边框在 rcWork == rcMonitor 的屏幕上误判。
+            if GetWindowRect(fg, &mut fg_rect).is_err() || IsZoomed(fg).as_bool() {
+                return false;
+            }
         }
 
         // 前台窗口所在显示器（display，避免与 monitor 模块名冲突）
@@ -973,19 +993,22 @@ pub fn is_fullscreen_active(monitor_hwnd: HWND) -> bool {
         info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
         let geometric_fullscreen = if GetMonitorInfoW(fg_display, &mut info).as_bool() {
             let display = info.rcMonitor;
-            fg_rect.left <= display.left
-                && fg_rect.top <= display.top
-                && fg_rect.right >= display.right
-                && fg_rect.bottom >= display.bottom
+            // 容差吸收 DPI 取整误差；任务栏高度远大于它，
+            // 普通最大化窗口的底边不会被误判成盖满整屏。
+            fg_rect.left <= display.left + FULLSCREEN_EDGE_TOLERANCE
+                && fg_rect.top <= display.top + FULLSCREEN_EDGE_TOLERANCE
+                && fg_rect.right >= display.right - FULLSCREEN_EDGE_TOLERANCE
+                && fg_rect.bottom >= display.bottom - FULLSCREEN_EDGE_TOLERANCE
         } else {
             false
         };
 
         if anchor_debug_enabled() {
             eprintln!(
-                "[fullscreen] shell={:?} zoomed={} geo={} fg=({},{})-({},{})",
+                "[fullscreen] shell={:?} zoomed={} dwm={} geo={} fg=({},{})-({},{})",
                 shell_state,
                 IsZoomed(fg).as_bool(),
+                dwm_rect_ok,
                 geometric_fullscreen,
                 fg_rect.left,
                 fg_rect.top,
