@@ -35,7 +35,7 @@ use std::time::Duration;
 use indexmap::IndexMap;
 use tauri::Manager;
 
-use monitor_plugin_abi::v3::{PluginClipboardEventFn, PluginKeyboardHookFn, PluginRenderFn};
+use monitor_plugin_abi::v3::{PluginClipboardEventFn, PluginKeyboardHookFn, PluginRenderFn, INPUT_KEYBOARD};
 use monitor_plugin_abi::v2::GridRequest;
 
 use crate::config::{MetricEnabledState, PluginConfigs};
@@ -496,6 +496,12 @@ impl PluginManager {
         failed_plugins().lock().unwrap_or_else(|e| e.into_inner()).remove(&pid);
 
         self.refresh_input_dispatch();
+        // 启动时该插件可能加载失败、运行期才成功：物理键盘钩子当初没装，
+        // 只刷新分发表不会生效，需请求 monitor 线程补装（已安装则幂等）。
+        // 卸载侧不拆除钩子，保持常驻空转，避免反复装卸引发副作用。
+        if entry.input_mask() & INPUT_KEYBOARD != 0 {
+            crate::monitor::input::request_keyboard_hook();
+        }
         crate::monitor::taskbar::engine::scheduler::invalidate_layout();
         if trace::enabled() {
             trace::log_change("plugin", &format!("loaded:{}", pid), &format!("reason={reason} mask={mask} gen={generation}"));

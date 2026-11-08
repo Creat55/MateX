@@ -7,6 +7,8 @@
 //    - 至少一个 v3 插件声明 INPUT_KEYBOARD 时，安装低级键盘钩子
 //    - 至少一个 v3 插件声明 INPUT_CLIPBOARD 时，注册剪贴板格式监听器
 //  两者独立，按需启用。无 v3 输入插件时此模块零开销。
+//  插件运行期才加载成功（启动时加载失败）时，经 WM_ENSURE_KEYBOARD_HOOK 补装钩子；
+//  最后一个声明键盘的插件卸载后不拆除——钩子常驻空转，避免反复装卸引发副作用。
 //
 //  线程模型：
 //    - 键盘钩子回调由系统在安装它的线程（monitor 线程）消息循环中派发，
@@ -27,7 +29,8 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN,
+    CallNextHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, WH_KEYBOARD_LL,
+    WM_KEYDOWN, WM_SYSKEYDOWN,
 };
 
 use monitor_plugin_abi::v3::{
@@ -85,28 +88,12 @@ static LAST_DOWN: AtomicBool = AtomicBool::new(false);
 /// 调用方需保证：hwnd 有效；调用线程拥有消息循环（monitor 线程）；
 /// 传入的信号与插件加载状态在 uninstall 调用前保持有效（DLL 不卸载）。
 pub unsafe fn install(hwnd: HWND, declare_keyboard: bool, declare_clipboard: bool) -> (bool, bool, Vec<AppError>) {
-    let mut errors = Vec::new();
-
-    let kb_ok = if !declare_keyboard {
-        false
-    } else if KEYBOARD_HHOOK.load(Ordering::Relaxed) != 0 {
-        true // 已安装，幂等
+    // 物理钩子按「是否存在声明对应输入的插件」安装；运行期首次加载出这类插件时
+    // 由 [`ensure_keyboard_hook`] 补装，最后一个卸载时不拆除（常驻空转）。
+    let (kb_ok, errors) = if declare_keyboard {
+        unsafe { install_keyboard() }
     } else {
-        match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), None, 0) } {
-            Ok(hhook) => {
-                KEYBOARD_HHOOK.store(hhook.0 as isize, Ordering::Relaxed);
-                true
-            }
-            Err(e) => {
-                // 失败常见原因：进程权限/完整性级别不足（UIPI 限制全局钩子）、会话隔离。
-                // 明确记录 GetLastError，并把错误交给上层进入插件加载错误队列，
-                // 否则用户只会看到"快捷键无反应"却没有任何解释。
-                let code = unsafe { GetLastError() };
-                eprintln!("[v3] 全局键盘钩子安装失败：GetLastError={}，{e}", code.0);
-                errors.push(AppError::PluginError(crate::t!("error.keyboard_hook_install", code.0, format!("{e}"))));
-                false
-            }
-        }
+        (false, Vec::new())
     };
 
     let cb_ok = if !declare_clipboard {
@@ -116,6 +103,51 @@ pub unsafe fn install(hwnd: HWND, declare_keyboard: bool, declare_clipboard: boo
     };
 
     (kb_ok, cb_ok, errors)
+}
+
+/// 安装全局键盘钩子（幂等）。返回 (是否可用, 安装错误)。
+///
+/// # Safety
+/// 必须在拥有消息循环的线程（monitor 线程）调用，钩子回调投递到安装线程队列。
+unsafe fn install_keyboard() -> (bool, Vec<AppError>) {
+    if KEYBOARD_HHOOK.load(Ordering::Relaxed) != 0 {
+        return (true, Vec::new()); // 已安装，幂等
+    }
+    match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), None, 0) } {
+        Ok(hhook) => {
+            KEYBOARD_HHOOK.store(hhook.0 as isize, Ordering::Relaxed);
+            (true, Vec::new())
+        }
+        Err(e) => {
+            // 失败常见原因：进程权限/完整性级别不足（UIPI 限制全局钩子）、会话隔离。
+            // 明确记录 GetLastError，并把错误交给上层进入插件加载错误队列，
+            // 否则用户只会看到"快捷键无反应"却没有任何解释。
+            let code = unsafe { GetLastError() };
+            eprintln!("[v3] 全局键盘钩子安装失败：GetLastError={}，{e}", code.0);
+            (false, vec![AppError::PluginError(crate::t!("error.keyboard_hook_install", code.0, format!("{e}")))])
+        }
+    }
+}
+
+/// 运行期补装键盘钩子：插件启动时加载失败、之后才加载成功时调用。
+///
+/// 已安装则幂等返回 true。只补装、不拆除——钩子随监控窗口常驻，最后一个声明键盘的
+/// 插件卸载后分发表为空、钩子空转，避免反复装/卸引发按键丢失等副作用。
+///
+/// # Safety
+/// 必须在 monitor 线程调用。
+pub unsafe fn ensure_keyboard_hook() -> (bool, Vec<AppError>) {
+    unsafe { install_keyboard() }
+}
+
+/// 从任意线程请求补装键盘钩子（投递消息到 monitor 线程执行真正的安装）。
+pub fn request_keyboard_hook() {
+    let hwnd = HWND(crate::monitor::MONITOR_HWND.load(Ordering::Relaxed));
+    if hwnd.0 != 0 {
+        unsafe {
+            let _ = PostMessageW(hwnd, crate::monitor::wm::WM_ENSURE_KEYBOARD_HOOK, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 /// 刷新键盘分发表（前端开关变化后调用）。mask!=0 的插件由调用方经 collect 过滤。

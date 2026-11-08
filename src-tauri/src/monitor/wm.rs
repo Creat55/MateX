@@ -14,3 +14,5 @@ pub const WM_TASKBAR_LOCATION_CHANGED: u32 = WM_USER + 7;
 pub const WM_HOST_COMMAND_WAKE: u32 = WM_USER + 8;
 // 托盘「显示监控条」：恢复被右键菜单隐藏的监控条（会话级状态）。
 pub const WM_SHOW_MONITOR: u32 = WM_USER + 9;
+// 插件运行期才加载成功：按需补装全局键盘钩子（钩子只增不减，见 input::ensure_keyboard_hook）。
+pub const WM_ENSURE_KEYBOARD_HOOK: u32 = WM_USER + 10;

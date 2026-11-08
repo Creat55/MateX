@@ -882,6 +882,23 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             reposition_and_render(state, hwnd, &cells, RenderReason::LayoutChanged);
             LRESULT(0)
         }
+        // ---- 插件运行期加载成功后的键盘钩子补装 ----
+        // 启动时的安装只看「当时是否已有声明键盘的插件」；若该插件首次加载失败、
+        // 之后才成功，热插拔只刷新分发表，钩子会一直是未安装状态，热键永久失效。
+        // 这里在 monitor 线程补装（钩子回调投递到安装线程的队列），已安装则幂等返回；
+        // 最后一个声明键盘的插件卸载时不拆除，保持常驻空转。
+        WM_ENSURE_KEYBOARD_HOOK => {
+            let state = get_state(hwnd);
+            trace::set_trigger("msg:ensure-keyboard-hook");
+            let (ok, errors) = unsafe { input::ensure_keyboard_hook() };
+            if ok {
+                eprintln!("[v3] 全局键盘钩子已补装（插件运行期加载）");
+            }
+            for error in errors {
+                state.plugins.report_error(&state.app, error);
+            }
+            LRESULT(0)
+        }
         // ---- 前台窗口变化钩子发来的通知 ----
         // 做两件事：快速全屏检测（含隐藏/恢复）→ 非全屏时即时重置顶。
         //
