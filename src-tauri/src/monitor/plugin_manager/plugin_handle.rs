@@ -186,6 +186,16 @@ pub trait PluginHandle: Send + Sync {
 
     /// 取走待上报的失败原因（取走即清空）。
     fn take_failure_report(&self) -> Option<String>;
+
+    // ---- 同步卸载（热插拔用）----
+
+    /// 在本线程执行 `plugin_shutdown` 并释放 DLL 句柄，返回时 DLL 已 FreeLibrary。
+    ///
+    /// 只允许卸载工作线程调用（它本身就是后台线程）。热插拔必须走这条同步路径：
+    /// 若沿用 Drop 的异步投递，重新加载的 `Library::new` 可能抢在旧句柄
+    /// `FreeLibrary` 之前，同一 DLL 的引用计数被 +1、静态量共享，
+    /// 新实例看似加载成功、随后又被旧的清理线程关掉。
+    fn shutdown_blocking(&mut self);
 }
 
 // =====================================================================
@@ -215,11 +225,7 @@ fn spawn_shutdown(library: Library, shutdown: Option<PluginShutdownFn>) {
     let spawn_result = std::thread::Builder::new().name("plugin-shutdown".to_string()).spawn(move || {
         let taken = owned.lock().ok().and_then(|mut slot| slot.take());
         if let Some((library, shutdown)) = taken {
-            if let Some(shutdown) = shutdown {
-                unsafe { shutdown() };
-            }
-            // shutdown 已完成，插件自己的线程都已结束，此时才可以卸载 DLL。
-            drop(library);
+            shutdown_now(library, shutdown);
         }
         shutdown_finished();
     });
@@ -229,6 +235,18 @@ fn spawn_shutdown(library: Library, shutdown: Option<PluginShutdownFn>) {
         std::mem::forget(payload);
         shutdown_finished();
     }
+}
+
+/// 同步执行 `plugin_shutdown` 并释放 DLL 句柄，返回时 DLL 已 FreeLibrary。
+///
+/// 热插拔的卸载工作线程必须走这条同步路径：只有确认旧句柄已释放，
+/// 同一 DLL 的重新加载才不会与本次卸载交错。
+fn shutdown_now(library: Library, shutdown: Option<PluginShutdownFn>) {
+    if let Some(shutdown) = shutdown {
+        unsafe { shutdown() };
+    }
+    // shutdown 已完成，插件自己的线程都已结束，此时才可以卸载 DLL。
+    drop(library);
 }
 
 // =====================================================================
@@ -371,6 +389,12 @@ impl PluginHandle for PluginHandleV1 {
     fn take_failure_report(&self) -> Option<String> {
         self.fault.take_report()
     }
+
+    fn shutdown_blocking(&mut self) {
+        if let Some(library) = self.library.take() {
+            shutdown_now(library, self.shutdown_fn.take());
+        }
+    }
 }
 impl Drop for PluginHandleV1 {
     fn drop(&mut self) {
@@ -500,6 +524,12 @@ impl PluginHandle for PluginHandleV2 {
 
     fn take_failure_report(&self) -> Option<String> {
         self.fault.take_report()
+    }
+
+    fn shutdown_blocking(&mut self) {
+        if let Some(library) = self.library.take() {
+            shutdown_now(library, self.shutdown_fn.take());
+        }
     }
 }
 impl Drop for PluginHandleV2 {
@@ -682,6 +712,12 @@ impl PluginHandle for PluginHandleV3 {
 
     fn take_failure_report(&self) -> Option<String> {
         self.fault.take_report()
+    }
+
+    fn shutdown_blocking(&mut self) {
+        if let Some(library) = self.library.take() {
+            shutdown_now(library, self.shutdown_fn.take());
+        }
     }
 }
 

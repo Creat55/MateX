@@ -15,8 +15,10 @@
 //  == 线程模型 ==
 //   - 加载/卸载都在独立线程执行（plugin-shutdown / plugin-load:<id>），
 //     Tauri 命令线程与渲染线程永不阻塞在 plugin_init / plugin_shutdown 上。
-//   - plugin_shutdown + FreeLibrary 仍沿用 plugin_handle::spawn_shutdown，
-//     保证 plugin_shutdown 返回后、插件自身线程都已结束后才 FreeLibrary。
+//   - 卸载线程在本线程同步执行 plugin_shutdown + FreeLibrary（不投递给清理线程）：
+//     同一 DLL 的重载必须等旧实例真正释放，否则会与旧句柄的 FreeLibrary 竞争
+//     （refcount 共享 + 静态量复用，新实例看似加载成功却已被关掉）。
+//     退出路径仍走 plugin_handle::spawn_shutdown 的异步投递 + 有限等待。
 //   - 调用门 LIVE 是一个 RwLock 表：
 //       * 宿主每次调用插件导出的原始函数指针（v3 自绘 / 键盘 / 剪贴板）前取读锁，
 //         校验"该插件仍以同一函数指针注册"后执行，执行期间一直持有读锁；
@@ -532,19 +534,26 @@ impl PluginManager {
         }
     }
 
-    /// 卸载线程主体：取走句柄 → drop（投递 plugin_shutdown + FreeLibrary）。
+    /// 卸载线程主体：取走句柄 → 同步 shutdown + FreeLibrary。
     fn run_unload(self: &Arc<Self>, entry: Arc<PluginEntry>, reason: &'static str) {
         let _serial = self.load_mutex.lock().unwrap_or_else(|e| e.into_inner());
 
         // 这里可能等待正在执行的插件 fetch 结束（采集线程持有同一把槽位锁），
         // 但发生在后台线程，不阻塞 UI / 渲染。
-        let handle = entry.take_handle();
-        if let Some(plugin) = handle.as_ref() {
+        let mut handle = entry.take_handle();
+        if let Some(plugin) = handle.as_mut() {
             if let Some(msg) = plugin.take_failure_report() {
                 self.report_error(&self.app, AppError::PluginError(msg));
             }
+            // 同步完成 plugin_shutdown + FreeLibrary，而不是交给 Drop 异步投递。
+            // 本线程持有 load_mutex，返回后才会置 Unloaded 并接力重新加载，
+            // 因此新一轮 Library::new 一定排在旧句柄 FreeLibrary 之后——
+            // 否则同一 DLL 的 refcount 会被 +1、静态量共享，插件 init 命中
+            // 「已有句柄」直接返回，随后旧清理线程把 DLL 关掉，新实例处于
+            // Loaded 但底层资源已关（数据空白直到下次开关）。
+            plugin.shutdown_blocking();
         }
-        drop(handle); // Drop 内投递 plugin_shutdown，返回后 DLL 才真正 FreeLibrary
+        drop(handle); // 句柄已在上面同步释放，这里只回收 Box
 
         failed_plugins().lock().unwrap_or_else(|e| e.into_inner()).remove(&entry.id);
         entry.set_state(PluginLoadState::Unloaded);
