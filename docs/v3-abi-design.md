@@ -1,4 +1,4 @@
-# MateX Plugin ABI v3 需求文档
+# Mate∞ Plugin ABI v3 需求文档
 
 > 版本：v2.0（最终稿）  
 > 日期：2026-07-09  

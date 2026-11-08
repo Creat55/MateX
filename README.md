@@ -1,6 +1,6 @@
-# Mate∞（MateX）
+# Mate∞（MateInfinity）
 
-Mate∞（MateInfinity，仓库名 MateX）是 Windows 桌面任务栏监控工具：把 CPU、GPU、内存、网络、天气等指标以单元格形式直接绘制在任务栏空白区，常驻显示、不抢焦点，功能按插件扩展。
+Mate∞（MateInfinity）是 Windows 桌面任务栏监控工具：把 CPU、GPU、内存、网络、天气等指标以单元格形式直接绘制在任务栏空白区，常驻显示、不抢焦点，功能按插件扩展。
 
 技术栈为 Tauri 2 + Rust + Vue 3。Rust 侧负责 Win32 分层窗口（`WS_EX_LAYERED / TOOLWINDOW / TOPMOST / NOACTIVATE`）、Direct2D 渲染、插件宿主与配置持久化；Vue 侧只负责设置界面。
 

@@ -1,4 +1,4 @@
-# MateX 国际化（i18n）设计与开发计划
+# Mate∞ 国际化（i18n）设计与开发计划
 
 > 版本：v1.0 · 2026-07-13
 > 状态：设计稿（待评审）
@@ -9,7 +9,7 @@
 
 ### 1.1 目标
 
-为 MateX 引入多语言支持，覆盖三层用户可见字符串：
+为 Mate∞ 引入多语言支持，覆盖三层用户可见字符串：
 
 1. **Tauri 前端**（Vue3 视图、路由菜单、消息提示、对话框）
 2. **后端错误链路**（`AppError` 序列化到前端、致命错误 dialog、托盘菜单、插件加载错误 emit）
@@ -18,7 +18,7 @@
 ### 1.2 约束
 
 - **ABI_VERSION 保持不变**（v1=1 / v2=2 / v3=3）。不扩展 ABI 结构体，不新增导出函数。
-- **MateX 主程序与每个插件独立维护 i18n 文件**，互不依赖。
+- **Mate∞ 主程序与每个插件独立维护 i18n 文件**，互不依赖。
 - **统一语言源**：`settings.json` 的 `language` 字段为唯一真相源，前端《关于》页面配置。
 - **设计尽量简单**：优先用 Rust 常量 + static 指针切换，避免运行时 JSON 解析。
 - **回退默认**：插件语言包不全时回退到默认语言（`en-US` 为兜底，`zh-CN` 为当前主语言）。
@@ -227,13 +227,13 @@ export default {
     subtitle: '应用信息与偏好设置',
     preferences: '偏好设置',
     autoStart: '开机自动启动',
-    autoStartDesc: '登录系统时自动启动 MateX',
+    autoStartDesc: '登录系统时自动启动 Mate∞',
     configFile: '配置文件',
     configDir: '用户配置目录',
     openDir: '打开目录',
     openDirDesc: '打开资源管理器并定位到 settings.json 所在目录，可手动备份或编辑配置',
     language: '界面语言',
-    languageDesc: '切换 MateX 界面语言（即时生效）',
+    languageDesc: '切换 Mate∞ 界面语言（即时生效）',
     builtWith: '使用 Tauri · Rust · Vue 构建',
     msg: {
       autoStartEnabled: '已启用开机自启',
@@ -554,8 +554,8 @@ fn ensure_text_format(&mut self) -> Result<(), AppError> {
 ```rust
 // 启动时
 let title = match lang.as_str() {
-    "zh-CN" => "MateX 配置",
-    _ => "MateX Settings",
+    "zh-CN" => "Mate∞ 配置",
+    _ => "Mate∞ Settings",
 };
 window.set_title(title)?;
 ```
@@ -985,11 +985,11 @@ unsafe extern "C" fn get_config(key: *const c_char) -> *const c_char {
 
 ### 9.5 weather_plugin API 联动风险
 
-**风险**：wttr.in 的 `&lang=` 参数支持的语言有限，可能与 MateX 支持的语言不匹配。
+**风险**：wttr.in 的 `&lang=` 参数支持的语言有限，可能与 Mate∞ 支持的语言不匹配。
 
 **对策**：
 - `wttr_lang()` 函数做映射，不支持的语言回退到 `en`。
-- 天气描述文本始终从 wttr.in API 获取（已本地化），MateX 自身的文案（星期/时段/占位）独立维护。
+- 天气描述文本始终从 wttr.in API 获取（已本地化），Mate∞ 自身的文案（星期/时段/占位）独立维护。
 
 ### 9.6 字体回退风险
 
