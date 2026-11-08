@@ -18,5 +18,8 @@
   "hint": {
     "configure_dir": "请在设置中配置音乐目录",
     "may_corrupted": "音频文件可能已损坏"
-  }
+  },
+  "off": "关闭",
+  "wave": "波形",
+  "spectrum": "频谱"
 }

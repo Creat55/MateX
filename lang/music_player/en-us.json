@@ -18,5 +18,8 @@
   "hint": {
     "configure_dir": "Set music dir in settings",
     "may_corrupted": "File may be corrupted"
-  }
+  },
+  "off": "Off",
+  "wave": "Wave",
+  "spectrum": "Spectrum"
 }
