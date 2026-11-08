@@ -18,7 +18,7 @@ resolver = "2"
 [profile.release]
 # lto = "thin"：fat LTO 是单线程的，宿主 exe 与 9 个插件 DLL 的链接被串成一条长尾，
 # 实测宿主全量构建 312s→212s、改一个 .rs 的增量构建 185s→92s、插件 101s→65s；
-# 代价是 mate8.exe 9.84MB→10.70MB（+8.7%），插件 DLL 合计 +6.0%。
+# 代价是 mateinfinity.exe 9.84MB→10.70MB（+8.7%），插件 DLL 合计 +6.0%。
 # 需要最终发行版的极致体积/性能时，用环境变量临时切回 fat（Cargo 环境变量优先于本文件）：
 #   $env:CARGO_PROFILE_RELEASE_LTO = "fat"; pnpm tauri build
 lto = "thin"

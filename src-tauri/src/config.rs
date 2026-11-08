@@ -1,4 +1,8 @@
-use std::{fs, path::PathBuf, sync::Mutex};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -203,9 +207,50 @@ impl Default for PersistenceState {
 }
 
 // --------------- 操作函数----------------- //
+/// 旧版 identifier（`com.creatwu.mate8`）对应的配置目录名。
+/// 仅用于一次性迁移：新目录不存在时整体复制旧目录（含 pet/ 等子目录）。
+const LEGACY_CONFIG_DIR: &str = "com.creatwu.mate8";
+
+/// 新配置目录不存在时，从旧目录复制一次；已存在则完全不覆盖。
+/// 失败只写 stderr，不阻断启动（用户仍可使用默认配置）。
+fn migrate_legacy_config_dir(new_dir: &Path) {
+    static MIGRATED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    MIGRATED.get_or_init(|| {
+        if new_dir.exists() {
+            return;
+        }
+        let Some(parent) = new_dir.parent() else {
+            return;
+        };
+        let legacy = parent.join(LEGACY_CONFIG_DIR);
+        if !legacy.is_dir() {
+            return;
+        }
+        match copy_dir_recursive(&legacy, new_dir) {
+            Ok(()) => eprintln!("[config] 已从旧配置目录迁移: {}", legacy.display()),
+            Err(e) => eprintln!("[config] 旧配置迁移失败（将使用默认配置）: {e}"),
+        }
+    });
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let target = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_recursive(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
 // 获取配置文件存放路径（自动适配 Win/Mac/Linux 系统的标准配置文件夹）
 pub fn get_config_path(app: &AppHandle) -> Result<PathBuf> {
     let mut path = app.path().app_config_dir()?;
+    migrate_legacy_config_dir(&path);
     fs::create_dir_all(&path)?; // 确保目录存在
     path.push("settings.json");
     Ok(path)

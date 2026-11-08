@@ -11,5 +11,5 @@ fn main() {
             let _ = std::fs::write(path, msg);
         }
     }));
-    mate8_lib::run()
+    mateinfinity_lib::run()
 }

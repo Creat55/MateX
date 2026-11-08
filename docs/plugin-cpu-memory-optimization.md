@@ -23,7 +23,7 @@
   - `ThreadQuerySetWin32StartAddress(9)` 取起始地址；
   - `GetThreadTimes` 取线程 CPU；
   - WMI `Win32_PerfRawData_PerfProc_Thread` 的累计 `ContextSwitchesPerSec` 取唤醒次数（两次采样差分）。
-- **按模块归因**：把起始地址落到各 DLL 的基址区间，从而把线程 CPU / 唤醒归到 `clipboard_plugin.dll`、`music_player_plugin.dll` 等；落不到插件的归 `mate8.exe` 宿主。
+- **按模块归因**：把起始地址落到各 DLL 的基址区间，从而把线程 CPU / 唤醒归到 `clipboard_plugin.dll`、`music_player_plugin.dll` 等；落不到插件的归 `mateinfinity.exe` 宿主。
 
 > 为什么不用任务管理器：它只能给进程总数，无法区分「插件 DLL 内的线程」与宿主线程，也无法给出唤醒频率。
 
@@ -58,7 +58,7 @@ A/B 差值（噪声较大，仅用于定性）：
 | email_monitor | 0 | ≈0 | IDLE 500 ms 读片 = 2 syscall/s | 长连接常驻，非重连 |
 | smzdm | 0 | ≈0 | 一次性 fetch | 约 10 分钟一次 |
 
-宿主 `mate8.exe`：20 线程，空闲 11–20 唤醒/s；播放动画时约 1552 唤醒/s（30fps 重绘）。
+宿主 `mateinfinity.exe`：20 线程，空闲 11–20 唤醒/s；播放动画时约 1552 唤醒/s（30fps 重绘）。
 
 ## 三、逐插件改动与前后对比
 

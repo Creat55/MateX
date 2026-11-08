@@ -908,7 +908,7 @@ impl dyn PluginHandle {
 ///   nvml_plugin、sysinfo_plugin、amdgpu_plugin、weather_plugin、clipboard_plugin、
 ///   music_player_plugin、smzdm_plugin、email_monitor_plugin（以 `_plugin` 结尾），
 ///   mic_camera_monitor（旧命名，以 `_monitor` 结尾）。
-/// 同目录的其它 DLL（如 mate8_lib.dll、系统运行库、残留文件）不按插件加载。
+/// 同目录的其它 DLL（如 mateinfinity_lib.dll、系统运行库、残留文件）不按插件加载。
 fn matches_plugin_naming(stem: &str) -> bool {
     stem.ends_with("_plugin") || stem.ends_with("_monitor")
 }

@@ -421,20 +421,32 @@ fn get_locale_options() -> std::collections::HashMap<String, serde_json::Value> 
 //  单实例保护
 //  ---------------------------------------------------------------------
 //  用具名内核对象做进程级互斥：
-//  - 第一个实例持有 Local\Mate8.SingleInstance 互斥量，并创建激活事件；
+//  - 第一个实例持有 Local\MateInfinity.SingleInstance 互斥量，并创建激活事件；
 //  - 后续实例检测到 ERROR_ALREADY_EXISTS 后，先 SetEvent 唤醒已有实例，
 //    再静默退出（此时 Tauri 尚未初始化，不会创建 WebView / 监控窗口）；
 //  - 已有实例的监听线程收到事件后把设置窗口提到前台，提示"已在运行"。
+//  - 升级过渡：新版同时占用旧名 Local\Mate8.SingleInstance；旧版仍在运行时
+//    新版唤醒其旧事件后退出，新版运行时旧版 exe 也不会再起第二个实例。
 //  命名空间用 Local\（每登录会话唯一），不要求管理员权限。
 // =====================================================================
 
 /// 互斥量名（进程存活期间句柄不关闭，名字存在即代表已有实例）
 fn single_instance_mutex_name() -> windows::core::PCWSTR {
-    windows::core::w!("Local\\Mate8.SingleInstance")
+    windows::core::w!("Local\\MateInfinity.SingleInstance")
 }
 
 /// 激活事件名：重复启动时用来唤醒第一个实例
 fn single_instance_event_name() -> windows::core::PCWSTR {
+    windows::core::w!("Local\\MateInfinity.SingleInstance.Activate")
+}
+
+/// 旧版（crate 名 mate8 时代）互斥量名，仅用于升级过渡期的双实例防护。
+fn legacy_single_instance_mutex_name() -> windows::core::PCWSTR {
+    windows::core::w!("Local\\Mate8.SingleInstance")
+}
+
+/// 旧版激活事件名：旧实例只监听这个名字。
+fn legacy_single_instance_event_name() -> windows::core::PCWSTR {
     windows::core::w!("Local\\Mate8.SingleInstance.Activate")
 }
 
@@ -449,6 +461,8 @@ enum SingleInstanceState {
 /// 第一个实例持有的内核对象句柄，run() 期间一直存活。
 struct SingleInstance {
     _mutex: HANDLE,
+    /// 旧名互斥量：新版运行期间持有，令旧版 exe 的逻辑判定"已有实例"并退出。
+    _legacy_mutex: Option<HANDLE>,
     activate_event: HANDLE,
 }
 
@@ -467,6 +481,25 @@ fn acquire_single_instance() -> SingleInstanceState {
             let _ = CloseHandle(mutex);
             return SingleInstanceState::AlreadyRunning;
         }
+        // 升级过渡：尝试占用旧名互斥量。
+        //   - 旧名已存在 → 旧版实例仍在运行：唤醒它的旧事件后退出；
+        //   - 旧名不存在 → 本实例持有旧名句柄，旧版 exe 后续启动会被判定为重复实例。
+        let mut legacy_mutex = None;
+        match CreateMutexW(None, BOOL(0), legacy_single_instance_mutex_name()) {
+            Ok(h) => {
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    let _ = CloseHandle(h);
+                    signal_event(legacy_single_instance_event_name());
+                    let _ = CloseHandle(mutex);
+                    return SingleInstanceState::AlreadyRunning;
+                }
+                legacy_mutex = Some(h);
+            }
+            Err(e) => {
+                // 旧名占用失败不影响主互斥量保护，仅记录后继续
+                eprintln!("[single-instance] 旧名互斥量创建失败，跳过旧版兼容检查: {e}");
+            }
+        }
         let activate_event = match CreateEventW(None, BOOL(0), BOOL(0), single_instance_event_name()) {
             Ok(h) => h,
             Err(e) => {
@@ -477,18 +510,24 @@ fn acquire_single_instance() -> SingleInstanceState {
         };
         SingleInstanceState::Primary(SingleInstance {
             _mutex: mutex,
+            _legacy_mutex: legacy_mutex,
             activate_event,
         })
+    }
+}
+
+/// 向指定事件名发送一次激活信号（事件不存在时静默忽略）。
+unsafe fn signal_event(name: windows::core::PCWSTR) {
+    if let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, BOOL(0), name) {
+        let _ = SetEvent(event);
+        let _ = CloseHandle(event);
     }
 }
 
 /// 通知已有实例"用户又点了一次"，然后由调用方退出。
 fn activate_existing_instance() {
     unsafe {
-        if let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, BOOL(0), single_instance_event_name()) {
-            let _ = SetEvent(event);
-            let _ = CloseHandle(event);
-        }
+        signal_event(single_instance_event_name());
     }
 }
 

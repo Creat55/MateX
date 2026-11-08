@@ -2,7 +2,7 @@
  * 插件构建 / 同步 / 校验 —— 全仓唯一实现。
  *
  * 事实源：从 `cargo metadata` 推导 workspace 成员中「带 cdylib lib target、
- * 且没有 bin target」的 crate。bin target 用来排除宿主自身（mate8 同时产出
+ * 且没有 bin target」的 crate。bin target 用来排除宿主自身（mateinfinity 同时产出
  * cdylib 和 bin），因此这里没有任何硬编码的插件名字；插件目录将来挪到
  * plugins/，只要 workspace members 与 .gitmodules 更新，本脚本无需改动。
  *
@@ -50,7 +50,7 @@ function derivePlugins() {
   const plugins = []
   for (const pkg of metadata.packages) {
     if (!members.has(pkg.id)) continue
-    // 宿主自身（mate8）同时产出 bin，插件 crate 只有 lib —— 据此排除，无需硬编码包名。
+    // 宿主自身（mateinfinity）同时产出 bin，插件 crate 只有 lib —— 据此排除，无需硬编码包名。
     if (pkg.targets.some((t) => t.kind.includes('bin'))) continue
     const lib = pkg.targets.find((t) => t.crate_types.includes('cdylib'))
     if (!lib) continue
