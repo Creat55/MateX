@@ -6,7 +6,7 @@ pub mod monitor;
 mod tray;
 
 use indexmap::IndexMap;
-use monitor_plugin_abi::ABI_VERSION_V2;
+use monitor_plugin_abi::{ABI_VERSION_V2, CONFIG_KIND_SELECT};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use tauri::{Manager, State, WindowEvent};
@@ -82,6 +82,49 @@ fn get_plugins(
         plugin_vec.push(info);
     }
     Ok(plugin_vec)
+}
+
+/// 一次性迁移历史上被误存为译文的 SELECT 配置值。
+///
+/// 修复前宿主把 `options` 原地翻译后交给前端，用户保存下来的可能是「频谱」这类译文，
+/// 与新选项的机器值不匹配，下拉会显示空白。这里只处理 SELECT 项：值既不在 `options` 中，
+/// 又能在当前语言或其它语言的选项标签里唯一命中同一个选项时，改写成该机器值。
+/// 命中多个选项（标签重复）或完全无法命中时保留原值，宁可不猜也不误改。
+fn migrate_select_config_values(cfg: &mut PluginConfigs, infos: &[SafePluginInfo]) -> bool {
+    let mut changed = false;
+    for info in infos {
+        let Some(saved) = cfg.plugins.get_mut(&info.id) else { continue };
+        for item in &info.config_items {
+            if item.kind != CONFIG_KIND_SELECT || item.options.is_empty() {
+                continue;
+            }
+            let Some(value) = saved.get(&item.key) else { continue };
+            let value = value.clone();
+            // 已是机器值，无需迁移
+            if item.options.iter().any(|o| o == &value) {
+                continue;
+            }
+            let hits: Vec<&String> = item.options.iter().filter(|o| option_matches_label(&info.id, o, &value)).collect();
+            if hits.len() == 1 {
+                saved.insert(item.key.clone(), hits[0].clone());
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// `value` 是否等于选项 `opt` 在任一已加载语言下的标签（含当前语言）。
+fn option_matches_label(pid: &str, opt: &str, value: &str) -> bool {
+    if crate::i18n::translate_with_pipe(pid, opt) == value {
+        return true;
+    }
+    crate::i18n::I18nManager::available_locales().iter().any(|locale| {
+        crate::i18n::I18nManager::get_translations(locale)
+            .get(pid)
+            .and_then(|m| m.get(opt))
+            .is_some_and(|label| label == value)
+    })
 }
 
 /// 返回插件加载阶段收集到的错误信息（供前端弹窗展示）
@@ -546,6 +589,21 @@ pub fn run() {
             };
             app.manage(plugin_manager.clone());
 
+            // 一次性迁移：修复前落盘的 SELECT 值可能是译文（如「频谱」），
+            // 这里在插件元信息可用后改写回机器值并落盘；随后的 push_all_configs
+            // 推送的就是迁移后的值，插件无需再靠标签兜底。
+            {
+                let infos = plugin_manager.plugin_infos();
+                let cfg_state = app_handle.state::<Mutex<PluginConfigs>>();
+                let migrated = {
+                    let mut cfg = cfg_state.lock().unwrap();
+                    migrate_select_config_values(&mut cfg, &infos)
+                };
+                if migrated {
+                    let _ = save_settings_to_disk(app_handle);
+                }
+            }
+
             // 启动时把已保存的 v2 插件配置推送给插件（插件 init 阶段没拿到配置，
             // 这里补推一次，让插件 collect 时能用上用户上次设置的值）。
             // plugin_alignments 是宿主维护的特殊 key，push_all_configs 内部会跳过。
@@ -625,8 +683,17 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::localize_plugin_info;
+    use super::{localize_plugin_info, migrate_select_config_values};
+    use crate::config::PluginConfigs;
     use crate::monitor::plugin_manager::plugin_handle::{SafeConfigItem, SafePluginInfo};
+    use indexmap::IndexMap;
+
+    /// 用例都操作 I18n 全局单例，串行执行避免语言互相干扰。
+    static I18N_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lang_dir() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../lang")
+    }
 
     fn music_player_info() -> SafePluginInfo {
         SafePluginInfo {
@@ -655,9 +722,9 @@ mod tests {
     /// 同时模拟"已保存值跨语言切换不变且仍能配对"。
     #[test]
     fn select_options_keep_machine_values_and_labels_follow_locale() {
-        let lang_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../lang");
+        let _guard = I18N_TEST_LOCK.lock().unwrap();
         let i18n = crate::i18n::I18nManager::instance();
-        i18n.load_all(&lang_dir);
+        i18n.load_all(&lang_dir());
 
         i18n.set_locale("zh-cn");
         let mut info = music_player_info();
@@ -674,5 +741,52 @@ mod tests {
         assert_eq!(item.options, ["off", "wave", "spectrum"]);
         assert_eq!(item.option_labels, ["Off", "Wave", "Spectrum"]);
         assert!(item.options.iter().any(|o| o.as_str() == saved));
+    }
+
+    /// 旧译文值迁移：只处理 SELECT，能唯一反解才改写，其余保留原值。
+    #[test]
+    fn migrate_legacy_translated_select_values() {
+        let _guard = I18N_TEST_LOCK.lock().unwrap();
+        let i18n = crate::i18n::I18nManager::instance();
+        i18n.load_all(&lang_dir());
+        i18n.set_locale("zh-cn");
+
+        let info = music_player_info();
+        let mut cfg = PluginConfigs::default();
+        let mut saved = IndexMap::new();
+        saved.insert("show_oscilloscope".to_string(), "频谱".to_string());
+        cfg.plugins.insert("music_player".to_string(), saved);
+
+        assert!(migrate_select_config_values(&mut cfg, std::slice::from_ref(&info)));
+        assert_eq!(cfg.plugins["music_player"]["show_oscilloscope"], "spectrum");
+
+        // 当前语言是 zh-cn，但保存值来自其它语言标签（en-us 的 "Wave"）也能反解
+        cfg.plugins.get_mut("music_player").unwrap().insert("show_oscilloscope".to_string(), "Wave".to_string());
+        assert!(migrate_select_config_values(&mut cfg, std::slice::from_ref(&info)));
+        assert_eq!(cfg.plugins["music_player"]["show_oscilloscope"], "wave");
+
+        // 已是机器值：不改写，也不报告变更
+        cfg.plugins.get_mut("music_player").unwrap().insert("show_oscilloscope".to_string(), "off".to_string());
+        assert!(!migrate_select_config_values(&mut cfg, std::slice::from_ref(&info)));
+        assert_eq!(cfg.plugins["music_player"]["show_oscilloscope"], "off");
+
+        // 无法判定（完全不匹配）：保留原值
+        cfg.plugins.get_mut("music_player").unwrap().insert("show_oscilloscope".to_string(), "自定义".to_string());
+        assert!(!migrate_select_config_values(&mut cfg, std::slice::from_ref(&info)));
+        assert_eq!(cfg.plugins["music_player"]["show_oscilloscope"], "自定义");
+
+        // 标签重复导致命中多个选项：同样保留原值，不猜测
+        let mut ambiguous = info.clone();
+        ambiguous.config_items[0].options = vec!["wave".to_string(), "wave".to_string()];
+        cfg.plugins.get_mut("music_player").unwrap().insert("show_oscilloscope".to_string(), "波形".to_string());
+        assert!(!migrate_select_config_values(&mut cfg, std::slice::from_ref(&ambiguous)));
+        assert_eq!(cfg.plugins["music_player"]["show_oscilloscope"], "波形");
+
+        // 非 SELECT 项不受影响
+        let mut text_info = info.clone();
+        text_info.config_items[0].kind = 0;
+        cfg.plugins.get_mut("music_player").unwrap().insert("show_oscilloscope".to_string(), "频谱".to_string());
+        assert!(!migrate_select_config_values(&mut cfg, std::slice::from_ref(&text_info)));
+        assert_eq!(cfg.plugins["music_player"]["show_oscilloscope"], "频谱");
     }
 }
