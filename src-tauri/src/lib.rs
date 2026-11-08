@@ -38,6 +38,27 @@ use crate::monitor::taskbar::engine::Align;
 
 // ===== 插件元信息 + metric 开关 =====
 
+/// 把插件元信息中的展示文案翻译为当前语言。
+///
+/// 关键约束：配置项 `options` 是插件内部使用的稳定机器标识（如 `off`/`wave`/`spectrum`），
+/// 翻译它会破坏插件侧枚举匹配，也会让前端把译文当提交值。因此这里绝不改写 `options`，
+/// 译文只写入按下标平行的 `option_labels`；未命中翻译时标签退化为原始值。
+fn localize_plugin_info(pid: &str, info: &mut SafePluginInfo) {
+    let tr = |s: &str| crate::i18n::translate_with_pipe(pid, s);
+    info.name = tr(&info.name);
+    info.description = tr(&info.description);
+    for m in info.metrics.iter_mut() {
+        m.name = tr(&m.name);
+        m.description = tr(&m.description);
+    }
+    for c in info.config_items.iter_mut() {
+        c.label = tr(&c.label);
+        c.description = tr(&c.description);
+        // options 保持原样（value），译文只进 option_labels（label）
+        c.option_labels = c.options.iter().map(|o| tr(o)).collect();
+    }
+}
+
 /// 读取所有插件元信息，把 MetricEnabledState 的开关状态 join 进来。
 /// 直接复用 SafePluginInfo（已派生 Serialize），不再造额外的 View 层。
 #[tauri::command]
@@ -50,24 +71,14 @@ fn get_plugins(
     let mut plugin_vec = Vec::new();
     for mut info in plugin_manager.plugin_infos() {
         // 元信息来自常驻快照：插件被热卸载后仍然完整可读（名称/指标/配置项都在）。
-        // 把每个 metric 的 enabled 用 settings 中的实际值覆盖
-        // 翻译 i18n key（插件返回的是 key，不是显示文本）
         let pid = info.id.clone();
-        info.name = crate::i18n::translate_with_pipe(&pid, &info.name);
-        info.description = crate::i18n::translate_with_pipe(&pid, &info.description);
         for m in info.metrics.iter_mut() {
+            // 把每个 metric 的 enabled 用 settings 中的实际值覆盖
             let key = MetricEnabledState::to_metric_key(&pid, &m.id);
             m.enabled = metric_enable_state.metrics.get(&key).copied().unwrap_or(false);
-            m.name = crate::i18n::translate_with_pipe(&pid, &m.name);
-            m.description = crate::i18n::translate_with_pipe(&pid, &m.description);
         }
-        for c in info.config_items.iter_mut() {
-            c.label = crate::i18n::translate_with_pipe(&pid, &c.label);
-            c.description = crate::i18n::translate_with_pipe(&pid, &c.description);
-            for o in c.options.iter_mut() {
-                *o = crate::i18n::translate_with_pipe(&pid, o);
-            }
-        }
+        // 翻译 i18n key（插件返回的是 key，不是显示文本）
+        localize_plugin_info(&pid, &mut info);
         plugin_vec.push(info);
     }
     Ok(plugin_vec)
@@ -609,5 +620,59 @@ pub fn run() {
             MessageBoxW(None, &text, &title, MB_OK | MB_ICONERROR);
         }
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::localize_plugin_info;
+    use crate::monitor::plugin_manager::plugin_handle::{SafeConfigItem, SafePluginInfo};
+
+    fn music_player_info() -> SafePluginInfo {
+        SafePluginInfo {
+            id: "music_player".to_string(),
+            name: "plugin.name".to_string(),
+            version: "0.1.1".to_string(),
+            author: "Creat.Wu".to_string(),
+            description: "plugin.description".to_string(),
+            abi_version: 3,
+            metrics: Vec::new(),
+            config_items: vec![SafeConfigItem {
+                key: "show_oscilloscope".to_string(),
+                label: "config.show_oscilloscope.label".to_string(),
+                kind: 2,
+                default_value: "wave".to_string(),
+                options: vec!["off".to_string(), "wave".to_string(), "spectrum".to_string()],
+                option_labels: Vec::new(),
+                description: "config.show_oscilloscope.description".to_string(),
+            }],
+            input_mask: 0,
+            display_mode: 0,
+        }
+    }
+
+    /// SELECT 的 value 必须保持机器标识；译文只进 option_labels。
+    /// 同时模拟"已保存值跨语言切换不变且仍能配对"。
+    #[test]
+    fn select_options_keep_machine_values_and_labels_follow_locale() {
+        let lang_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../lang");
+        let i18n = crate::i18n::I18nManager::instance();
+        i18n.load_all(&lang_dir);
+
+        i18n.set_locale("zh-cn");
+        let mut info = music_player_info();
+        localize_plugin_info("music_player", &mut info);
+        let item = &info.config_items[0];
+        assert_eq!(item.options, ["off", "wave", "spectrum"]);
+        assert_eq!(item.option_labels, ["关闭", "波形", "频谱"]);
+
+        // 已保存的值（机器标识）不随语言切换改变，且始终能在 options 中找到
+        let saved = "wave";
+        i18n.set_locale("en-us");
+        localize_plugin_info("music_player", &mut info);
+        let item = &info.config_items[0];
+        assert_eq!(item.options, ["off", "wave", "spectrum"]);
+        assert_eq!(item.option_labels, ["Off", "Wave", "Spectrum"]);
+        assert!(item.options.iter().any(|o| o.as_str() == saved));
     }
 }

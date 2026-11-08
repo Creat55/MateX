@@ -1276,7 +1276,10 @@ pub struct SafeConfigItem {
     pub label: String,
     pub kind: u32, // 0=text, 1=number, 2=select
     pub default_value: String,
-    pub options: Vec<String>, // select 时的候选；text/number 时为空
+    pub options: Vec<String>, // select 时的候选值（稳定机器标识，禁止翻译）；text/number 时为空
+    /// 与 `options` 按下标平行的显示标签（由 get_plugins 按当前语言翻译后填充）。
+    /// 为空表示未提供标签，前端应退化为直接用 `options` 当 label。
+    pub option_labels: Vec<String>,
     pub description: String,
 }
 
@@ -1454,6 +1457,7 @@ unsafe fn convert_config_item(raw: &ConfigItem) -> SafeConfigItem {
         kind: raw.kind,
         default_value: unsafe { ffi_str(raw.default_value) },
         options,
+        option_labels: Vec::new(),
         description: unsafe { ffi_str(raw.description) },
     }
 }

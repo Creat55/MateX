@@ -16,7 +16,10 @@ export interface SafeConfigItem {
   label: string
   kind: number
   default_value: string
+  /** SELECT 候选值：稳定机器标识，提交/保存时必须原样使用，禁止当作显示文本 */
   options: string[]
+  /** 与 options 按下标平行的显示标签（后端已按当前语言翻译）；缺省时用 options 当 label */
+  option_labels?: string[]
   description: string
 }
 

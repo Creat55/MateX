@@ -84,7 +84,10 @@ function setDraft(pluginId: string, key: string, value: string) {
 }
 
 function selectOptions(item: SafeConfigItem) {
-  return item.options.map((o) => ({ label: o, value: o }))
+  // value 必须是原始机器标识（options），label 才用后端翻译好的平行数组；
+  // 未提供标签时退化为原始值，保证老插件/未翻译选项也能正常显示。
+  const labels = item.option_labels ?? []
+  return item.options.map((o, i) => ({ label: labels[i] || o, value: o }))
 }
 
 // ==================== 目录选择器 ====================
