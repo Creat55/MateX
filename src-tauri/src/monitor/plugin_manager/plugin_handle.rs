@@ -567,7 +567,11 @@ pub struct PluginHandleV3 {
     /// 可选：shutdown
     shutdown_fn: Option<PluginShutdownFn>,
     mask: AtomicU32,
+    /// 加载时声明的网格；插件运行期未改变（或读取失败）时作为兜底
     grid: GridRequest,
+    /// plugin_get_info 原生指针。v3 允许插件运行期改变占格（如示波器开关），
+    /// 每次布局采集通过它重新读取当前 grid。
+    get_info_fn: PluginGetInfoV3Fn,
     /// 输入事件掩码（INPUT_KEYBOARD / INPUT_CLIPBOARD）
     input_mask: u32,
     /// 是否为覆盖模式（来自 PluginInfoV3.display_mode == Overlay）
@@ -594,7 +598,20 @@ impl PluginHandle for PluginHandleV3 {
     }
 
     fn grid(&self) -> GridRequest {
-        self.grid
+        // v3 插件可在运行期改变占格（如音乐播放器关闭示波器后从 2×2 收成 2×1）。
+        // 每次布局采集重新读一次 plugin_get_info；失败或非法值退回加载时声明。
+        if self.fault.is_failed() {
+            return self.grid;
+        }
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let info = unsafe { (self.get_info_fn)() };
+            if info.is_null() {
+                return None;
+            }
+            let grid = unsafe { (*info).grid };
+            grid.is_valid().then_some(grid)
+        }));
+        res.ok().flatten().unwrap_or(self.grid)
     }
 
     fn is_overlay(&self) -> bool {
@@ -1191,7 +1208,8 @@ fn load_v3(library: Library, plugin_name: &str) -> Result<Option<PluginHandleV3>
 
     // 2. get_info：长度协商后再读取
     let get_info_fn_ptr: Symbol<PluginGetInfoV3Fn> = unsafe { library.get(b"plugin_get_info") }?;
-    let info_ptr = unsafe { get_info_fn_ptr() };
+    let get_info_fn: PluginGetInfoV3Fn = *get_info_fn_ptr;
+    let info_ptr = unsafe { get_info_fn() };
     if info_ptr.is_null() {
         return Err(AppError::PluginError(crate::t!("error.format_mismatch", plugin_name)));
     }
@@ -1234,6 +1252,7 @@ fn load_v3(library: Library, plugin_name: &str) -> Result<Option<PluginHandleV3>
         shutdown_fn,
         mask: AtomicU32::new(0),
         grid,
+        get_info_fn,
         input_mask,
         is_overlay,
         fault: PluginFault::new(),
