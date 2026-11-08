@@ -348,6 +348,11 @@ impl GeometryManager {
                     if !IsWindow(hwnd).as_bool() || !IsWindow(taskbar).as_bool() {
                         return;
                     }
+                    // 全屏期间跳过补置顶：此时窗口通常已隐藏，抬升会把它插到
+                    // 全屏应用之上，干扰独占全屏/直通翻转（trace 实测发生过）。
+                    if is_fullscreen_active(hwnd) {
+                        continue;
+                    }
                     if !trace::below_taskbar(hwnd, taskbar) {
                         continue;
                     }
