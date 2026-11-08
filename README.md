@@ -101,7 +101,7 @@ docs/                设计文档与排障记录
 
 - 左对齐任务栏（`TaskbarAl=0`）与浅色主题下的完整视觉效果未在真机验证；相关结论基于枚举到的控件矩形与调色板切换，未取得真实浅色任务栏截图。
 - NSIS 安装包未做逐文件解包核验。
-- `MATE8_TRACE=1` 是受控排障开关：开启后日志写到 exe 同目录 `monitor-trace.log`（可用 `MATE8_TRACE_FILE` 覆盖路径，超过 2 MiB 自动轮换）；默认关闭时不产生任何日志 IO。
+- `MATEINFINITY_TRACE=1` 是受控排障开关：开启后日志写到 exe 同目录 `monitor-trace.log`（可用 `MATEINFINITY_TRACE_FILE` 覆盖路径，超过 2 MiB 自动轮换）；默认关闭时不产生任何日志 IO。旧名 `MATE8_TRACE` / `MATE8_TRACE_FILE` 仍兼容。
 
 ## 许可证
 

@@ -508,7 +508,7 @@ unsafe fn plan_and_render(
 //  暴露给 Tauri 调用的初始化函数
 // =====================================================================
 pub fn init_taskbar_monitor(app: &AppHandle, pm: Arc<plugin_manager::PluginManager>) -> Result<(), AppError> {
-    // 受控跟踪日志：仅 MATE8_TRACE=1 时创建文件，默认零开销。
+    // 受控跟踪日志：仅 MATEINFINITY_TRACE=1 时创建文件（旧名 MATE8_TRACE 兼容），默认零开销。
     trace::init();
     trace::set_trigger("init");
 

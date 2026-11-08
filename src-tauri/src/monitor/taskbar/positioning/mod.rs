@@ -217,11 +217,16 @@ fn icons_anchor_zone(taskbar_hwnd: HWND, taskbar_rect: &RECT, gap: i32) -> Optio
 }
 
 /// [anchor] 受控调试日志开关：debug 构建默认开启；release 需显式设置
-/// `MATEX_ANCHOR_DEBUG=1`，默认不输出，避免污染正式运行日志。
+/// `MATEINFINITY_ANCHOR_DEBUG=1`（旧名 `MATEX_ANCHOR_DEBUG` 仍兼容），
+/// 默认不输出，避免污染正式运行日志。
 /// 结果只取一次：该函数在每次 reposition 里都被调用，不应重复扫描环境块。
 pub fn anchor_debug_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| cfg!(debug_assertions) || std::env::var_os("MATEX_ANCHOR_DEBUG").is_some())
+    *ENABLED.get_or_init(|| {
+        cfg!(debug_assertions)
+            || std::env::var_os("MATEINFINITY_ANCHOR_DEBUG").is_some()
+            || std::env::var_os("MATEX_ANCHOR_DEBUG").is_some()
+    })
 }
 
 /// 任务栏所在显示器的 rcMonitor（仅调试日志用）。

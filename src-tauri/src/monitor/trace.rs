@@ -1,10 +1,12 @@
 //! 受控文件跟踪日志（排障开关）。
 //!
-//! 开启方式：设置环境变量 `MATE8_TRACE=1` 后启动程序（release 也可用）。
+//! 开启方式：设置环境变量 `MATEINFINITY_TRACE=1` 后启动程序（release 也可用），
+//! 旧名 `MATE8_TRACE` 仍兼容。
 //! 默认关闭：变量不存在或为空 / `0` 时不产生任何 IO，也不影响 stderr 输出。
 //!
 //! 写入位置：默认 exe 同目录 `monitor-trace.log`（与用户双击的 exe 在一起，
-//! 无需控制台即可取回）；可用 `MATE8_TRACE_FILE=<绝对路径>` 覆盖。
+//! 无需控制台即可取回）；可用 `MATEINFINITY_TRACE_FILE=<绝对路径>` 覆盖
+//! （旧名 `MATE8_TRACE_FILE` 仍兼容）。
 //!
 //! 格式：每行
 //! `[YYYY-MM-DD HH:MM:SS.mmm] trigger=<来源> <kind> key=<状态键> <detail>`
@@ -53,19 +55,26 @@ static STATE: Mutex<TraceState> = Mutex::new(TraceState {
 
 static ENABLED: OnceLock<bool> = OnceLock::new();
 
-/// `MATE8_TRACE=1` 时才启用。值 `0` / 空视为关闭，与不设置等价。
+/// `MATEINFINITY_TRACE=1` 时才启用（旧名 `MATE8_TRACE` 仍兼容）。
+/// 值 `0` / 空视为关闭，与不设置等价。
 pub fn enabled() -> bool {
-    *ENABLED.get_or_init(|| match std::env::var("MATE8_TRACE") {
-        Ok(v) => {
-            let v = v.trim();
-            !v.is_empty() && v != "0"
+    *ENABLED.get_or_init(|| {
+        let v = std::env::var("MATEINFINITY_TRACE")
+            .or_else(|_| std::env::var("MATE8_TRACE"));
+        match v {
+            Ok(v) => {
+                let v = v.trim();
+                !v.is_empty() && v != "0"
+            }
+            Err(_) => false,
         }
-        Err(_) => false,
     })
 }
 
 fn log_path() -> PathBuf {
-    if let Some(p) = std::env::var_os("MATE8_TRACE_FILE") {
+    if let Some(p) = std::env::var_os("MATEINFINITY_TRACE_FILE")
+        .or_else(|| std::env::var_os("MATE8_TRACE_FILE"))
+    {
         return PathBuf::from(p);
     }
     let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));

@@ -46,7 +46,7 @@ layout key=avail=132 cols=1 pages=4 w=102 ... gutter=20 ... has_content=true
 
 ---
 
-## 二、证据（`MATE8_TRACE=1` 日志原文）
+## 二、证据（`MATEINFINITY_TRACE=1`，旧名 `MATE8_TRACE` 的日志原文）
 
 测试机：Win11、1920×1200、任务栏居中、20 个独立探针窗口（`probe01..probe20.exe`）+ 常规应用图标。
 
@@ -147,7 +147,7 @@ hide 原因枚举（本次运行）：reason=capacity-zero、reason=width-zero
 
 | 文件 | 改动 |
 |---|---|
-| `src-tauri/src/monitor/trace.rs`（新增） | `MATE8_TRACE` 门控的文件跟踪日志；按 kind 限流 + 60s 心跳；2MiB 轮换 |
+| `src-tauri/src/monitor/trace.rs`（新增） | `MATEINFINITY_TRACE`（旧名 `MATE8_TRACE` 兼容）门控的文件跟踪日志；按 kind 限流 + 60s 心跳；2MiB 轮换 |
 | `taskbar/engine/layout.rs` | 箭头槽容量为 0 但无箭头容量 ≥1 → 退化为无箭头分页（`gutter=0`、仍分页、滚轮可翻）；新增回归单测 |
 | `taskbar/geometry.rs` | ① 任务栏不可用原因（`taskbar-hidden` / `taskbar-autohide`）与 `pending_hide_reason`；② HWND 变化时主动失效 UIA/可用区缓存；③ `invalidate_cache` 保留 `last_zone`/`last_window_width`；④ Z 序统一以「任务栏前驱」为插入点；⑤ show/hide 全链路 trace |
 | `taskbar/positioning/mod.rs` | `[anchor]` 调试与 trace 合并；trace 记录两个候选区间与各自 avail |
@@ -183,10 +183,10 @@ hide 原因枚举（本次运行）：reason=capacity-zero、reason=width-zero
 
 ---
 
-## 六、`MATE8_TRACE` 排障开关（默认关闭）
+## 六、`MATEINFINITY_TRACE` 排障开关（默认关闭）
 
-- 开启：启动前设置环境变量 `MATE8_TRACE=1`（release 同样有效；不设置或设为 `0` 完全零 IO）。
-- 输出位置：exe 同目录 `monitor-trace.log`；可用 `MATE8_TRACE_FILE=<绝对路径>` 覆盖。
+- 开启：启动前设置环境变量 `MATEINFINITY_TRACE=1`（release 同样有效；不设置或设为 `0` 完全零 IO）。旧名 `MATE8_TRACE` 仍兼容。
+- 输出位置：exe 同目录 `monitor-trace.log`；可用 `MATEINFINITY_TRACE_FILE=<绝对路径>` 覆盖（旧名 `MATE8_TRACE_FILE` 仍兼容）。
 - 行格式：
   ```
   [2026-11-05 17:57:22.927] trigger=winevent:LOCATIONCHANGE layout key=avail=196 cols=1 pages=4 w=142 mode=Icons ... self.visible=true ...

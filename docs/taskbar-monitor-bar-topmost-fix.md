@@ -27,7 +27,7 @@
 
 ---
 
-## 1. 取证（`MATE8_TRACE=1`）
+## 1. 取证（`MATEINFINITY_TRACE=1`，旧名 `MATE8_TRACE`）
 
 日志文件：exe 同目录 `monitor-trace.log`。本轮新增了 `self.ex` / `self.topmost` / 前台窗口类名+标题 / `zfix_total` 累计次数。
 

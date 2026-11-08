@@ -56,7 +56,7 @@ LEFTALIGN taskbar=0,1152,1920,1200
   - 无空间 → 返回 `[left, left]` 的 0 宽区间，由 geometry 隐藏，并打印 `[anchor] no space: ... (mode=Icons 不切换侧)`
 - [geometry.rs](file:///h:/work/MateX/src-tauri/src/monitor/taskbar/geometry.rs#L456-L469)：`target_position` 的 `right_limit = (zone.right - w).max(zone.left)`，0 宽区间不会走到"贴屏幕最左"的 `max(0)`，也不会 clamp panic，直接由 `reposition` 的宽度安全阀隐藏。
 - [win11.rs](file:///h:/work/MateX/src-tauri/src/monitor/taskbar/positioning/win11.rs)：`find_icons_area_with_source` 返回探测来源（`HWND:MSTaskSwWClass` / `UIA:Start/SearchButton` / `UIA:cache`）；UIA 路径的左沿改为 `min(Start.left, Search.left)`，与 HWND 路径语义一致。
-- 日志保留为**受控 debug**：`anchor_debug_enabled() = cfg!(debug_assertions) || MATEX_ANCHOR_DEBUG`，release 默认不输出。
+- 日志保留为**受控 debug**：`anchor_debug_enabled() = cfg!(debug_assertions) || MATEINFINITY_ANCHOR_DEBUG`（旧名 `MATEX_ANCHOR_DEBUG` 兼容），release 默认不输出。
 
 ### 1.4 验证
 
@@ -243,7 +243,7 @@ To https://github.com/Creat55/MateX.git
 
 ## 8. 复现与日志开关
 
-- release 复现锚点问题：设置 `MATEX_ANCHOR_DEBUG=1` 后启动，stderr 会输出 `[anchor] mode=...`（探测）、`[anchor] layout ...`（排版）、`[anchor] final ...`（实际落位）、`[anchor] no space ...`（无空间）。
+- release 复现锚点问题：设置 `MATEINFINITY_ANCHOR_DEBUG=1`（旧名 `MATEX_ANCHOR_DEBUG` 仍兼容）后启动，stderr 会输出 `[anchor] mode=...`（探测）、`[anchor] layout ...`（排版）、`[anchor] final ...`（实际落位）、`[anchor] no space ...`（无空间）。
 - debug 构建默认开启这些日志；release 默认关闭。
 - `[fullscreen] ...` 同样受该开关控制。
 
