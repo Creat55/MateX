@@ -21,7 +21,8 @@
 //    不再用 GetSystemMetrics(SM_CXSCREEN)（仅主屏）。
 //  =====================================================================
 
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::core::w;
@@ -260,6 +261,13 @@ pub struct GeometryManager {
     z_fix_total: u64,
     /// 已排定的复检窗口结束时间：窗口内不再重复排新线程（一次事件风暴一组复检）。
     z_verify_until: Option<Instant>,
+    /// 「右键菜单打开期间暂停置顶」标记，与 `schedule_z_verify` 的复检线程共享。
+    ///
+    /// 实测（Win11）：系统菜单窗口 class=#32768、带 WS_EX_TOPMOST，但被系统插在
+    /// 监控条（同为 TOPMOST）之下（menu z=12 / monitor z=11）。菜单打开期间任何
+    /// 一次 SetWindowPos(HWND_TOPMOST) 都会把监控条重新抬到菜单前面，因此
+    /// 这段时间立即置顶与延迟复检全部让路，关闭后由调用方补一次校正。
+    z_pause: Arc<AtomicBool>,
     params: TaskbarParams,
 }
 
@@ -275,8 +283,18 @@ impl GeometryManager {
             last_z_fix: None,
             z_fix_total: 0,
             z_verify_until: None,
+            z_pause: Arc::new(AtomicBool::new(false)),
             params,
         }
+    }
+
+    /// 暂停/恢复全部置顶维护（右键菜单打开期间调用）。
+    pub fn set_z_paused(&self, paused: bool) {
+        self.z_pause.store(paused, Ordering::Relaxed);
+    }
+
+    fn z_paused(&self) -> bool {
+        self.z_pause.load(Ordering::Relaxed)
     }
 
     /// 从全局 CONFIG 读取最新配置并更新实例（清缓存）。
@@ -345,12 +363,18 @@ impl GeometryManager {
         };
         let span = *Z_VERIFY_DELAYS_MS.last().unwrap_or(&0);
         self.z_verify_until = Some(now + Duration::from_millis(span));
+        let pause = self.z_pause.clone();
         std::thread::spawn(move || {
             let mut prev = 0u64;
             for delay in Z_VERIFY_DELAYS_MS {
                 std::thread::sleep(Duration::from_millis(delay - prev));
                 prev = delay;
                 unsafe {
+                    // 右键菜单打开期间：任何置顶都会把菜单重新压到监控条下面，
+                    // 复检整体跳过（菜单关闭后由调用方补一次校正）。
+                    if pause.load(Ordering::Relaxed) {
+                        continue;
+                    }
                     // 窗口/任务栏可能已被销毁（退出、Explorer 重启、显示器切换）。
                     if !IsWindow(hwnd).as_bool() || !IsWindow(taskbar).as_bool() {
                         return;
@@ -404,6 +428,11 @@ impl GeometryManager {
     ///
     /// 返回 true = 本次确实执行了 SetWindowPos。
     pub unsafe fn ensure_above_taskbar(&mut self, hwnd: HWND) -> bool {
+        // 菜单打开期间整体让路：菜单虽带 WS_EX_TOPMOST，但初始 Z 序低于监控条，
+        // 任何置顶都会让它重新被盖住。复检线程同样看这个标记。
+        if self.z_paused() {
+            return false;
+        }
         // ★ 先排复检：即使本次被下面的 120ms 限频丢弃，trailing 也会在
         //   30/100/250/500/800/1200ms 各确认一次并补置顶，不会出现
         //   「抢早 → 被压下 → 无事件可救」的窗口期（开始菜单动画收尾的抬升
@@ -576,6 +605,13 @@ impl GeometryManager {
                     &format!("reason=fullscreen {} {}", trace::self_state(hwnd), trace::z_snapshot(hwnd, metrics.taskbar_hwnd)),
                 );
             }
+            return None;
+        }
+
+        // 菜单打开期间不定位也不动 Z 序（全屏门控已在上面优先处理）。
+        // 此处由所有自动路径（看门狗 / 任务栏事件 / 内容刷新）共用，
+        // 因此只在这一处拦截就能覆盖全部 SetWindowPos 调用。
+        if self.z_paused() {
             return None;
         }
 

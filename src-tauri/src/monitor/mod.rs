@@ -145,6 +145,49 @@ unsafe fn change_page(state: &mut AppState, hwnd: HWND, delta: isize) {
     render_only(state, hwnd, &cells, RenderReason::LayoutChanged);
 }
 
+/// 系统弹出菜单的窗口类名（`TrackPopupMenuEx` 创建）。
+const CONTEXT_MENU_CLASS: [u16; 6] = [b'#' as u16, b'3' as u16, b'2' as u16, b'7' as u16, b'6' as u16, b'8' as u16];
+
+/// `EnumThreadWindows` 回调：命中 `#32768` 菜单窗口后写入 lParam 并停止枚举。
+unsafe extern "system" fn enum_menu_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let mut class = [0u16; 32];
+    let len = GetClassNameW(hwnd, &mut class);
+    if len > 0 && class[..len as usize] == CONTEXT_MENU_CLASS[..] {
+        *(lparam.0 as *mut HWND) = hwnd;
+        return BOOL(0);
+    }
+    BOOL(1)
+}
+
+/// 把本次弹出的系统菜单窗口抬到 TOPMOST 层顶端。
+///
+/// 实测（Win11 release）：菜单窗口 class=#32768、`WS_EX_TOPMOST` 已置位，
+/// 但系统把它插在 owner（监控条，同为 TOPMOST）之下（menu z=12 / monitor z=11），
+/// 菜单一出现就被监控条整块盖住。菜单由 `TrackPopupMenuEx` 同步创建，
+/// 调用返回前拿不到 HWND，故用短线程轮询 `EnumThreadWindows`（菜单与监控条
+/// 同线程），找到即抬到 TOPMOST 顶部；随后监控条已暂停置顶，不会再反超。
+unsafe fn raise_context_menu_topmost(thread_id: u32) {
+    std::thread::spawn(move || {
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(10));
+            let mut menu = HWND(0);
+            let _ = EnumThreadWindows(thread_id, Some(enum_menu_window), LPARAM(&mut menu as *mut HWND as isize));
+            if menu.0 != 0 {
+                let _ = SetWindowPos(
+                    menu,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+                );
+                return;
+            }
+        }
+    });
+}
+
 /// 弹出原生右键菜单。
 ///
 /// - 每次现建现毁，语言/主题即时生效。
@@ -175,6 +218,15 @@ unsafe fn show_context_menu(hwnd: HWND, state: &mut AppState) {
 
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
+
+    // ★ 菜单打开期间暂停全部置顶维护（即时 zfix + 各延迟复检 + 自动定位），
+    //   否则看门狗/内容刷新/前台事件里的任意一次 SetWindowPos(HWND_TOPMOST)
+    //   都会把监控条重新压到菜单前面。
+    // ★ 同时把系统菜单窗口本身抬到 TOPMOST 顶部：菜单虽带 WS_EX_TOPMOST，
+    //   但系统把它插在监控条之下（实测 menu z=12 / monitor z=11），不抬即被盖住。
+    state.geometry.set_z_paused(true);
+    let thread_id = GetWindowThreadProcessId(hwnd, None);
+    raise_context_menu_topmost(thread_id);
 
     let prev_foreground = GetForegroundWindow();
 
@@ -207,6 +259,14 @@ unsafe fn show_context_menu(hwnd: HWND, state: &mut AppState) {
     }
     let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
     let _ = DestroyMenu(menu);
+
+    // 菜单已关闭：恢复置顶维护。暂停期间可能积压了任务栏 reflow / 内容布局变化，
+    // 这里统一补一次定位 + 置顶校正（fullscreen 门控在 reposition 内优先生效）。
+    state.geometry.set_z_paused(false);
+    if state.monitor_visible {
+        let cells = state.monitor_data.lock().map(|d| d.clone()).unwrap_or_default();
+        reposition_and_render(state, hwnd, &cells, RenderReason::LayoutChanged);
+    }
 
     match cmd {
         MENU_SETTINGS => crate::tray::show_main_window(&state.app),
