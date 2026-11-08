@@ -958,7 +958,11 @@ pub unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                 _ => "winevent:taskbar",
             });
             // 任务栏 REORDER/SHOW 往往就是它把自己抬到我们上面的时刻，先即时修 Z 序。
-            state.geometry.ensure_above_taskbar(hwnd);
+            // ★ 全屏期间不触碰 Z 序：此时窗口通常已隐藏，抬升会把隐藏窗口插到
+            //   全屏应用之上（trace 实测：PotPlayer 全屏、self.visible=false 仍 zfix）。
+            if !taskbar::is_fullscreen_active(hwnd) {
+                state.geometry.ensure_above_taskbar(hwnd);
+            }
             state.geometry.invalidate_cache();
             state.last_paging = None;
             taskbar::invalidate_uia_cache();
