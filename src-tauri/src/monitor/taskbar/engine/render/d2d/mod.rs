@@ -50,6 +50,13 @@ pub fn target_epoch() -> u32 {
     TARGET_EPOCH.load(Ordering::Acquire)
 }
 
+/// 窗口底色的 alpha。不能为 0：分层窗口的鼠标命中测试按像素 alpha 判定，
+/// alpha=0 的区域（tile 之间的空隙、文字笔画之外）会把鼠标事件漏给下面窗口
+/// ——实测同一屏幕坐标 WindowFromPoint 在空隙处返回 Shell_TrayWnd，即使监控条
+/// Z 序更高、WM_NCHITTEST 也返回 HTCLIENT（系统根本不会把消息路由过来）。
+/// 1/255 视觉上等同于全透明，但整个窗口矩形都参与命中，右键/滚轮不再点空。
+const WINDOW_BASE_ALPHA: f32 = 1.0 / 255.0;
+
 pub mod cache;
 pub mod compositor;
 pub mod painter;
@@ -187,7 +194,7 @@ impl D2dRenderer {
         let target = self.target.as_ref().unwrap();
         unsafe {
             target.BeginDraw();
-            target.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            target.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: WINDOW_BASE_ALPHA }));
             let _ = target.EndDraw(None, None);
         }
         self.compositor.present(self.hwnd)?;
@@ -272,7 +279,7 @@ impl Renderer for D2dRenderer {
         // 6. 绘制：遍历 Scene.nodes → match content → 对应 Painter
         let end_result = unsafe {
             ctx.target.BeginDraw();
-            ctx.target.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            ctx.target.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: WINDOW_BASE_ALPHA }));
 
             for node in &scene.nodes {
                 let tile = &tiles[node.tile_index];
